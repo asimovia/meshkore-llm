@@ -1,4 +1,4 @@
+# All project context under _private/ is encrypted in Git (plaintext only after `git-crypt unlock`).
 _private/** filter=git-crypt diff=git-crypt
-_private/**/* filter=git-crypt diff=git-crypt
 .env filter=git-crypt diff=git-crypt
 .env.* filter=git-crypt diff=git-crypt
