@@ -1,0 +1,15 @@
+[package]
+name = "hyverk-pool"
+version = "0.1.0"
+edition = "2021"
+description = "Pool logic shared by the Hyverk coordinator and node: model catalog, placement, node identity, wire protocol."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"

@@ -1,0 +1,222 @@
+//! Pool mode of `hyverk-node`.
+//!
+//! One process does three jobs:
+//!
+//! - [`session`]: control session with the coordinator. Receives
+//!   assignments and runs the matching engine (see [`engine`]).
+//! - [`local_api`]: OpenAI-compatible endpoint on 127.0.0.1 for the owner's
+//!   programs, plus the settings the tray app drives.
+//! - [`models`]: keeps model files present and verified.
+//!
+//! Lending and spending are separate: a node with lending off still serves
+//! its local endpoint, so its owner can use the pool while lending nothing.
+
+pub mod engine;
+pub mod host;
+pub mod local_api;
+pub mod models;
+pub mod session;
+pub mod state;
+
+use hyverk_core::config::NodeConfig;
+use hyverk_pool::budget::{self, HostMemory};
+use hyverk_pool::catalog::Catalog;
+use hyverk_pool::identity::{self, NodeKey};
+use hyverk_pool::protocol::{EngineState, PoolStatus, Route};
+use serde::Serialize;
+use state::{Settings, StateDir};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+const ROUTE_TTL: Duration = Duration::from_secs(30);
+
+/// State shared by the session and the local API.
+pub struct Runtime {
+    pub key: NodeKey,
+    pub node_id: String,
+    pub name: String,
+    pub coordinator: String,
+    pub host: HostMemory,
+    pub state_dir: StateDir,
+    pub settings: watch::Sender<Settings>,
+    pub view: RwLock<EngineView>,
+    control_http: reqwest::Client,
+    route: Mutex<Option<(Route, Instant)>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EngineView {
+    pub connected: bool,
+    pub generation: Option<u64>,
+    pub role: Option<&'static str>,
+    pub model_id: Option<String>,
+    pub state: Option<EngineState>,
+}
+
+#[derive(Debug)]
+pub enum RouteFailure {
+    /// The pool has no serving generation; body is the coordinator's status.
+    NotServing(Option<PoolStatus>),
+    Coordinator(String),
+}
+
+impl Runtime {
+    pub fn budget_bytes(&self) -> u64 {
+        let s = *self.settings.borrow();
+        if s.lending {
+            budget::lend_budget(&self.host, s.memory_fraction)
+        } else {
+            0
+        }
+    }
+
+    /// Budget at the current fraction, whether or not lending is on.
+    pub fn budget_if_lending(&self) -> u64 {
+        budget::lend_budget(&self.host, self.settings.borrow().memory_fraction)
+    }
+
+    pub fn update_settings(&self, lending: Option<bool>, fraction: Option<f32>) -> std::io::Result<Settings> {
+        let mut next = *self.settings.borrow();
+        if let Some(l) = lending {
+            next.lending = l;
+        }
+        if let Some(f) = fraction {
+            next.memory_fraction = budget::clamp_fraction(f);
+        }
+        self.state_dir.save_settings(&next)?;
+        self.settings.send_replace(next);
+        Ok(next)
+    }
+
+    /// Where to send a request. Cached for a short time; `refresh` forces a
+    /// new lookup after the cached head refused or vanished.
+    pub async fn route(&self, refresh: bool) -> Result<Route, RouteFailure> {
+        if !refresh {
+            if let Some((r, at)) = self.route.lock().unwrap().as_ref() {
+                if at.elapsed() < ROUTE_TTL {
+                    return Ok(r.clone());
+                }
+            }
+        }
+        let path = "/pool/v1/route";
+        let body = b"{}".to_vec();
+        let signed = self.key.sign_request("POST", path, &body, unix_now());
+        let resp = self
+            .control_http
+            .post(format!("{}{path}", self.coordinator))
+            .header("content-type", "application/json")
+            .header(identity::HEADER_NODE, &signed.node)
+            .header(identity::HEADER_TS, signed.ts.to_string())
+            .header(identity::HEADER_NONCE, &signed.nonce)
+            .header(identity::HEADER_SIG, &signed.sig)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| RouteFailure::Coordinator(e.to_string()))?;
+        match resp.status() {
+            s if s.is_success() => {
+                let r: Route = resp.json().await.map_err(|e| RouteFailure::Coordinator(e.to_string()))?;
+                *self.route.lock().unwrap() = Some((r.clone(), Instant::now()));
+                Ok(r)
+            }
+            reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                self.forget_route();
+                Err(RouteFailure::NotServing(resp.json().await.ok()))
+            }
+            s => {
+                let text = resp.text().await.unwrap_or_default();
+                Err(RouteFailure::Coordinator(format!("coordinator answered {s}: {text}")))
+            }
+        }
+    }
+
+    pub fn forget_route(&self) {
+        *self.route.lock().unwrap() = None;
+    }
+
+    pub async fn pool_status(&self) -> Option<PoolStatus> {
+        self.control_http
+            .get(format!("{}/pool/v1/status", self.coordinator))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Run the node in pool mode until `shutdown`.
+pub async fn run_pool_node(
+    config: &NodeConfig,
+    shutdown: CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let pool = &config.pool;
+    let state_dir = StateDir::new(pool.state_dir.clone().unwrap_or_else(StateDir::default_root))?;
+    let key = state_dir.load_or_create_key()?;
+    let node_id = key.node_id();
+    let settings = state_dir.load_settings(Settings {
+        lending: pool.lend,
+        memory_fraction: budget::clamp_fraction(pool.memory_fraction),
+    });
+    let host = host::detect();
+    let coordinator = config.coordinator_url.trim_end_matches('/').to_string();
+
+    let (settings_tx, _) = watch::channel(settings);
+    let rt = Arc::new(Runtime {
+        node_id: node_id.clone(),
+        key,
+        name: config.name.clone(),
+        coordinator,
+        host,
+        state_dir,
+        settings: settings_tx,
+        view: RwLock::new(EngineView::default()),
+        control_http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()?,
+        route: Mutex::new(None),
+    });
+
+    info!(
+        node = %&node_id[..12],
+        accelerator = ?rt.host.accelerator,
+        ram_gib = rt.host.total_ram_bytes / hyverk_pool::GIB,
+        lending = settings.lending,
+        budget_gib = rt.budget_if_lending() as f64 / hyverk_pool::GIB as f64,
+        "Pool node starting"
+    );
+
+    let catalog = Arc::new(Catalog::builtin());
+    let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?);
+    let binaries = engine::Binaries::locate(pool.engine_dir.as_deref());
+    if let Err(e) = &binaries {
+        tracing::warn!(error = %e, "Engine binaries missing; this node can spend but not lend");
+    }
+
+    let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
+    let sess = session::Session {
+        rt: rt.clone(),
+        catalog,
+        store,
+        binaries: binaries.ok(),
+        advertise_host: pool.advertise_host.clone(),
+        rpc_port: pool.rpc_port,
+        head_port: pool.head_port,
+        advertised: Mutex::new("127.0.0.1".into()),
+    };
+    sess.run(shutdown.clone()).await;
+    let _ = api.await;
+    Ok(())
+}

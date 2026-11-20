@@ -1,0 +1,391 @@
+//! Runs the llama.cpp processes that do the actual model work.
+//!
+//! - Worker: `ggml-rpc-server` exposes this machine's GPU to the head.
+//! - Head: `llama-server` loads the GGUF, spreads layers over its own GPU
+//!   and the workers, and serves the OpenAI-compatible API.
+//!
+//! Processes run at low CPU priority so the owner's own work comes first,
+//! write their output to `logs/engine-*.log`, and get SIGTERM with a grace
+//! period before a hard kill. The head's API key goes through a 0600 file,
+//! not argv, so other local users cannot read it from the process list.
+
+use hyverk_pool::MIB;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, watch};
+use tracing::{info, warn};
+
+const STOP_GRACE: Duration = Duration::from_secs(10);
+/// llama.cpp KV cache in q8_0 halves its memory against f16 with no
+/// measurable quality loss on these models.
+const KV_CACHE_TYPE: &str = "q8_0";
+
+#[derive(Debug, Clone)]
+pub struct Binaries {
+    pub server: PathBuf,
+    pub rpc: PathBuf,
+}
+
+impl Binaries {
+    /// Look in `dir` first, then on PATH. The RPC server is called
+    /// `ggml-rpc-server` in current llama.cpp and `rpc-server` in older builds.
+    pub fn locate(dir: Option<&Path>) -> Result<Self, String> {
+        let find = |names: &[&str]| -> Option<PathBuf> {
+            for name in names {
+                let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+                if let Some(d) = dir {
+                    let p = d.join(&exe);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+                if let Some(paths) = std::env::var_os("PATH") {
+                    for d in std::env::split_paths(&paths) {
+                        let p = d.join(&exe);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let server = find(&["llama-server"]).ok_or("llama-server not found (set node.pool.engine_dir)")?;
+        let rpc = find(&["ggml-rpc-server", "rpc-server"])
+            .ok_or("ggml-rpc-server not found; build llama.cpp with -DGGML_RPC=ON")?;
+        Ok(Self { server, rpc })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerSpec {
+    pub bind: String,
+    pub port: u16,
+    pub device: String,
+}
+
+pub fn worker_args(w: &WorkerSpec) -> Vec<String> {
+    vec![
+        "-H".into(),
+        w.bind.clone(),
+        "-p".into(),
+        w.port.to_string(),
+        "-d".into(),
+        w.device.clone(),
+        // Cache received tensors on local disk so a reload of the same model
+        // does not stream the weights over the network again.
+        "-c".into(),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadSpec {
+    pub model_path: PathBuf,
+    pub bind: String,
+    pub port: u16,
+    pub api_key_file: PathBuf,
+    pub local_device: String,
+    /// `host:port` of each worker, in plan order.
+    pub peers: Vec<String>,
+    /// Bytes per device: local first, then peers.
+    pub split_bytes: Vec<u64>,
+    pub context: u32,
+    pub parallel: u32,
+}
+
+pub fn head_args(h: &HeadSpec) -> Vec<String> {
+    let mut devices = vec![h.local_device.clone()];
+    devices.extend((0..h.peers.len()).map(|i| format!("RPC{i}")));
+
+    let mut args: Vec<String> = Vec::with_capacity(40);
+    if !h.peers.is_empty() {
+        // llama.cpp registers RPC devices while parsing `--rpc`, so it must
+        // precede `-dev` or the RPCn names are rejected as unknown.
+        args.push("--rpc".into());
+        args.push(h.peers.join(","));
+    }
+    args.extend([
+        "-m".into(),
+        h.model_path.to_string_lossy().into(),
+        "--host".into(),
+        h.bind.clone(),
+        "--port".into(),
+        h.port.to_string(),
+        "--api-key-file".into(),
+        h.api_key_file.to_string_lossy().into(),
+        "-ngl".into(),
+        "999".into(),
+        "-dev".into(),
+        devices.join(","),
+        // Placement already sized each share to the owner's budget; llama.cpp
+        // must not resize the split or the context on its own.
+        "--fit".into(),
+        "off".into(),
+        "-c".into(),
+        (h.context as u64 * h.parallel as u64).to_string(),
+        "-np".into(),
+        h.parallel.to_string(),
+        "-fa".into(),
+        "on".into(),
+        "-ctk".into(),
+        KV_CACHE_TYPE.into(),
+        "-ctv".into(),
+        KV_CACHE_TYPE.into(),
+        "--jinja".into(),
+        "--metrics".into(),
+    ]);
+    if !h.peers.is_empty() {
+        args.push("-sm".into());
+        args.push("layer".into());
+        args.push("-ts".into());
+        args.push(
+            h.split_bytes
+                .iter()
+                .map(|b| (b / MIB).max(1).to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    args
+}
+
+/// A running engine process. Dropping it kills the process.
+pub struct Engine {
+    pub generation: u64,
+    pub role: &'static str,
+    stop: Option<oneshot::Sender<()>>,
+    exited: watch::Receiver<Option<String>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Engine {
+    pub fn spawn(
+        generation: u64,
+        role: &'static str,
+        program: &Path,
+        args: &[String],
+        log_path: &Path,
+    ) -> std::io::Result<Self> {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
+        let log_err = log.try_clone()?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .kill_on_drop(true);
+        lower_priority(&mut cmd);
+        let child = cmd.spawn()?;
+        info!(generation, role, pid = child.id(), program = %program.display(), "Engine started");
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let task = tokio::spawn(supervise(child, stop_rx, exit_tx, role));
+        Ok(Self { generation, role, stop: Some(stop_tx), exited: exit_rx, task })
+    }
+
+    /// `Some(reason)` once the process has exited.
+    pub fn exit_reason(&self) -> Option<String> {
+        self.exited.borrow().clone()
+    }
+
+    /// Resolves when the process exits, with the reason.
+    pub async fn wait_exit(&mut self) -> String {
+        loop {
+            if let Some(r) = self.exited.borrow().clone() {
+                return r;
+            }
+            if self.exited.changed().await.is_err() {
+                return "supervisor gone".into();
+            }
+        }
+    }
+
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        let _ = (&mut self.task).await;
+        info!(generation = self.generation, role = self.role, "Engine stopped");
+    }
+}
+
+async fn supervise(
+    mut child: Child,
+    stop: oneshot::Receiver<()>,
+    exited: watch::Sender<Option<String>>,
+    role: &'static str,
+) {
+    let reason = tokio::select! {
+        status = child.wait() => {
+            let r = match status {
+                Ok(s) => format!("{role} exited: {s}"),
+                Err(e) => format!("{role} wait failed: {e}"),
+            };
+            warn!(%r, "Engine exited on its own");
+            r
+        }
+        _ = stop => {
+            terminate(&mut child).await;
+            format!("{role} stopped")
+        }
+    };
+    let _ = exited.send(Some(reason));
+}
+
+async fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: plain syscall on a pid we spawned and still own.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+fn lower_priority(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        // SAFETY: setpriority is async-signal-safe and only touches the
+        // child between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+/// Write the head API key to a file only the owner can read.
+pub fn write_key_file(path: &Path, key: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    writeln!(f, "{key}")
+}
+
+/// Poll until `addr` accepts TCP, the engine exits, or `timeout` passes.
+pub async fn wait_tcp(engine: &Engine, addr: &str, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(r) = engine.exit_reason() {
+            return Err(r);
+        }
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{addr} not listening after {}s", timeout.as_secs()));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Poll the head's `/health` until it answers 200. llama-server answers 503
+/// while it loads, which can take minutes when weights stream to workers.
+pub async fn wait_healthy(engine: &Engine, base_url: &str, timeout: Duration) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(r) = engine.exit_reason() {
+            return Err(r);
+        }
+        if let Ok(r) = client.get(format!("{base_url}/health")).send().await {
+            if r.status().is_success() {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("head not healthy after {}s", timeout.as_secs()));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(peers: usize) -> HeadSpec {
+        HeadSpec {
+            model_path: PathBuf::from("/m/model.gguf"),
+            bind: "10.0.0.2".into(),
+            port: 18200,
+            api_key_file: PathBuf::from("/s/head.key"),
+            local_device: "MTL0".into(),
+            peers: (0..peers).map(|i| format!("10.0.0.{}:50052", 10 + i)).collect(),
+            split_bytes: (0..=peers as u64).map(|i| (i + 1) * 1024 * MIB).collect(),
+            context: 32768,
+            parallel: 2,
+        }
+    }
+
+    fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == flag).map(|i| args[i + 1].as_str())
+    }
+
+    #[test]
+    fn single_node_head_has_no_rpc_or_split() {
+        let args = head_args(&head(0));
+        assert_eq!(value_after(&args, "-dev"), Some("MTL0"));
+        assert!(!args.contains(&"--rpc".to_string()));
+        assert!(!args.contains(&"-ts".to_string()));
+        assert_eq!(value_after(&args, "-c"), Some("65536"));
+        assert!(!args.iter().any(|a| a.contains("secret")), "key must not be in argv");
+    }
+
+    #[test]
+    fn multi_node_head_names_rpc_devices_in_plan_order() {
+        let args = head_args(&head(2));
+        assert_eq!(value_after(&args, "-dev"), Some("MTL0,RPC0,RPC1"));
+        assert_eq!(value_after(&args, "--rpc"), Some("10.0.0.10:50052,10.0.0.11:50052"));
+        assert_eq!(value_after(&args, "-ts"), Some("1024,2048,3072"));
+        assert_eq!(value_after(&args, "--fit"), Some("off"));
+        let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert!(pos("--rpc") < pos("-dev"), "RPC devices exist only after --rpc is parsed");
+    }
+
+    #[test]
+    fn worker_binds_given_host_and_caches() {
+        let args = worker_args(&WorkerSpec { bind: "10.0.0.3".into(), port: 50052, device: "CUDA0".into() });
+        assert_eq!(args, ["-H", "10.0.0.3", "-p", "50052", "-d", "CUDA0", "-c"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_reports_exit_and_stops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("e.log");
+        let mut e = Engine::spawn(1, "test", Path::new("/bin/sh"), &["-c".into(), "echo hi; exit 3".into()], &log)
+            .unwrap();
+        let reason = e.wait_exit().await;
+        assert!(reason.contains("exit"), "{reason}");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("hi"));
+
+        let long = Engine::spawn(2, "test", Path::new("/bin/sleep"), &["30".into()], &log).unwrap();
+        let t = Instant::now();
+        long.stop().await;
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+}

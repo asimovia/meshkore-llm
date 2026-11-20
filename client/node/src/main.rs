@@ -25,8 +25,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_sig.cancel();
     });
 
-    run_node(&config.node, shutdown)
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    let result = if config.node.pool.enabled {
+        hyverk_node::pool::run_pool_node(&config.node, shutdown).await
+    } else {
+        run_node(&config.node, shutdown).await
+    };
+    result.map_err(|e| -> Box<dyn std::error::Error> { e })?;
     Ok(())
 }

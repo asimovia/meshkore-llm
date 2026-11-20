@@ -1,0 +1,421 @@
+//! Model files on disk: find them, verify them, download what is missing.
+//!
+//! A file is only used when its size and sha256 match the catalog. Hashing a
+//! 30 GB file takes tens of seconds, so a verified path is remembered in
+//! `verified.json` keyed by path, size and mtime.
+//!
+//! Lookup order for each catalog file:
+//!
+//! 1. `[node.pool.model_files]` override from config.
+//! 2. `<state>/models/<model id>/<file name>`.
+//! 3. Ollama's content-addressed store (`~/.ollama/models/blobs/sha256-<hash>`),
+//!    single-file models only: llama.cpp finds split parts by file name.
+//!
+//! Downloads resume from a `.part` file with an HTTP range request and hash
+//! the bytes as they arrive.
+
+use hyverk_pool::catalog::{Catalog, ModelFile, ModelSpec};
+use hyverk_pool::GIB;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::{info, warn};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{file}: no source left to try ({last})")]
+    Unavailable { file: String, last: String },
+    #[error("{file}: need {need_gib:.1} GiB free on {dir}, have {have_gib:.1} GiB")]
+    NoSpace { file: String, dir: String, need_gib: f64, have_gib: f64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct VerifiedEntry {
+    size: u64,
+    mtime: u64,
+    sha256: String,
+}
+
+pub struct ModelStore {
+    dir: PathBuf,
+    overrides: HashMap<String, PathBuf>,
+    ollama_blobs: Option<PathBuf>,
+    http: reqwest::Client,
+    verified: Mutex<HashMap<String, VerifiedEntry>>,
+}
+
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+const WRITE_BUFFER: usize = 8 * 1024 * 1024;
+const SPACE_MARGIN: u64 = GIB;
+
+impl ModelStore {
+    pub fn new(dir: PathBuf, overrides: HashMap<String, PathBuf>) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let verified = std::fs::read(dir.join("verified.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let ollama_blobs = dirs::home_dir()
+            .map(|h| h.join(".ollama").join("models").join("blobs"))
+            .filter(|p| p.is_dir());
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .build()
+            .map_err(std::io::Error::other)?;
+        Ok(Self { dir, overrides, ollama_blobs, http, verified: Mutex::new(verified) })
+    }
+
+    /// Catalog models whose files are all present with the right size. Cheap:
+    /// no hashing. Used as a placement hint, verified again before use.
+    pub fn cached_models(&self, catalog: &Catalog) -> Vec<String> {
+        catalog
+            .ranked()
+            .iter()
+            .filter(|m| m.files.iter().all(|f| self.locate(m, f).is_some()))
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    /// Path of the entry file once every file of `model` is present and
+    /// verified, downloading what is missing. `progress` gets (done, total)
+    /// bytes across all files, at most once a second.
+    pub async fn ensure(
+        &self,
+        model: &ModelSpec,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<PathBuf, ModelError> {
+        let total = model.weights_bytes();
+        let mut done_before = 0u64;
+        let mut entry = None;
+        for file in &model.files {
+            let path = match self.verified_local(model, file).await? {
+                Some(p) => p,
+                None => {
+                    let base = done_before;
+                    self.download(model, file, |d| progress(base + d, total)).await?
+                }
+            };
+            done_before += file.bytes;
+            progress(done_before, total);
+            entry.get_or_insert(path);
+        }
+        Ok(entry.expect("catalog guarantees at least one file"))
+    }
+
+    fn locate(&self, model: &ModelSpec, file: &ModelFile) -> Option<PathBuf> {
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(p) = self.overrides.get(&file.name) {
+            candidates.push(p.clone());
+        }
+        candidates.push(self.model_dir(model).join(&file.name));
+        if model.files.len() == 1 {
+            if let Some(blobs) = &self.ollama_blobs {
+                candidates.push(blobs.join(format!("sha256-{}", file.sha256)));
+            }
+        }
+        candidates
+            .into_iter()
+            .find(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() == file.bytes).unwrap_or(false))
+    }
+
+    async fn verified_local(&self, model: &ModelSpec, file: &ModelFile) -> Result<Option<PathBuf>, ModelError> {
+        let Some(path) = self.locate(model, file) else { return Ok(None) };
+        let meta = std::fs::metadata(&path)?;
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let key = path.to_string_lossy().to_string();
+        let wanted = VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() };
+        if self.verified.lock().unwrap().get(&key) == Some(&wanted) {
+            return Ok(Some(path));
+        }
+
+        info!(path = %path.display(), gib = file.bytes as f64 / GIB as f64, "Verifying model file");
+        let started = Instant::now();
+        let digest = hash_file(&path).await?;
+        if digest != file.sha256 {
+            warn!(path = %path.display(), "Hash mismatch; ignoring this copy");
+            return Ok(None);
+        }
+        info!(path = %path.display(), secs = started.elapsed().as_secs(), "Model file verified");
+        self.remember(key, wanted);
+        Ok(Some(path))
+    }
+
+    async fn download(
+        &self,
+        model: &ModelSpec,
+        file: &ModelFile,
+        mut progress: impl FnMut(u64),
+    ) -> Result<PathBuf, ModelError> {
+        let dir = self.model_dir(model);
+        tokio::fs::create_dir_all(&dir).await?;
+        let final_path = dir.join(&file.name);
+        let part = dir.join(format!("{}.part", file.name));
+
+        let mut last = "no urls in catalog".to_string();
+        for url in &file.urls {
+            match self.fetch(url, file, &part, &mut progress).await {
+                Ok(()) => {
+                    tokio::fs::rename(&part, &final_path).await?;
+                    let meta = std::fs::metadata(&final_path)?;
+                    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                    self.remember(
+                        final_path.to_string_lossy().to_string(),
+                        VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() },
+                    );
+                    return Ok(final_path);
+                }
+                Err(e) => {
+                    warn!(%url, error = %e, "Model source failed");
+                    last = e;
+                }
+            }
+        }
+        Err(ModelError::Unavailable { file: file.name.clone(), last })
+    }
+
+    /// One attempt from one URL. Resumes `part` when the server honours the
+    /// range; restarts from zero when it does not.
+    async fn fetch(
+        &self,
+        url: &str,
+        file: &ModelFile,
+        part: &Path,
+        progress: &mut impl FnMut(u64),
+    ) -> Result<(), String> {
+        let mut have = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
+        if have > file.bytes {
+            have = 0;
+        }
+        check_space(part, file.bytes - have).map_err(|e| e.to_string())?;
+
+        let mut req = self.http.get(url);
+        if have > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        }
+        let mut resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        if !(status.is_success()) {
+            return Err(format!("HTTP {status}"));
+        }
+
+        let mut hasher = Sha256::new();
+        let mut out = if resumed && have > 0 {
+            hash_prefix(part, have, &mut hasher).await.map_err(|e| e.to_string())?;
+            tokio::fs::OpenOptions::new().append(true).open(part).await.map_err(|e| e.to_string())?
+        } else {
+            have = 0;
+            tokio::fs::File::create(part).await.map_err(|e| e.to_string())?
+        };
+        let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, &mut out);
+
+        let mut written = have;
+        let mut last_report = Instant::now();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if written + chunk.len() as u64 > file.bytes {
+                return Err("server sent more bytes than the catalog size".into());
+            }
+            hasher.update(&chunk);
+            writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            written += chunk.len() as u64;
+            if last_report.elapsed() >= PROGRESS_EVERY {
+                progress(written);
+                last_report = Instant::now();
+            }
+        }
+        writer.flush().await.map_err(|e| e.to_string())?;
+        drop(writer);
+        out.sync_all().await.map_err(|e| e.to_string())?;
+
+        if written != file.bytes {
+            return Err(format!("stream ended at {written} of {} bytes", file.bytes));
+        }
+        let digest = hex::encode(hasher.finalize());
+        if digest != file.sha256 {
+            let _ = tokio::fs::remove_file(part).await;
+            return Err("sha256 mismatch; partial file discarded".into());
+        }
+        progress(written);
+        Ok(())
+    }
+
+    fn model_dir(&self, model: &ModelSpec) -> PathBuf {
+        self.dir.join(&model.id)
+    }
+
+    fn remember(&self, key: String, entry: VerifiedEntry) {
+        let mut v = self.verified.lock().unwrap();
+        v.insert(key, entry);
+        if let Ok(json) = serde_json::to_vec_pretty(&*v) {
+            let tmp = self.dir.join("verified.json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(tmp, self.dir.join("verified.json"));
+            }
+        }
+    }
+}
+
+async fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let len = tokio::fs::metadata(path).await?.len();
+    hash_prefix(path, len, &mut hasher).await?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+async fn hash_prefix(path: &Path, len: u64, hasher: &mut Sha256) -> std::io::Result<()> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; WRITE_BUFFER];
+    let mut left = len;
+    while left > 0 {
+        let want = buf.len().min(left as usize);
+        let n = f.read(&mut buf[..want]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file shorter than expected"));
+        }
+        hasher.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+fn check_space(path: &Path, need: u64) -> Result<(), ModelError> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let dir = path.parent().unwrap_or(path);
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let best = disks
+        .list()
+        .iter()
+        .filter(|d| dir.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len());
+    let Some(disk) = best else { return Ok(()) };
+    let need = need + SPACE_MARGIN;
+    if disk.available_space() < need {
+        return Err(ModelError::NoSpace {
+            file: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            dir: dir.display().to_string(),
+            need_gib: need as f64 / GIB as f64,
+            have_gib: disk.available_space() as f64 / GIB as f64,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+
+    fn spec(bytes: &[u8], urls: Vec<String>) -> ModelSpec {
+        ModelSpec {
+            id: "tiny".into(),
+            name: "tiny".into(),
+            rank: 1,
+            license: "MIT".into(),
+            params_total_b: 0.0,
+            params_active_b: 0.0,
+            context: 512,
+            parallel: 1,
+            overhead_pct: 0,
+            files: vec![ModelFile {
+                name: "tiny.gguf".into(),
+                bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+                urls,
+            }],
+        }
+    }
+
+    /// Serves `body`, honouring `Range: bytes=N-`.
+    async fn serve(body: Arc<Vec<u8>>) -> String {
+        async fn handler(State(body): State<Arc<Vec<u8>>>, headers: HeaderMap) -> impl IntoResponse {
+            let start = headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.trim_end_matches('-').parse::<usize>().ok());
+            match start {
+                Some(s) => (StatusCode::PARTIAL_CONTENT, body[s..].to_vec()),
+                None => (StatusCode::OK, body.to_vec()),
+            }
+        }
+        let app = axum::Router::new().route("/m", axum::routing::get(handler)).with_state(body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/m")
+    }
+
+    #[tokio::test]
+    async fn downloads_verifies_and_reuses() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let url = serve(Arc::new(body.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let model = spec(&body, vec![url]);
+
+        let mut last = (0, 0);
+        let path = store.ensure(&model, |d, t| last = (d, t)).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(last, (body.len() as u64, body.len() as u64));
+
+        let cat = Catalog::from_models(vec![model.clone()]).unwrap();
+        assert_eq!(store.cached_models(&cat), vec!["tiny".to_string()]);
+        // Second call finds the verified file without the network.
+        let offline = spec(&body, vec![]);
+        assert_eq!(store.ensure(&offline, |_, _| {}).await.unwrap(), path);
+    }
+
+    #[tokio::test]
+    async fn resumes_partial_download() {
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 13) as u8).collect();
+        let url = serve(Arc::new(body.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let model = spec(&body, vec![url]);
+        let mdir = dir.path().join("tiny");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(mdir.join("tiny.gguf.part"), &body[..77_777]).unwrap();
+
+        let path = store.ensure(&model, |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn corrupt_source_is_rejected_and_next_url_used() {
+        let body: Vec<u8> = vec![7u8; 50_000];
+        let mut bad = body.clone();
+        bad[123] ^= 0xff;
+        let bad_url = serve(Arc::new(bad)).await;
+        let good_url = serve(Arc::new(body.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let model = spec(&body, vec![bad_url, good_url]);
+        let path = store.ensure(&model, |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn override_with_wrong_content_is_not_used() {
+        let body = vec![1u8; 1000];
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake.gguf");
+        std::fs::write(&fake, vec![2u8; 1000]).unwrap();
+        let store = ModelStore::new(
+            dir.path().join("models"),
+            HashMap::from([("tiny.gguf".to_string(), fake)]),
+        )
+        .unwrap();
+        let model = spec(&body, vec![]);
+        assert!(matches!(store.ensure(&model, |_, _| {}).await, Err(ModelError::Unavailable { .. })));
+    }
+}

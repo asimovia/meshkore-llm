@@ -56,6 +56,52 @@ pub struct NodeConfig {
     pub max_concurrent_tasks: u32,
     pub poll_interval_ms: u64,
     pub hardware_info: String,
+    #[serde(default)]
+    pub pool: NodePoolConfig,
+}
+
+/// `[node.pool]`: run the node as a member of the shared LLM pool.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct NodePoolConfig {
+    /// Pool mode replaces the legacy Qwen2 worker when enabled.
+    pub enabled: bool,
+    /// Lend memory and compute at start-up. Spending credits only needs the
+    /// node running, not lending.
+    pub lend: bool,
+    /// Share of accelerator memory lent to the pool, 0.1 to 0.9.
+    pub memory_fraction: f32,
+    /// Local OpenAI-compatible endpoint, bound to 127.0.0.1 only.
+    pub local_api_port: u16,
+    /// Directory with `llama-server` and `ggml-rpc-server`. Defaults to PATH.
+    pub engine_dir: Option<PathBuf>,
+    /// Address other pool members use to reach this machine. Detected from
+    /// the route to the coordinator when unset.
+    pub advertise_host: Option<String>,
+    pub rpc_port: u16,
+    pub head_port: u16,
+    /// Use an existing file for a catalog entry, keyed by catalog file name.
+    pub model_files: std::collections::HashMap<String, PathBuf>,
+    /// Identity, settings and engine logs. Defaults to `~/.hyverk`; set it to
+    /// run two nodes on one machine.
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Default for NodePoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lend: true,
+            memory_fraction: 0.5,
+            local_api_port: 17080,
+            engine_dir: None,
+            advertise_host: None,
+            rpc_port: 50052,
+            head_port: 18200,
+            model_files: Default::default(),
+            state_dir: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +123,7 @@ impl Default for HyverkConfig {
                 max_concurrent_tasks: 1,
                 poll_interval_ms: 1000,
                 hardware_info: String::new(),
+                pool: NodePoolConfig::default(),
             },
             coordinator: CoordinatorConfig {
                 grpc_port: 17001,
@@ -158,10 +205,19 @@ pub fn load_config(path: &str) -> Result<HyverkConfig, crate::error::HyverkError
 
     // Expand tilde in paths
     config.node.models_dir = expand_tilde(&config.node.models_dir);
+    let pool = &mut config.node.pool;
+    pool.engine_dir = pool.engine_dir.as_ref().map(expand_tilde);
+    pool.state_dir = pool.state_dir.as_ref().map(expand_tilde);
+    for path in pool.model_files.values_mut() {
+        *path = expand_tilde(path);
+    }
 
-    // Always override node name with the stable machine ID (~/.hyverk/node_id).
-    // Prevents duplicate registrations when config.toml name changes across sessions.
-    config.node.name = stable_node_id();
+    // Legacy mode keys registrations on the name, so it is pinned to the stable
+    // machine ID (~/.hyverk/node_id). Pool mode keys on the Ed25519 identity and
+    // keeps the configured name as a display label.
+    if !config.node.pool.enabled {
+        config.node.name = stable_node_id();
+    }
 
     Ok(config)
 }
