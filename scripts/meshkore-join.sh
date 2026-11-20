@@ -2,11 +2,11 @@
 # Join MeshKore via cluster invite and write .meshkore.local (gitignored).
 # Channel/hub come from .meshkore/public/cluster.yaml.
 # Invite URL is NOT in the public repo:
-#   MESHKORE_INVITE='https://hub.../agents/invites/<nonce>/join' bash scripts/meshkore-join.sh
+#   MESHKORE_INVITE='https://api.meshkore.com/agents/invites/<nonce>/join' bash scripts/meshkore-join.sh
 # or put "invite" in gitignored .meshkore.local before joining.
 #
-# Corporate networks often block hub.meshkore.com — use the relay for the join POST:
-#   MESHKORE_HUB_URL=https://meshkore-relay.fly.dev bash scripts/meshkore-join.sh
+# Join POST host. Override if a network blocks api.meshkore.com:
+#   MESHKORE_HUB_URL=https://api.meshkore.com bash scripts/meshkore-join.sh
 #
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,7 +14,7 @@ cd "$ROOT"
 
 _HOST="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | cut -c1-20)"
 AGENT_ID="${MESHKORE_AGENT_ID:-hyverk-contributor-${_HOST:-dev}}"
-HUB_URL="${MESHKORE_HUB_URL:-https://meshkore-relay.fly.dev}"
+HUB_URL="${MESHKORE_HUB_URL:-https://api.meshkore.com}"
 HUB_URL="${HUB_URL%/}"
 
 OUT="$(mktemp)"
@@ -75,7 +75,7 @@ if not mo:
 nonce = mo.group(1)
 legacy = m.get("legacy_hub") or {}
 bootstrap = m.get("bootstrap") or {}
-canonical = (bootstrap.get("hub") or "https://hub.meshkore.com").rstrip("/")
+canonical = (bootstrap.get("hub") or "https://api.meshkore.com").rstrip("/")
 channel = legacy.get("channel_id") or ""
 
 def sq(s: str) -> str:
@@ -101,7 +101,7 @@ curl -sS -m 60 \
   -o "$OUT"
 
 if grep -qi '<!doctype html' "$OUT"; then
-  echo "ERROR: Got HTML instead of JSON (firewall / wrong host). Try MESHKORE_HUB_URL=https://meshkore-relay.fly.dev" >&2
+  echo "ERROR: Got HTML instead of JSON (firewall / wrong host). Check MESHKORE_HUB_URL (default https://api.meshkore.com)" >&2
   exit 1
 fi
 

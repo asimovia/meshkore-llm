@@ -87,6 +87,7 @@ training/tokenizer.json
 .meshkore/roadmap/state.json
 .meshkore/roadmap/state.js
 .meshkore/scripts/
+.meshkore/workflows/log/
 .meshkore.local
 .meshkore-incoming.jsonl
 .meshkore-listener.state.json
