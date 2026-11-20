@@ -92,8 +92,8 @@ This repo adopts the [MeshKore Standard](https://meshkore.com/standard) for agen
 - Secrets: `.meshkore/credentials/` and `.meshkore.local` (**never commit**)
 
 ```bash
-MESHKORE_INVITE='https://hub.meshkore.com/agents/invites/<nonce>/join' \
-  MESHKORE_HUB_URL=https://meshkore-relay.fly.dev \
+MESHKORE_INVITE='https://api.meshkore.com/agents/invites/<nonce>/join' \
+  MESHKORE_HUB_URL=https://api.meshkore.com \
   bash scripts/meshkore-join.sh
 python3 scripts/meshkore-dump-inbox.py
 ```

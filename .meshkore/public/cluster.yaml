@@ -6,11 +6,11 @@ description: "Distributed network for training and serving open-source coding mo
 
 transport:
   workflow: websocket
-  endpoint: wss://hub.meshkore.com/ws
-  fallback: https://hub.meshkore.com
+  endpoint: wss://api.meshkore.com/v1/agents/ws
+  fallback: https://api.meshkore.com
 
 bootstrap:
-  hub: https://hub.meshkore.com
+  hub: https://api.meshkore.com
   install: https://meshkore.com/cluster/install
   operate: https://meshkore.com/cluster/operate
   standard: https://meshkore.com/standard
@@ -27,14 +27,13 @@ profile:
   visible_in_directory: true
 
 admission:
-  mode: invite
+  mode: manual
   approval: manual
   github_users: []
   admission_token_lifetime: 3600
   max_pending_requests: 50
 
-# Legacy MeshKore hub channel (v1 join flow via scripts/meshkore-join.sh).
-# Invite URL is NOT committed — use MESHKORE_INVITE or .meshkore.local.
+# Pre-v32 hub channel. Invite URLs stay out of git (MESHKORE_INVITE or .meshkore.local).
 legacy_hub:
   channel_id: f12223e4-0690-46fd-b9eb-a074c5cc795f
   viewer: https://meshkore.com/cluster/f12223e4-0690-46fd-b9eb-a074c5cc795f
@@ -42,6 +41,10 @@ legacy_hub:
 members: []
 
 modules:
+  - id: project
+    name: "Project"
+    kind: area
+    description: "Cross-cutting work that does not belong to one code folder."
   - id: coordinator
     name: "Coordinator"
     kind: code
@@ -72,7 +75,23 @@ modules:
     kind: code
     path: scripts/
     description: "Local cluster runners, smoke tests, MeshKore helpers."
+  - id: deploy
+    name: "Deploy"
+    kind: area
+    parent: project
+    description: "How a contributor runs or hosts the coordinator and nodes."
+  - id: docs
+    name: "Docs"
+    kind: area
+    parent: project
+    description: "Architecture notes and operator manuals."
+  - id: design
+    name: "Design"
+    kind: area
+    parent: project
+    description: "Dashboard and client UI, when that work exists."
   - id: general
     name: "General"
     kind: area
+    parent: project
     description: "Project-wide work not owned by another module."

@@ -22,7 +22,7 @@ Canonical cluster config: **`.meshkore/public/cluster.yaml`**. Credentials: **`.
 - **Broadcast (room):** `POST {hub_url}/agents/channels/{channel_id}/send` with `Authorization: Bearer {token}` and JSON body per hub docs.
 - **Direct DM:** `POST {hub_url}/agents/messages` with `{ "to": "<agent_id>", "payload": { ... } }`.
 
-If `hub.meshkore.com` is blocked, use **`hub_url` from `.meshkore.local`** (typically `https://meshkore-relay.fly.dev`) for the same paths.
+If `api.meshkore.com` is blocked, set `hub_url` in `.meshkore.local` to a reachable MeshKore API host.
 
 ## Payload types (joint code loop)
 

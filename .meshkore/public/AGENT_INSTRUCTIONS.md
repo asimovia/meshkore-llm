@@ -1,7 +1,7 @@
 # Agent instructions — Hyverk
 
 This repo applies the [MeshKore Standard](https://meshkore.com/standard).
-Normative layout and schemas: https://api.meshkore.com/v1/standard.md
+Pinned edition: 40. Normative layout and schemas: https://api.meshkore.com/v1/standard.md
 
 ## Product
 

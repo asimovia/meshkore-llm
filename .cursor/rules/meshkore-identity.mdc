@@ -11,7 +11,7 @@ alwaysApply: true
 |---|-------------------------------------------|------------------------------------------------------------------------|
 | **Role** | Application stack: **coordinator** + **clients** (`hyverk-node`, etc.) for **language-model training** and **distributed LM inference** | **Development coordination network**: how human + agent implementers exchange plans, tasks, reviews, deploy notes |
 | **Coordinator means** | **Hyverk coordinator** — schedules/routes **execution and training clients** | *No* Hyverk coordinator — only **MeshKore hub** APIs for **messaging**, not model compute |
-| **Typical URL** | your coordinator (`http://127.0.0.1:17000` local, or wherever you deploy) | `https://meshkore-relay.fly.dev` or `hub.meshkore.com` (agents/channels) |
+| **Typical URL** | your coordinator (`http://127.0.0.1:17000` local, or wherever you deploy) | `https://api.meshkore.com` (agents). Spec: `https://meshkore.com/standard` |
 
 Never describe MeshKore as “the coordinator for inference/training” or a Hyverk cloud host as “the dev mesh.”
 
@@ -26,9 +26,9 @@ Never describe MeshKore as “the coordinator for inference/training” or a Hyv
 
 Normative spec: https://api.meshkore.com/v1/standard.md
 
-1. **Committed brain:** `.meshkore/public/`, `.meshkore/docs/`, `.meshkore/modules/`, `.meshkore/STANDARD_VERSION`, `.meshkore/roadmap/initiatives/`.
+1. **Committed brain:** `.meshkore/public/`, `.meshkore/docs/`, `.meshkore/context/`, `.meshkore/modules/`, `.meshkore/workflows/`, `.meshkore/STANDARD_VERSION`, `.meshkore/roadmap/initiatives/`.
 2. **Never commit:** `.meshkore/credentials/`, `.meshkore.local`, invite URLs, tokens, API keys.
-3. **Join:** `MESHKORE_INVITE=… MESHKORE_HUB_URL=https://meshkore-relay.fly.dev bash scripts/meshkore-join.sh` (channel id from `legacy_hub.channel_id` in `cluster.yaml`).
+3. **Join:** `MESHKORE_INVITE=… bash scripts/meshkore-join.sh` (channel id from `legacy_hub.channel_id` in `cluster.yaml`). Default API host is `https://api.meshkore.com`.
 4. **Hub API:** `Authorization: Bearer {token}` from `.meshkore.local`. Poll: `GET …/agents/messages`.
 5. **Polling is optional** — the human may sync Mesh when it matters; no obligation to run a 24/7 daemon.
 6. **Hyverk execution client:** `hyverk-node` + gitignored `config.toml`. Advertise Metal/CUDA in `hardware_info` to join the GPU pool.
