@@ -12,6 +12,8 @@ status: active
 |------|--------|
 | [architecture/overview.md](architecture/overview.md) | System shape |
 | [architecture/distributed-inference.md](architecture/distributed-inference.md) | Layer-parallel inference |
+| [architecture/model-tiers.md](architecture/model-tiers.md) | Which model fits which pool size |
+| [../roadmap/initiatives/open-llm-pool.md](../roadmap/initiatives/open-llm-pool.md) | Plan for the public pool at llm.meshkore.com |
 | [deploy/local-cluster.md](deploy/local-cluster.md) | Run on a LAN |
 | [conventions/meshkore.md](conventions/meshkore.md) | MeshKore edition 40 |
 | [../context/overview.md](../context/overview.md) | Invariants loaded into agent briefings |

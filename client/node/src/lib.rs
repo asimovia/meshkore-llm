@@ -1,6 +1,7 @@
 pub mod coordinator_client;
 pub mod inference_worker;
 pub mod layer_worker;
+pub mod pool;
 pub mod worker;
 pub mod ws_worker;
 

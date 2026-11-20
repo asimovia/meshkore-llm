@@ -1,0 +1,105 @@
+---
+title: "Model tiers by pool size"
+category: architecture
+updated: 2026-11-20
+owner: hyverk-lead
+status: draft
+---
+
+# Model tiers by pool size
+
+Which open-weight reasoning model the pool can serve, given how many machines
+are online and how much memory each one lends. The pool always serves the
+strongest model that fits under the host budget with replication. When the
+pool grows past the next row, the model moves up.
+
+Figures are estimates from public model cards (November 2026). Every row is
+validated with a measured run before it goes live.
+
+## Assumptions
+
+- **Host budget:** a node lends at most 50% of its memory by default. A Mac
+  with 48 GB lends about 22 GB to weights after OS overhead. An RTX 4060 lends
+  4 GB of VRAM.
+- **Footprint:** weights in the format below, plus 15% for KV cache (32K
+  context, a few concurrent requests) and buffers.
+- **Replication:** every layer range lives on at least two nodes, so one
+  machine going offline does not stop the model. The "with replication"
+  column is the real target for the open pool. The "minimum" column is for a
+  trusted LAN cluster that accepts downtime.
+- **Machine unit:** "Mac 48" means a 48 GB Apple Silicon machine at the
+  default budget. Larger machines count for more (a 128 GB Mac at 50% is about
+  three units).
+
+## Tiers
+
+| Tier | Model | Params (total / active) | Weights | Footprint | Mac 48 min | Mac 48 with replication | License |
+|------|-------|-------------------------|---------|-----------|-----------:|------------------------:|---------|
+| T0 | Qwen3.8-27B | 27B dense | 31 GB FP8 | ~36 GB | 2 | 4 | Apache 2.0 |
+| T1 | DeepSeek-V4-Flash-0731 | 284B / 13B | 167 GB FP8 + FP4 experts | ~192 GB | 9 | 18 | MIT |
+| T2 | GLM-5.3-Flash | 320B / 18B | 328 GB FP8 | ~377 GB | 18 | 36 | MIT |
+| T3 | DeepSeek-V4.1-Flash | 552B / 16B decode | 510 GB FP8 + FP4 experts | ~587 GB | 27 | 54 | MIT |
+| T4 | GLM-5.3 | 753B | 756 GB FP8 | ~870 GB | 40 | 80 | GLM-5.3 License |
+| T5 | Kimi K3 | 2.8T / 104B | 1,561 GB MXFP4 (QAT) | ~1,795 GB | 82 | 164 | Kimi K3 License |
+
+Reference points that are not on the ladder:
+
+- **gpt-oss-120b** (65 GB, Apache 2.0) fits four Mac 48 units but scores below
+  Qwen3.8-27B on reasoning benchmarks (GPQA Diamond 80.1 against 89.2). It
+  is not an upgrade over T0.
+- **Qwen3.8-Flash-Next** (125B / 6B) scores well, but its license needs a
+  separate agreement for model-as-a-service use, which is what a public pool
+  is.
+- **Community 4-bit builds** (GGUF Q4) roughly halve the FP8 footprint, so
+  GLM-5.3-Flash at Q4 is about 10 Mac 48 units. Quality of a post-training
+  quantization is unknown until measured. Kimi K3 and gpt-oss were trained at
+  MXFP4, so their published scores already are the quantized scores.
+
+## Licenses
+
+MIT and Apache 2.0 allow a free shared service with no extra terms. The GLM-5.3
+and Kimi K3 licenses add conditions for model-as-a-service businesses above a
+revenue threshold. A tier with a custom license goes live only after the terms
+are read against how `llm.meshkore.com` is run.
+
+## Speed
+
+Tokens pass through every layer range in order, so one request runs on one
+node at a time. Splitting a model does not make one request faster than a
+single machine that could hold it; what it buys is the ability to hold the
+model at all, and more total throughput when many requests run at once.
+
+Decode speed for a mixture-of-experts model is bound by memory bandwidth of
+the active experts, so each stage is fast. The cost that grows with the pool
+is network latency: every hop between nodes adds one round trip per generated
+token.
+
+| Hops per token | Round trip per hop | Network cost per token | Ceiling from network alone |
+|---------------:|-------------------:|-----------------------:|---------------------------:|
+| 2 (LAN) | 1 ms | 2 ms | ~500 tok/s |
+| 9 (same city) | 10 ms | 90 ms | ~11 tok/s |
+| 27 (same region) | 20 ms | 540 ms | ~2 tok/s |
+| 27 (cross continent) | 80 ms | 2.2 s | ~0.5 tok/s |
+
+A reasoning model writes thousands of thinking tokens before the answer, so
+the bottom rows mean answers in tens of minutes. The scheduler keeps hops low:
+fewer and larger nodes per route, and routes built from nodes close to each
+other.
+
+## Measured
+
+Phase 1 runs on llama.cpp (`llama-server` head plus `ggml-rpc-server`
+workers) at commit `8e78624`, flash attention on, KV cache at q8_0, 32K
+context per slot, two slots. Generation speed is the llama.cpp `timings`
+figure for a reply of about 400 tokens.
+
+| Date | Model | Machines | Split | Prompt tok/s | Generation tok/s | Ready after assignment |
+|------|-------|----------|-------|-------------:|-----------------:|-----------------------:|
+| 2026-11-20 | Qwen3.6-35B-A3B Q4_K_M | 1 x M5 Pro 48 GB, fraction 0.55 | none | 54 to 180 | 25.3 | 5 s (file in page cache) |
+| 2026-11-20 | Qwen3.6-35B-A3B Q4_K_M | 2 nodes on the same M5 Pro, fraction 0.3 each | layers over loopback RPC | 24 | 22.6 | 68 s |
+
+The two-node row runs both halves on one GPU, so it measures what the RPC
+layer costs (about 11% of generation speed) and not what a second machine
+adds. Time to first streamed token was 667 ms for a 20-token prompt through
+the local node API. The next row to fill is two Macs over the LAN with
+Qwen3.6-27B Q8_0, which needs both at the default budget.

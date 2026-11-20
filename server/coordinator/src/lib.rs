@@ -5,6 +5,8 @@ pub mod layer_training;
 pub mod metrics;
 pub mod model_paths;
 pub mod node_stats;
+pub mod pool;
+pub mod pool_api;
 pub mod registry;
 pub mod router;
 pub mod serving_clusters;
@@ -166,7 +168,8 @@ pub async fn run_coordinator(
         rag_store,
         counters: counters.clone(),
         started_at_secs,
-    });
+    })
+    .merge(pool_api::router(start_pool(shutdown.clone())?));
     let listener = tokio::net::TcpListener::bind(&http_addr).await?;
     info!(%http_addr, "HTTP server listening");
 
@@ -177,6 +180,41 @@ pub async fn run_coordinator(
             .await
     });
 
+    run_until_exit(grpc_handle, http_handle).await
+}
+
+/// Pool scheduler with the built-in catalog, or `HYVERK_CATALOG` when set.
+fn start_pool(
+    shutdown: CancellationToken,
+) -> Result<Arc<pool::PoolHub>, Box<dyn std::error::Error + Send + Sync>> {
+    let catalog = match std::env::var("HYVERK_CATALOG") {
+        Ok(path) if !path.is_empty() => {
+            hyverk_pool::catalog::Catalog::parse(&std::fs::read_to_string(&path)?)?
+        }
+        _ => hyverk_pool::catalog::Catalog::builtin(),
+    };
+    info!(
+        models = ?catalog.ranked().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        "Pool catalog loaded"
+    );
+    let hub = Arc::new(pool::PoolHub::new(catalog, pool::PoolConfig::from_env()));
+    let ticker = hub.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = every.tick() => ticker.tick(),
+            }
+        }
+    });
+    Ok(hub)
+}
+
+async fn run_until_exit<A: std::fmt::Debug, B: std::fmt::Debug>(
+    grpc_handle: tokio::task::JoinHandle<A>,
+    http_handle: tokio::task::JoinHandle<B>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::select! {
         r = grpc_handle => {
             error!("gRPC server exited: {:?}", r);

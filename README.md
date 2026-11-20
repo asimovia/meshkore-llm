@@ -83,6 +83,13 @@ HYVERK_CONFIG=./config.toml ./target/release/hyverk-node
 
 Use a **gitignored** `config.toml` with `coordinator_url`, `node.name`, and `hardware_info` (see **Config** below).
 
+### LLM pool (phase 1, trusted LAN)
+
+With `[node.pool] enabled = true`, `hyverk-node` lends a share of its memory
+(50% by default) and the coordinator serves the strongest catalog model that
+fits, split across machines with llama.cpp RPC. Each machine calls it on
+`http://127.0.0.1:17080/v1/chat/completions`. Setup: `scripts/POOL.md`.
+
 ## MeshKore Standard
 
 This repo adopts the [MeshKore Standard](https://meshkore.com/standard) for agentic collaboration:
@@ -117,6 +124,7 @@ client/
 
 shared/
   core/            Config, errors
+  pool/            LLM pool: catalog, placement, node identity, wire protocol
   proto/           gRPC protobuf definitions
   comms/           WebSocket protocol messages
   training/        LoRA fine-tuning (candle)
@@ -140,6 +148,9 @@ scripts/           Local cluster + MeshKore helpers
 | `/api/v1/ws-inference` | POST | Distributed inference via WebSocket chain |
 | `/api/v1/dataset/stats` | GET | Training dataset statistics |
 | `/api/v1/layer-training/rounds` | GET | Training round status |
+| `/pool/v1/status` | GET | Pool state: model, members, lent memory |
+| `/pool/v1/ws` | GET | Pool node session (signed, WebSocket) |
+| `/pool/v1/route` | POST | Current head for a signed node request |
 
 ## Config
 

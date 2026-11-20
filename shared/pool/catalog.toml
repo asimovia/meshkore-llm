@@ -1,0 +1,45 @@
+# Models the pool can serve, in GGUF form for llama.cpp.
+#
+# The coordinator serves the highest `rank` that fits the lending nodes; see
+# .meshkore/docs/architecture/model-tiers.md for the ladder and the criteria.
+#
+# Every file carries its byte size and sha256. A node refuses a download that
+# does not match both, and a local file is only used when its size matches.
+# Add an entry only after checking size and hash against the published file.
+#
+# footprint = weights * (100 + overhead_pct) / 100. The overhead covers the
+# KV cache for `context` tokens across `parallel` slots plus compute buffers.
+
+[[model]]
+id = "qwen3.6-35b-a3b-q4km"
+name = "Qwen3.6 35B-A3B (Q4_K_M)"
+rank = 10
+license = "Apache-2.0"
+params_total_b = 35.0
+params_active_b = 3.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+
+[[model.files]]
+name = "qwen3.6-35b-a3b-q4km.gguf"
+bytes = 22134528992
+sha256 = "3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d"
+urls = ["https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d"]
+
+[[model]]
+id = "qwen3.6-27b-q8"
+name = "Qwen3.6 27B (Q8_0)"
+rank = 20
+license = "Apache-2.0"
+params_total_b = 27.0
+params_active_b = 27.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+
+[[model.files]]
+name = "qwen3.6-27b-q8_0.gguf"
+bytes = 28595762464
+sha256 = "e9e38d42af2771caf6bfb658b8c6819cb75d94750feea3dcb19cabaa92778e24"
+urls = ["https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:e9e38d42af2771caf6bfb658b8c6819cb75d94750feea3dcb19cabaa92778e24"]

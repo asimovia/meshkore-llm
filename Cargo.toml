@@ -14,6 +14,7 @@ members = [
     "shared/comms",
     "shared/training",
     "shared/synthesis",
+    "shared/pool",
 ]
 resolver = "2"
 

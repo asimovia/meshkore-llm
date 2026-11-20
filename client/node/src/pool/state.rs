@@ -1,0 +1,137 @@
+//! Files a pool node keeps between runs: its key and the owner's settings.
+//!
+//! `identity.key` holds the 32-byte Ed25519 secret and is created with mode
+//! 0600. Losing it means a new node id (and, once credits exist, starting
+//! from zero), so it is written atomically and never rewritten.
+
+use hyverk_pool::identity::NodeKey;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct StateDir {
+    root: PathBuf,
+}
+
+/// What the owner can change at runtime from the tray app or local API.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub lending: bool,
+    pub memory_fraction: f32,
+}
+
+impl StateDir {
+    pub fn new(root: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir_all(root.join("logs"))?;
+        Ok(Self { root })
+    }
+
+    pub fn default_root() -> PathBuf {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".hyverk")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn logs(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn models(&self) -> PathBuf {
+        self.root.join("models")
+    }
+
+    pub fn load_or_create_key(&self) -> std::io::Result<NodeKey> {
+        let path = self.root.join("identity.key");
+        match std::fs::read(&path) {
+            Ok(bytes) => NodeKey::from_secret(&bytes).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = NodeKey::generate();
+                write_private_atomic(&path, &key.secret_bytes())?;
+                Ok(key)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Saved settings, or `defaults` on first run or unreadable file.
+    pub fn load_settings(&self, defaults: Settings) -> Settings {
+        std::fs::read(self.settings_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(defaults)
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+        write_atomic(&self.settings_path(), &json)
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.root.join("pool_settings.json")
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_is_created_once_and_reloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = StateDir::new(dir.path().to_path_buf()).unwrap();
+        let a = s.load_or_create_key().unwrap();
+        let b = s.load_or_create_key().unwrap();
+        assert_eq!(a.node_id(), b.node_id());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("identity.key")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_and_default_on_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = StateDir::new(dir.path().to_path_buf()).unwrap();
+        let d = Settings { lending: true, memory_fraction: 0.5 };
+        assert_eq!(s.load_settings(d), d);
+        let changed = Settings { lending: false, memory_fraction: 0.3 };
+        s.save_settings(&changed).unwrap();
+        assert_eq!(s.load_settings(d), changed);
+        std::fs::write(dir.path().join("pool_settings.json"), b"{not json").unwrap();
+        assert_eq!(s.load_settings(d), d);
+    }
+}

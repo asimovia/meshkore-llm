@@ -28,6 +28,7 @@ base64 = "0.22"
 reqwest = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 hyverk-comms = { path = "../../shared/comms" }
+hyverk-pool = { path = "../../shared/pool" }
 axum-extra = { version = "0.10", features = ["typed-header"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
