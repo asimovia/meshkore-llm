@@ -214,6 +214,46 @@ reputation, abuse limits on the control plane.
 next row with replication. Several models at once once the pool is large
 enough, each with its own replicas. Tools and MCP in the node app.
 
+## Where each part runs
+
+| Part | Host | Why |
+|------|------|-----|
+| Node identity, credit ledger, rate limits | Cloudflare Worker with D1 (Durable Object if a balance needs strict ordering) | Short requests, no long-lived state of its own |
+| Pool hub (coordinator) | One small Fly machine | Holds a WebSocket per node and the live plan in memory; the existing Rust service as is |
+| Relay for nodes behind NAT | Fly | Cloudflare proxies HTTP and WebSocket, not the raw TCP between nodes |
+| Node to node traffic | Direct, or through the relay | llama.cpp RPC has no authentication or encryption, so it stays on a trusted network until the own stage engine (P3) brings TLS and signed peers |
+
+Cloudflare alone does not cover the coordinator or the data plane. Nothing is
+deployed before P2, and P2 only makes sense once strangers can join, which
+needs P3. Until then the three owned machines run on the LAN or Tailscale.
+
+## Trust and credits (deferred)
+
+Not designed yet. The threats to cover before any credit is worth something:
+
+- **Claiming work not done.** A node reports tokens it never served.
+- **Serving less than promised.** Lower quantization, skipped layers or a
+  smaller model behind the same name.
+- **Farming.** Fake nodes to collect starter credits, or a node that calls
+  itself to mint credits.
+- **Reading traffic.** A node sees the activations of the layers it holds.
+
+Starting points, to be tested and not yet decided:
+
+- Credits move from the node that spends to the node that serves, minus a
+  fee. They are not minted per token, so a node calling itself gains nothing.
+  The only minted amount is a small starter balance.
+- Starter balance limited per identity and released after real lending
+  hours, to make farming slow.
+- Receipts signed by the head and the requesting node; the coordinator only
+  credits what both sign.
+- Random replay of a request on a trusted node at temperature 0, comparing
+  the top tokens (not bitwise, hardware differs). Repeated mismatches
+  reduce a node's reputation and then its share.
+- A central ledger is enough while we run the coordinator. A blockchain or
+  another decentralized ledger only pays off if we give up running it; that
+  decision waits until the pool has real outside users.
+
 ## Decisions
 
 - 2026-11-20. Host budget is a per-host setting, 50% of memory by default.
@@ -242,3 +282,4 @@ enough, each with its own replicas. Tools and MCP in the node app.
 | POOL5 | inference | Two Macs over the LAN, then the RTX 4060 | todo |
 | POOL6 | coordinator | `pool` field (`trusted`, `open`) on routes | todo |
 | POOL7 | shared | Qwen3.8-27B catalog entry with verified hashes | todo |
+| POOL8 | coordinator | Credit ledger and anti-cheat design (deferred to P4) | deferred |
