@@ -92,3 +92,7 @@ training/tokenizer.json
 .meshkore-incoming.jsonl
 .meshkore-listener.state.json
 CLAUDE.md
+
+# Pool hub image: tracked, it holds no secret
+!/server/pool-hub/deploy/Dockerfile
+!/.dockerignore

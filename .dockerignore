@@ -1,0 +1,15 @@
+.git
+**/target
+**/node_modules
+client/tray
+.meshkore
+.cursor
+training
+inference
+**/*.gguf
+**/*.safetensors
+**/*.db
+**/config.toml
+**/*.key
+.meshkore.local
+.env
