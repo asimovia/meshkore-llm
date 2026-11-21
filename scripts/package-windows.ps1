@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 #
-# Needs Rust (MSVC toolchain), Node.js and, for the .msi, the WiX tools that
+# Needs Rust (MSVC toolchain), protoc, Node.js and, for the .msi, the WiX tools that
 # Tauri downloads on first use. The engines are the Vulkan build of
 # llama.cpp, which runs on NVIDIA, AMD and Intel GPUs with a current driver.
 #

@@ -31,7 +31,9 @@ Lending needs one of:
 A machine with neither can still run a node to use the pool, with lending
 off.
 
-Tools: `curl`, `tar`, and Rust from <https://rustup.rs> to build the node.
+Tools: `curl`, `tar`, Rust from <https://rustup.rs> and `protoc`
+(`brew install protobuf`, `apt install protobuf-compiler`) to build the
+node.
 Disk: about 25 GB for the model the pool serves now, more for larger ones.
 
 ### 1. Get llama.cpp

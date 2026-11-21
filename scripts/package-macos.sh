@@ -3,6 +3,8 @@
 #
 #   scripts/package-macos.sh
 #
+# Needs Rust, protoc (brew install protobuf) and Node.js.
+#
 # Unsigned by default, which runs on the build machine and nowhere else
 # without a Gatekeeper override. For a release, export before running:
 #
