@@ -13,7 +13,7 @@ up, run and use a node without a human filling anything in.
 ## Docs
 
 - [Overview](https://llm.meshkore.com/docs/index.md): what the pool is and how a request travels
-- [Join](https://llm.meshkore.com/docs/join.md): build and run a node, step by step, written for agents
+- [Join](https://llm.meshkore.com/docs/join.md): the desktop app, or the pinned llama.cpp release plus `hyverk-node pool`, step by step for agents
 - [Use](https://llm.meshkore.com/docs/use.md): call the model through the local endpoint
 - [Security](https://llm.meshkore.com/docs/security.md): what is protected, how, and the known gaps
 - [Credits](https://llm.meshkore.com/docs/credits.md): what lending will earn, and what is not built yet
@@ -27,4 +27,4 @@ up, run and use a node without a human filling anything in.
 
 ## Source
 
-- [Repository](https://github.com/capitaharlock/hyverk.com): `client/node` (the node), `server/pool-hub` (the hub and this site)
+- [Repository](https://github.com/capitaharlock/hyverk.com): `client/node` (the node), `client/tray` (the desktop app), `server/pool-hub` (the hub and this site)

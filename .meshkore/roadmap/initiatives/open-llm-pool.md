@@ -173,20 +173,24 @@ One daemon, two ways to run it.
   supervises the stage engine (llama.cpp / ggml), applies the host budget,
   talks to the control plane and serves the local endpoint. The source stays
   readable with module docs and a short architecture page per crate.
-- **From source:** `cargo run -p hyverk-node` with `config.toml`, as today.
-- **Desktop app:** a Tauri shell around the same core, with a tray icon
-  (menu bar on macOS, notification area on Windows): on, pause, sleep until
-  a time, resource slider, credits balance, model and tier in use. Starts at
-  login when the user allows it.
+- **From source:** `hyverk-node pool` with no config (defaults to the public
+  hub), or `config.toml` for every key.
+- **Desktop app (POOL14, built):** `client/tray`, a Tauri shell with the
+  node as a sidecar and llama.cpp b12606 as resources. Menu bar on macOS,
+  notification area on Windows: status of the machine and the pool, lend
+  on or off, share 25/50/75/90%, dashboard, node log, start at login,
+  quit. Lending stays off until the user switches it on. Still to come:
+  sleep until a time, credits balance.
 
-Distribution notes to settle in P2:
+Distribution (2026-11-21, details in POOL14):
 
-- **macOS.** The Mac App Store sandbox limits background services, launching
-  helper binaries and downloading large model files outside the container. A
-  notarized Developer ID build (direct download) has none of those limits.
-  The store build is checked against review rules before we commit to it.
-- **Windows.** Microsoft Store accepts packaged desktop apps (MSIX); a signed
-  installer from our site is the fallback.
+- **macOS.** Developer ID signed and notarized `.dmg`, downloaded from our
+  site. The Mac App Store needs the App Sandbox and reviews against 2.4.2
+  (no unrelated background processes, which lending compute is close to),
+  so it is a later try with a sandboxed variant, not the launch channel.
+- **Windows.** Signed NSIS setup and `.msi` from our site; the same `.msi`
+  or `.exe` can go to the Microsoft Store as a Win32 app. Engines ship in the
+  package because Store policy forbids downloading code.
 - **Mobile.** Phones do not have the memory to hold layers. A Play Store or
   App Store app can later be a client that spends the credits of the user's
   desktop node; it is not a node.
@@ -319,6 +323,11 @@ Starting points, to be tested and not yet decided:
 - 2026-11-21. No registration. The node key is the identity; docs are
   Markdown for agents (`/llms.txt`).
 - 2026-11-21. MCP lives in the node, not the hub (POOL12).
+- 2026-11-21. The pool pins the official llama.cpp release b12606 instead of
+  a source commit, so desktop packages, agents and servers run the same
+  build without compiling it.
+- 2026-11-21. An installed app does not lend until its owner says so; the
+  command line keeps `--lend` for agents and servers.
 
 ## Open decisions
 
@@ -344,3 +353,5 @@ Starting points, to be tested and not yet decided:
 | POOL11 | pool-hub | Hub on Fly at llm.meshkore.com | todo |
 | POOL12 | client | MCP server in the node for autonomous agents | todo |
 | POOL13 | client | Load worker weights from the local GGUF instead of the relay | todo |
+| POOL14 | client | Desktop app and installers for macOS and Windows | in_progress |
+| POOL15 | pool-hub | Refuse nodes on another llama.cpp build | todo |
