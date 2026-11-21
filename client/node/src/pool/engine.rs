@@ -17,6 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
+#[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// llama.cpp KV cache in q8_0 halves its memory against f16 with no
 /// measurable quality loss on these models.
@@ -29,13 +30,19 @@ pub struct Binaries {
 }
 
 impl Binaries {
-    /// Look in `dir` first, then on PATH. The RPC server is called
-    /// `ggml-rpc-server` in current llama.cpp and `rpc-server` in older builds.
+    /// Look in `dir` when given, otherwise in the folders an installer puts
+    /// the engines in (see [`bundled_dirs`]), then on PATH. The RPC server
+    /// is called `ggml-rpc-server` in current llama.cpp and `rpc-server` in
+    /// older builds.
     pub fn locate(dir: Option<&Path>) -> Result<Self, String> {
+        let dirs: Vec<PathBuf> = match dir {
+            Some(d) => vec![d.to_path_buf()],
+            None => bundled_dirs(),
+        };
         let find = |names: &[&str]| -> Option<PathBuf> {
             for name in names {
                 let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-                if let Some(d) = dir {
+                for d in &dirs {
                     let p = d.join(&exe);
                     if p.is_file() {
                         return Some(p);
@@ -57,6 +64,16 @@ impl Binaries {
             .ok_or("ggml-rpc-server not found; build llama.cpp with -DGGML_RPC=ON")?;
         Ok(Self { server, rpc })
     }
+}
+
+/// Where packaged builds keep llama.cpp, relative to this executable:
+/// `engines/` beside it (Windows installer, plain folder) and
+/// `../Resources/engines` inside a macOS app bundle.
+pub fn bundled_dirs() -> Vec<PathBuf> {
+    let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) else {
+        return Vec::new();
+    };
+    vec![exe_dir.join("engines"), exe_dir.join("../Resources/engines"), exe_dir]
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,10 +197,17 @@ impl Engine {
         lower_priority(&mut cmd);
         let child = cmd.spawn()?;
         info!(generation, role, pid = child.id(), program = %program.display(), "Engine started");
+        let pid_file = log_path.with_extension("pid");
+        if let Some(pid) = child.id() {
+            let _ = std::fs::write(&pid_file, pid.to_string());
+        }
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let (exit_tx, exit_rx) = watch::channel(None);
-        let task = tokio::spawn(supervise(child, stop_rx, exit_tx, role));
+        let task = tokio::spawn(async move {
+            supervise(child, stop_rx, exit_tx, role).await;
+            let _ = std::fs::remove_file(&pid_file);
+        });
         Ok(Self { generation, role, stop: Some(stop_tx), exited: exit_rx, task })
     }
 
@@ -250,6 +274,33 @@ async fn terminate(child: &mut Child) {
     let _ = child.kill().await;
 }
 
+/// Kill engines left by a previous run that ended without stopping them (a
+/// crash, or a tray app that killed the node hard). Their memory would
+/// otherwise stay taken. A pid is only killed if it still runs an engine
+/// binary, since the OS may have reused it.
+pub fn reap_stale(logs: &Path) {
+    let Ok(entries) = std::fs::read_dir(logs) else { return };
+    let mut sys = sysinfo::System::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("pid") {
+            continue;
+        }
+        let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
+        let _ = std::fs::remove_file(&path);
+        let Some(pid) = pid else { continue };
+        let pid = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        if let Some(p) = sys.process(pid) {
+            let name = p.name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("llama-server") || name.contains("rpc-server") {
+                warn!(pid = pid.as_u32(), %name, "Killing engine left by a previous run");
+                p.kill();
+            }
+        }
+    }
+}
+
 fn lower_priority(cmd: &mut Command) {
     #[cfg(unix)]
     {
@@ -265,7 +316,9 @@ fn lower_priority(cmd: &mut Command) {
     #[cfg(windows)]
     {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        // Started from the tray app, a console engine would open a window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
     }
 }
 

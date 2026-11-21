@@ -14,6 +14,7 @@
 //! Lending and spending are separate: a node with lending off still serves
 //! its local endpoint, so its owner can use the pool while lending nothing.
 
+pub mod cli;
 pub mod engine;
 pub mod head;
 pub mod host;
@@ -24,7 +25,7 @@ pub mod session;
 pub mod state;
 
 use hyverk_core::config::{NodeConfig, PoolTransport};
-use hyverk_pool::budget::{self, HostMemory};
+use hyverk_pool::budget::{self, Accelerator, HostMemory};
 use hyverk_pool::catalog::Catalog;
 use hyverk_pool::identity::{self, NodeKey};
 use hyverk_pool::protocol::{EngineState, LinkPurpose, PoolStatus, Route, ROUTE_PATH};
@@ -59,6 +60,8 @@ pub struct Runtime {
     control_http: reqwest::Client,
     route: Mutex<Option<(Route, Instant)>>,
     api_forward: tokio::sync::Mutex<Option<(u64, String, link::Forwarder)>>,
+    /// Cancelled by a signal or by the tray app's `POST /control/shutdown`.
+    pub shutdown: CancellationToken,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -206,7 +209,21 @@ pub async fn run_pool_node(
         lending: pool.lend,
         memory_fraction: budget::clamp_fraction(pool.memory_fraction),
     });
-    let host = host::detect();
+    engine::reap_stale(&state_dir.logs());
+    let binaries = engine::Binaries::locate(pool.engine_dir.as_deref());
+    let mut host = host::detect();
+    let device = match &binaries {
+        Ok(b) => host::pick_gpu(host::probe_devices(&b.server).await),
+        Err(e) => {
+            tracing::warn!(error = %e, "Engine binaries missing; this node can spend but not lend");
+            None
+        }
+    };
+    // A GPU that only the engine sees (AMD or Intel through Vulkan) lends
+    // its memory like a discrete NVIDIA card.
+    if let (Accelerator::None, Some(d)) = (host.accelerator, &device) {
+        host.accelerator = Accelerator::Cuda { vram_bytes: d.total_bytes };
+    }
     let coordinator = config.coordinator_url.trim_end_matches('/').to_string();
 
     let (settings_tx, _) = watch::channel(settings);
@@ -227,11 +244,13 @@ pub async fn run_pool_node(
             .build()?,
         route: Mutex::new(None),
         api_forward: tokio::sync::Mutex::new(None),
+        shutdown: shutdown.clone(),
     });
 
     info!(
         node = %&node_id[..12],
         accelerator = ?rt.host.accelerator,
+        device = device.as_ref().map_or("none", |d| d.name.as_str()),
         ram_gib = rt.host.total_ram_bytes / hyverk_pool::GIB,
         lending = settings.lending,
         budget_gib = rt.budget_if_lending() as f64 / hyverk_pool::GIB as f64,
@@ -241,10 +260,6 @@ pub async fn run_pool_node(
 
     let catalog = Arc::new(Catalog::builtin());
     let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?);
-    let binaries = engine::Binaries::locate(pool.engine_dir.as_deref());
-    if let Err(e) = &binaries {
-        tracing::warn!(error = %e, "Engine binaries missing; this node can spend but not lend");
-    }
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
     let sess = session::Session {
@@ -252,6 +267,7 @@ pub async fn run_pool_node(
         catalog,
         store,
         binaries: binaries.ok(),
+        device: device.map(|d| d.name),
         direct: pool.transport == PoolTransport::Direct,
         advertise_host: pool.advertise_host.clone(),
         rpc_port: pool.rpc_port,
