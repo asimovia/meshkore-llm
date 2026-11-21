@@ -21,12 +21,15 @@ http://127.0.0.1:17080.
 Options:
   --hub URL          Pool hub (default https://llm.meshkore.com, or HYVERK_HUB)
   --name NAME        Label on the dashboard (default: host name)
-  --state-dir DIR    Identity key, settings, models, logs (default ~/.hyverk)
+  --state-dir DIR    Identity key, settings, models, logs (default ~/.hyverk,
+                     or HYVERK_STATE_DIR)
   --engine-dir DIR   Folder with llama-server and ggml-rpc-server
   --api-port PORT    Local API port (default 17080)
+  --lend             Lend on first start (otherwise off until switched on)
   -h, --help         Show this help
 
-A <state-dir>/pool.toml, when present, is read first; flags override it.";
+A <state-dir>/pool.toml, when present, is read first; flags override it.
+Once lending is switched on or off, pool_settings.json keeps that choice.";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct PoolArgs {
@@ -35,6 +38,7 @@ pub struct PoolArgs {
     pub state_dir: Option<PathBuf>,
     pub engine_dir: Option<PathBuf>,
     pub api_port: Option<u16>,
+    pub lend: bool,
     pub help: bool,
 }
 
@@ -53,6 +57,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, S
             "--state-dir" => out.state_dir = Some(PathBuf::from(value()?)),
             "--engine-dir" => out.engine_dir = Some(PathBuf::from(value()?)),
             "--api-port" => out.api_port = Some(value()?.parse().map_err(|_| "--api-port must be a port number")?),
+            "--lend" => out.lend = true,
             "-h" | "--help" => out.help = true,
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
@@ -60,15 +65,26 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, S
     Ok(out)
 }
 
-/// Build the node config for `hyverk-node pool`.
-pub fn node_config(args: &PoolArgs, env_hub: Option<String>) -> Result<NodeConfig, String> {
-    let state_root = args.state_dir.clone().unwrap_or_else(StateDir::default_root);
+/// Build the node config for `hyverk-node pool`. `env_hub` and `env_state`
+/// are `HYVERK_HUB` and `HYVERK_STATE_DIR`, which reach the node through the
+/// desktop app, where there are no flags to pass.
+pub fn node_config(args: &PoolArgs, env_hub: Option<String>, env_state: Option<String>) -> Result<NodeConfig, String> {
+    let state_root = args
+        .state_dir
+        .clone()
+        .or_else(|| env_state.filter(|s| !s.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(StateDir::default_root);
     let file = state_root.join("pool.toml");
+    // An installed app must not start lending memory, and downloading
+    // models, before its owner says so.
     let mut node = if file.is_file() {
         load_pool_config(&file.to_string_lossy()).map_err(|e| e.to_string())?.node
     } else {
-        NodeConfig::default()
+        let mut n = NodeConfig::default();
+        n.pool.lend = false;
+        n
     };
+    node.pool.lend |= args.lend;
     let file_hub = (node.coordinator_url != NodeConfig::default().coordinator_url).then(|| node.coordinator_url.clone());
     node.coordinator_url = args
         .hub
@@ -127,8 +143,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = PoolArgs { state_dir: Some(dir.path().to_path_buf()), ..Default::default() };
 
-        let c = node_config(&base, None).unwrap();
+        let c = node_config(&base, None, None).unwrap();
         assert!(c.pool.enabled);
+        assert!(!c.pool.lend);
+        let lend = PoolArgs { lend: true, state_dir: base.state_dir.clone(), ..Default::default() };
+        assert!(node_config(&lend, None, None).unwrap().pool.lend);
+        let from_env = node_config(&PoolArgs::default(), None, Some(dir.path().display().to_string())).unwrap();
+        assert_eq!(from_env.pool.state_dir.as_deref(), Some(dir.path()));
         assert_eq!(c.coordinator_url, DEFAULT_HUB);
         assert!(!c.name.is_empty() && c.name.chars().count() <= 48);
         assert_eq!(c.pool.state_dir.as_deref(), Some(dir.path()));
@@ -138,13 +159,13 @@ mod tests {
             "[node]\nname = \"from-file\"\ncoordinator_url = \"http://file:1\"\n[node.pool]\nmemory_fraction = 0.8\n",
         )
         .unwrap();
-        let c = node_config(&base, None).unwrap();
+        let c = node_config(&base, None, None).unwrap();
         assert_eq!((c.name.as_str(), c.coordinator_url.as_str()), ("from-file", "http://file:1"));
         assert_eq!(c.pool.memory_fraction, 0.8);
-        assert_eq!(node_config(&base, Some("http://env:2".into())).unwrap().coordinator_url, "http://env:2");
+        assert_eq!(node_config(&base, Some("http://env:2".into()), None).unwrap().coordinator_url, "http://env:2");
 
         let flags = PoolArgs { hub: Some("http://flag:3".into()), name: Some("flag".into()), ..base };
-        let c = node_config(&flags, Some("http://env:2".into())).unwrap();
+        let c = node_config(&flags, Some("http://env:2".into()), None).unwrap();
         assert_eq!((c.name.as_str(), c.coordinator_url.as_str()), ("flag", "http://flag:3"));
     }
 }
