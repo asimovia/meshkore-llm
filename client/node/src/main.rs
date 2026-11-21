@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", cli::USAGE);
                 return Ok(());
             }
-            cli::node_config(&parsed, std::env::var("HYVERK_HUB").ok())?
+            cli::node_config(&parsed, std::env::var("HYVERK_HUB").ok(), std::env::var("HYVERK_STATE_DIR").ok())?
         }
         Some("-h" | "--help") => {
             println!("Usage: hyverk-node [pool [options]]\n\nWithout arguments, reads HYVERK_CONFIG or ./config.toml.\n\n{}", cli::USAGE);
