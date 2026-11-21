@@ -7,7 +7,7 @@ owner: code-agent
 category: inference
 initiative: open-llm-pool
 created: 2026-11-20
-updated: 2026-11-20
+updated: 2026-11-21
 tags: [pool, measurement]
 depends_on: [POOL2, POOL3]
 blocks: []
@@ -21,6 +21,13 @@ generation speed, time to ready, and host impact (memory pressure, UI
 responsiveness) in the Measured table of `model-tiers.md`. Then add the
 Windows RTX 4060 node and record whether the extra hop helps or hurts.
 
+Since POOL9 the machines need not share a network. Run the pair three
+ways: direct on the LAN, through a hub on the LAN, and through the public
+hub (POOL11) from two networks. The last one is the number that decides
+whether layer splits over the internet are usable, since every token pays
+the round trip to the hub.
+
 ## Done when
 
-Two new rows in the Measured table and a go or no-go note for T0.
+New rows in the Measured table for each transport and a go or no-go note
+for T0.

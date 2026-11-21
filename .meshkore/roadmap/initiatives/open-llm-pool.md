@@ -4,8 +4,8 @@ slug: open-llm-pool
 status: in_progress
 owner: hyverk-lead
 created: 2026-11-20
-updated: 2026-11-20
-modules: [coordinator, client, inference, deploy, docs]
+updated: 2026-11-21
+modules: [coordinator, pool-hub, client, shared, inference]
 ---
 
 # Open LLM pool at llm.meshkore.com
@@ -62,19 +62,26 @@ Pool mode (phase 1) runs next to the legacy path:
 - `shared/pool` holds the model catalog, the placement rules (strongest
   model that fits, fewest machines, budget-sized layer shares, hysteresis
   before upgrades), Ed25519 node identity with signed requests, and the wire
-  protocol.
-- The coordinator runs a pool hub at `/pool/v1/*`: signed node sessions,
-  generations that start workers first and the head last, a cooldown for
-  nodes that fail, and a signed route endpoint.
+  protocol (v2).
+- `server/pool-hub` is the pool hub, its own crate and binary
+  (`hyverk-pool-hub`): signed node sessions, generations that start workers
+  first and the head last, a cooldown for nodes that fail, a signed route
+  endpoint, relay links between nodes, public stats with SSE, and the site
+  (dashboard, `llms.txt`, Markdown docs). The coordinator mounts the same
+  routes for local runs.
 - `hyverk-node` with `[node.pool] enabled = true` measures its budget,
   supervises `llama-server` and `ggml-rpc-server` at low priority, finds or
   downloads the GGUF with sha256 checks, and serves the OpenAI-compatible
   endpoint on `127.0.0.1`. Lending can be paused and the budget changed at
-  runtime without a restart.
-- Measured on one M5 Pro: 25.3 tok/s for Qwen3.6-35B-A3B on one node, 22.6
-  tok/s split over two nodes. See the Measured section of
-  [model tiers](../../docs/architecture/model-tiers.md). Runbook:
-  `scripts/POOL.md`.
+  runtime without a restart. Engines listen on loopback only; traffic
+  between nodes goes through signed hub links, so members can sit on
+  different networks behind NAT (POOL9).
+- Measured on one M5 Pro, Qwen3.6-35B-A3B Q4_K_M split over two nodes: 49
+  to 52 tok/s direct, 40 to 41 tok/s through the relay. These runs share one
+  GPU and have no network latency; a real WAN adds the round trip to the hub
+  on every RPC call of every token, so expect less. See the Measured section
+  of [model tiers](../../docs/architecture/model-tiers.md). Runbook:
+  `scripts/POOL.md`; public docs in `server/pool-hub/site/docs/`.
 
 Legacy path, still in the tree:
 
@@ -105,20 +112,23 @@ fast tasks (spam triage) or as a draft model for speculative decoding.
 ## Architecture
 
 ```
-user's program --> 127.0.0.1 (node app on the user's computer)
+user's program --> 127.0.0.1:17080 (node app on the user's computer)
                     | OpenAI-compatible /v1/chat/completions, SSE stream
-                    | signs the request with the node identity
+                    | signed route lookup, then an API link to the head
                     v
-                  Control plane at llm.meshkore.com
-                    | Cloudflare Worker: node identity, credits ledger (D1),
-                    |   rate limits, spend check before routing
-                    | Coordinator (Rust, small Fly machine): node registry,
-                    |   shard placement, health, route per request
+                  Pool hub at llm.meshkore.com (one Fly machine)
+                    | node sessions, plan, link authorization, relay,
+                    | public stats, dashboard and docs
                     v
-          node A ----> node B ----> node C      (data plane, direct)
-          layers 0-k   layers k-m   layers m-n
-                \______ relay on Fly when a node is behind NAT ______/
+          head ------ link ------ worker ------ link ------ worker
+          llama-server            ggml-rpc-server           ggml-rpc-server
+          (loopback)              (loopback)                (loopback)
+
+  every link: node --TLS WebSocket--> hub <--TLS WebSocket-- node
 ```
+
+This replaces the 2026-11-20 sketch (Cloudflare Worker control plane plus a
+Fly coordinator, direct node-to-node data plane). Reasons are in Decisions.
 
 - **Node app is the entry point.** Every request starts at a local endpoint
   served by the user's own node. The node holds a key pair created on first
@@ -131,12 +141,12 @@ user's program --> 127.0.0.1 (node app on the user's computer)
   build a client that skips serving. That client still has no credits to
   spend. A small starter balance lets a new node try the pool before it has
   earned anything.
-- **Control plane on Cloudflare Workers.** Identity, metering and the spend
-  check. A request mostly waits on the pool, so Worker CPU time stays small
-  and the $5 plan is enough for the early traffic.
-- **Coordinator on Fly.** The existing Rust service, moved out of the
-  per-token path: it picks a route and hands it to the first node, then only
-  watches health.
+- **One provider: Fly.** The hub holds a WebSocket per node and the plan in
+  memory, relays links, and serves the site, all from one Rust binary on one
+  machine. Cloudflare only keeps the DNS record of meshkore.com.
+- **No accounts.** The node identity key is the only credential, created on
+  first run. Docs are Markdown on the site so an agent can join without a
+  human filling in anything.
 - **Shards, not fixed clusters.** The model is cut into layer ranges. Each
   range is held by two or more nodes, preloaded, because loading hundreds of
   gigabytes takes minutes. A route is assembled per request from live
@@ -149,8 +159,10 @@ user's program --> 127.0.0.1 (node app on the user's computer)
 - **Credits.** Earned per token served, weighted by layers held. Spent per
   request. Random duplicate execution on a second replica catches nodes that
   return garbage.
-- **Tools and MCP** run in the node app on the user's side (search, fetch)
-  and use the model's function calling. Later phase.
+- **Tools and MCP** run in the node app on the user's side. An MCP server in
+  the node (POOL12) lets an autonomous agent use the pool and manage
+  lending with tools; the hub exposes no MCP, since that would be a public
+  API.
 
 ## Node app
 
@@ -196,11 +208,12 @@ speed. OpenAI-compatible endpoint on the coordinator. Our product calls it
 over a private network (Tailscale or WireGuard). llama.cpp RPC has no auth,
 so it never leaves the private network.
 
-**P2. Control plane and desktop app.** Worker on `llm.meshkore.com` with
-node identity, starter credits, the ledger in D1 and rate limits.
-Coordinator on Fly. Relay on Fly for nodes behind NAT. TLS between nodes.
-Local OpenAI-compatible endpoint in `hyverk-node`. Tauri tray app for macOS
-and Windows, signed and notarized.
+**P2. Public hub and desktop app.** Hub on Fly at `llm.meshkore.com` with
+node identity, relay links for nodes behind NAT, TLS from every node to the
+hub, abuse limits, live dashboard and agent docs (POOL9 to POOL11). Local
+OpenAI-compatible endpoint in `hyverk-node` (done). MCP in the node
+(POOL12). Tauri tray app for macOS and Windows, signed and notarized.
+Credits move to P4.
 
 **P3. Open pool.** Own stage worker on ggml (layer range from GGUF, direct
 node-to-node transport). Shard replication, per-request routing over live
@@ -218,18 +231,51 @@ enough, each with its own replicas. Tools and MCP in the node app.
 
 | Part | Host | Why |
 |------|------|-----|
-| Node identity, credit ledger, rate limits | Cloudflare Worker with D1 (Durable Object if a balance needs strict ordering) | Short requests, no long-lived state of its own |
-| Pool hub (coordinator) | One small Fly machine | Holds a WebSocket per node and the live plan in memory; the existing Rust service as is |
-| Relay for nodes behind NAT | Fly | Cloudflare proxies HTTP and WebSocket, not the raw TCP between nodes |
-| Node to node traffic | Direct, or through the relay | llama.cpp RPC has no authentication or encryption, so it stays on a trusted network until the own stage engine (P3) brings TLS and signed peers |
+| Pool hub: sessions, plan, route, abuse limits | One Fly machine | Holds a WebSocket per node and the live plan in memory |
+| Relay links between nodes | Same machine | llama.cpp RPC has no authentication or encryption; wrapping it in signed TLS WebSockets to the hub keeps engines off the internet and crosses NAT |
+| Dashboard, `llms.txt`, Markdown docs | Same machine, compiled into the binary | One provider, one deploy |
+| DNS for `llm.meshkore.com` | Cloudflare zone of meshkore.com, DNS only | The zone already lives there |
+| Credit ledger | Not built (P4) | See Trust and credits |
 
-Cloudflare alone does not cover the coordinator or the data plane. Nothing is
-deployed before P2, and P2 only makes sense once strangers can join, which
-needs P3. Until then the three owned machines run on the LAN or Tailscale.
+The relay puts the hub in the per-token path, which the 2026-11-20 plan
+wanted to avoid. It is the price of NAT traversal and of never exposing an
+engine. `transport = "direct"` remains for machines on one trusted LAN, and
+an own stage engine with authenticated peer links (P3) can take the hub back
+out of the path.
+
+## Security
+
+The open pool assumes hostile nodes and callers after free compute. Built
+(POOL9), and documented publicly in `site/docs/security.md`:
+
+- Identity is an Ed25519 key. Hello signs a challenge; every HTTP call signs
+  method, path with query, timestamp, nonce and body hash. Two-minute
+  window, nonce replay cache. Only admitted, connected nodes can route or
+  open links.
+- Engines bind to loopback. The local API refuses non-loopback `Host` and
+  `Origin`.
+- Links are authorized against the current plan: RPC only from the head to a
+  member, API only from a node to the head, both for the current
+  generation. The accepting node checks role and generation again.
+- The head generates the engine key and keeps it. Its gate serves only the
+  two completion endpoints, caps `max_tokens` at 16384 and bodies at 8 MB.
+- Limits: 8 nodes per IP, 5000 nodes, 2 link opens per second per node
+  with bursts of 40, 4 API links per node, 64 KiB control messages, 4 MiB
+  link frames, validated hello fields.
+- Models only from the node's own catalog, size and sha256 checked.
+
+Open: prompts are visible to the head and to the hub (TLS ends at the hub,
+not end to end); no verification of results; free keys allow many
+identities; use is not tied to lending until credits exist; one hub is one
+point of failure.
 
 ## Trust and credits (deferred)
 
-Not designed yet. The threats to cover before any credit is worth something:
+Not designed yet, on purpose, until the pool runs in public. The site has a
+notice (`site/docs/credits.md`): nothing is earned or charged today, lending
+will earn in proportion to the tokens a machine helps produce, no cash
+value is promised. The threats to cover before any credit is worth
+something:
 
 - **Claiming work not done.** A node reports tokens it never served.
 - **Serving less than promised.** Lower quantization, skipped layers or a
@@ -263,6 +309,16 @@ Starting points, to be tested and not yet decided:
   Each request carries a `pool` field (`trusted` or `open`); the coordinator
   routes `trusted` only over our own nodes and defaults to `trusted` when the
   field is missing.
+- 2026-11-21. Fly is the only provider: hub, relay and site in one binary on
+  one machine. Replaces the Cloudflare Worker control plane of the
+  2026-11-20 sketch; Workers cannot hold the per-node sessions or relay
+  RPC, and one provider is one deploy.
+- 2026-11-21. Machines may be on different networks. All node-to-node
+  traffic goes through hub links by default; direct RPC only when both ends
+  opt in on a trusted LAN.
+- 2026-11-21. No registration. The node key is the identity; docs are
+  Markdown for agents (`/llms.txt`).
+- 2026-11-21. MCP lives in the node, not the hub (POOL12).
 
 ## Open decisions
 
@@ -283,3 +339,8 @@ Starting points, to be tested and not yet decided:
 | POOL6 | coordinator | `pool` field (`trusted`, `open`) on routes | todo |
 | POOL7 | shared | Qwen3.8-27B catalog entry with verified hashes | todo |
 | POOL8 | coordinator | Credit ledger and anti-cheat design (deferred to P4) | deferred |
+| POOL9 | pool-hub | Pool over the internet: hub relay links, engines on loopback | done |
+| POOL10 | pool-hub | Public site: live dashboard and Markdown docs for agents | done |
+| POOL11 | pool-hub | Hub on Fly at llm.meshkore.com | todo |
+| POOL12 | client | MCP server in the node for autonomous agents | todo |
+| POOL13 | client | Load worker weights from the local GGUF instead of the relay | todo |

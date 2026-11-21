@@ -97,9 +97,16 @@ figure for a reply of about 400 tokens.
 |------|-------|----------|-------|-------------:|-----------------:|-----------------------:|
 | 2026-11-20 | Qwen3.6-35B-A3B Q4_K_M | 1 x M5 Pro 48 GB, fraction 0.55 | none | 54 to 180 | 25.3 | 5 s (file in page cache) |
 | 2026-11-20 | Qwen3.6-35B-A3B Q4_K_M | 2 nodes on the same M5 Pro, fraction 0.3 each | layers over loopback RPC | 24 | 22.6 | 68 s |
+| 2026-11-21 | Qwen3.6-35B-A3B Q4_K_M | 2 nodes on the same M5 Pro, fraction 0.3 each | layers, direct RPC on loopback | 23 to 143 | 49 to 52 | 26 s after serving starts |
+| 2026-11-21 | Qwen3.6-35B-A3B Q4_K_M | 2 nodes on the same M5 Pro, fraction 0.3 each | layers, RPC through hub links on loopback | 23 to 143 | 40 to 41 | 31 to 35 s |
 
-The two-node row runs both halves on one GPU, so it measures what the RPC
-layer costs (about 11% of generation speed) and not what a second machine
-adds. Time to first streamed token was 667 ms for a 20-token prompt through
-the local node API. The next row to fill is two Macs over the LAN with
-Qwen3.6-27B Q8_0, which needs both at the default budget.
+The two-node rows run both halves on one GPU, so they measure what the RPC
+layer costs and not what a second machine adds. The 2026-11-20 run was
+slower for reasons not isolated (thinking was on in some requests, and the
+GPU was shared with other work); the 2026-11-21 direct and relay rows ran
+back to back with thinking off and are the ones to compare: the relay costs
+about 20% on loopback. Over the internet each RPC call per token also pays
+the round trip to the hub, which these rows do not include. Time to first
+streamed byte through an API link was 162 ms for a short prompt. The next
+rows to fill are two Macs on different networks through the public hub,
+then Qwen3.6-27B Q8_0.

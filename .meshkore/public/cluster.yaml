@@ -50,6 +50,11 @@ modules:
     kind: code
     path: server/coordinator/
     description: "HTTP API, WebSocket orchestration, cluster generations, model serving."
+  - id: pool-hub
+    name: "Pool hub"
+    kind: code
+    path: server/pool-hub/
+    description: "Public LLM pool hub: node sessions, plan, relay links, stats, site at llm.meshkore.com."
   - id: client
     name: "Client"
     kind: code
