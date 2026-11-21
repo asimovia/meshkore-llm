@@ -30,6 +30,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # shared/proto compiles .proto files at build time.
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Import signing certificate
         if: env.HAS_APPLE_CERT == 'true'
         env:
@@ -49,7 +53,13 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: scripts/package-macos.sh
+        run: |
+          set -o pipefail
+          scripts/package-macos.sh 2>&1 | tee package.log
+      # The end of the log as an annotation, readable without signing in.
+      - name: Report failure
+        if: failure()
+        run: echo "::error title=package-macos log::$(tail -60 package.log | sed -e ':a' -e 'N' -e '$!ba' -e 's/%/%25/g' -e 's/\n/%0A/g')"
       - uses: actions/upload-artifact@v4
         with:
           name: hyverk-macos
@@ -63,11 +73,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Package
         shell: pwsh
         env:
           TAURI_WINDOWS_SIGN_COMMAND: ${{ secrets.TAURI_WINDOWS_SIGN_COMMAND }}
-        run: scripts/package-windows.ps1
+        run: |
+          & scripts/package-windows.ps1 *>&1 | Tee-Object -FilePath package.log
+          if (-not $?) { exit 1 }
+      - name: Report failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $tail = (Get-Content package.log -Tail 60) -join '%0A'
+          Write-Host "::error title=package-windows log::$tail"
       - uses: actions/upload-artifact@v4
         with:
           name: hyverk-windows
