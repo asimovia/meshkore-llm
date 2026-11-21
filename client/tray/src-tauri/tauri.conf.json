@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Hyverk",
+  "mainBinaryName": "hyverk",
+  "version": "0.1.0",
+  "identifier": "com.meshkore.hyverk",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "MeshKore",
+    "category": "Utility",
+    "shortDescription": "Lend spare memory to a shared LLM pool and use the pool from this machine",
+    "longDescription": "Hyverk joins this computer to an open pool of machines that together run a large language model with llama.cpp. Lending is off until you switch it on. While lending, the app uses the share of memory you choose. With or without lending, the pool answers OpenAI-compatible requests on http://127.0.0.1:17080/v1.",
+    "copyright": "MeshKore",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/hyverk-node"],
+    "resources": ["engines/*"],
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "entitlements": "entitlements.plist"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}
