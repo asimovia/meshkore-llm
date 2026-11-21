@@ -53,6 +53,8 @@ pub struct Session {
     pub catalog: Arc<Catalog>,
     pub store: Arc<ModelStore>,
     pub binaries: Option<Binaries>,
+    /// Engine device name as the engine build reports it (`MTL0`, `Vulkan0`).
+    pub device: Option<String>,
     /// RPC server on `advertise_host` in plain text, for a trusted LAN.
     pub direct: bool,
     pub advertise_host: Option<String>,
@@ -350,7 +352,11 @@ impl Session {
             Some(m) if *m == a.model => {}
             _ => return Err(format!("model {} is not in this node's catalog", a.model.id)),
         }
-        let device = host::engine_device(self.rt.host.accelerator).ok_or("no supported accelerator")?;
+        let device = self
+            .device
+            .clone()
+            .or_else(|| host::engine_device(self.rt.host.accelerator).map(String::from))
+            .ok_or("no supported accelerator")?;
         let budget = self.rt.budget_bytes();
         let logs = self.rt.state_dir.logs();
         let report = |s: EngineState| {
@@ -364,7 +370,7 @@ impl Session {
                 }
                 report(EngineState::Starting);
                 let bind = if self.direct { self.advertised.lock().unwrap().clone() } else { LOOPBACK.into() };
-                let spec = WorkerSpec { bind: bind.clone(), port: self.rpc_port, device: device.into() };
+                let spec = WorkerSpec { bind: bind.clone(), port: self.rpc_port, device };
                 let engine = Engine::spawn(
                     a.generation,
                     "worker",
@@ -418,7 +424,7 @@ impl Session {
                     bind: LOOPBACK.into(),
                     port: self.head_port,
                     api_key_file: key_file,
-                    local_device: device.into(),
+                    local_device: device,
                     peers: rpc,
                     split_bytes: split_bytes.clone(),
                     context: a.model.context,

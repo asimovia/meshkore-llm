@@ -5,7 +5,8 @@
 //!   Responses stream through as they arrive (SSE included); nothing is
 //!   buffered.
 //! - `GET /v1/models`: the model the pool is serving.
-//! - `GET /status`, `POST /control/settings`: for the tray app.
+//! - `GET /status`, `POST /control/settings`, `POST /control/shutdown`:
+//!   for the tray app.
 //!
 //! Only this machine can reach the socket, but a web page in the owner's
 //! browser could still try (DNS rebinding, or a plain cross-site POST). So
@@ -50,6 +51,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/v1/models", get(models))
         .route("/status", get(status))
         .route("/control/settings", post(update_settings))
+        .route("/control/shutdown", post(shutdown))
         .layer(middleware::from_fn(loopback_only))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(rt)
@@ -201,6 +203,14 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "engine": view,
         "pool": rt.pool_status().await,
     }))
+}
+
+/// Stop engines and exit. The tray app calls this before quitting, since
+/// killing the process would not give the engines a clean stop.
+async fn shutdown(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
+    info!("Shutdown requested through the local API");
+    rt.shutdown.cancel();
+    Json(serde_json::json!({ "stopping": true }))
 }
 
 #[derive(Deserialize)]

@@ -36,7 +36,55 @@ fn parse_nvidia_smi_mib(stdout: &str) -> Option<u64> {
     stdout.lines().next()?.trim().parse::<u64>().ok().map(|mib| mib * MIB)
 }
 
-/// llama.cpp name of the device the engine runs on.
+/// A device as the bundled llama.cpp build reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineDevice {
+    pub name: String,
+    pub total_bytes: u64,
+}
+
+/// Ask the engine build which devices it can drive. This is what decides
+/// the device name (`MTL0`, `CUDA0`, `Vulkan0`) and, for GPUs that
+/// `nvidia-smi` does not cover, their memory.
+pub async fn probe_devices(server: &std::path::Path) -> Vec<EngineDevice> {
+    let mut cmd = tokio::process::Command::new(server);
+    cmd.arg("--list-devices").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            parse_devices(&text)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Parse `llama-server --list-devices`: lines like
+/// `  MTL0: Apple M5 Pro (38338 MiB, 38337 MiB free)`.
+pub fn parse_devices(text: &str) -> Vec<EngineDevice> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(": ")?;
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return None;
+            }
+            let mib = rest.rsplit_once('(')?.1.split_whitespace().next()?.parse::<u64>().ok()?;
+            Some(EngineDevice { name: name.to_string(), total_bytes: mib * MIB })
+        })
+        .collect()
+}
+
+/// First GPU in the list; CPU and BLAS entries do not count.
+pub fn pick_gpu(devices: Vec<EngineDevice>) -> Option<EngineDevice> {
+    devices
+        .into_iter()
+        .find(|d| d.total_bytes > 0 && !d.name.to_ascii_uppercase().starts_with("CPU") && d.name != "BLAS")
+}
+
+/// llama.cpp name of the device the engine runs on, when the engine could
+/// not be asked.
 pub fn engine_device(acc: Accelerator) -> Option<&'static str> {
     match acc {
         Accelerator::AppleUnified => Some("MTL0"),
@@ -69,6 +117,17 @@ mod tests {
         assert_eq!(parse_nvidia_smi_mib(" 24576 \n8188\n"), Some(24576 * MIB));
         assert_eq!(parse_nvidia_smi_mib("[N/A]"), None);
         assert_eq!(parse_nvidia_smi_mib(""), None);
+    }
+
+    #[test]
+    fn parses_engine_device_list() {
+        let mac = "Available devices:\n  MTL0: Apple M5 Pro (38338 MiB, 38337 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n";
+        let devs = parse_devices(mac);
+        assert_eq!(devs.len(), 2);
+        assert_eq!(pick_gpu(devs), Some(EngineDevice { name: "MTL0".into(), total_bytes: 38338 * MIB }));
+        let win = "ggml_vulkan: Found 1 Vulkan devices:\nAvailable devices:\n  Vulkan0: NVIDIA GeForce RTX 4060 (8188 MiB, 7900 MiB free)\n";
+        assert_eq!(pick_gpu(parse_devices(win)).unwrap().name, "Vulkan0");
+        assert_eq!(pick_gpu(parse_devices("Available devices:\n  CPU: x (32000 MiB, 1 MiB free)\n")), None);
     }
 
     #[test]

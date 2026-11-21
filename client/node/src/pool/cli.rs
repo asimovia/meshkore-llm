@@ -1,0 +1,150 @@
+//! `hyverk-node pool`: start a pool node with no config file.
+//!
+//! This is what the desktop app and the installers run. Settings come from,
+//! highest first: flags, `HYVERK_HUB`, `<state dir>/pool.toml` when present,
+//! then defaults (public hub, host name as label, engines beside the
+//! executable). Lending and the memory share live in `pool_settings.json`
+//! and are changed through the local API, not here.
+
+use super::state::StateDir;
+use hyverk_core::config::{load_pool_config, NodeConfig};
+use std::path::PathBuf;
+
+pub const DEFAULT_HUB: &str = "https://llm.meshkore.com";
+
+pub const USAGE: &str = "\
+Usage: hyverk-node pool [options]
+
+Join the Hyverk LLM pool. Lends memory and serves the local API on
+http://127.0.0.1:17080.
+
+Options:
+  --hub URL          Pool hub (default https://llm.meshkore.com, or HYVERK_HUB)
+  --name NAME        Label on the dashboard (default: host name)
+  --state-dir DIR    Identity key, settings, models, logs (default ~/.hyverk)
+  --engine-dir DIR   Folder with llama-server and ggml-rpc-server
+  --api-port PORT    Local API port (default 17080)
+  -h, --help         Show this help
+
+A <state-dir>/pool.toml, when present, is read first; flags override it.";
+
+#[derive(Debug, Default, PartialEq)]
+pub struct PoolArgs {
+    pub hub: Option<String>,
+    pub name: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub engine_dir: Option<PathBuf>,
+    pub api_port: Option<u16>,
+    pub help: bool,
+}
+
+pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, String> {
+    let mut out = PoolArgs::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next()).ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--hub" => out.hub = Some(value()?),
+            "--name" => out.name = Some(value()?),
+            "--state-dir" => out.state_dir = Some(PathBuf::from(value()?)),
+            "--engine-dir" => out.engine_dir = Some(PathBuf::from(value()?)),
+            "--api-port" => out.api_port = Some(value()?.parse().map_err(|_| "--api-port must be a port number")?),
+            "-h" | "--help" => out.help = true,
+            other => return Err(format!("unknown option {other}\n\n{USAGE}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Build the node config for `hyverk-node pool`.
+pub fn node_config(args: &PoolArgs, env_hub: Option<String>) -> Result<NodeConfig, String> {
+    let state_root = args.state_dir.clone().unwrap_or_else(StateDir::default_root);
+    let file = state_root.join("pool.toml");
+    let mut node = if file.is_file() {
+        load_pool_config(&file.to_string_lossy()).map_err(|e| e.to_string())?.node
+    } else {
+        NodeConfig::default()
+    };
+    let file_hub = (node.coordinator_url != NodeConfig::default().coordinator_url).then(|| node.coordinator_url.clone());
+    node.coordinator_url = args
+        .hub
+        .clone()
+        .or(env_hub.filter(|h| !h.is_empty()))
+        .or(file_hub)
+        .unwrap_or_else(|| DEFAULT_HUB.to_string());
+    if let Some(name) = &args.name {
+        node.name = name.clone();
+    } else if node.name == NodeConfig::default().name {
+        node.name = host_label();
+    }
+    node.pool.enabled = true;
+    node.pool.state_dir = Some(state_root);
+    if let Some(d) = &args.engine_dir {
+        node.pool.engine_dir = Some(d.clone());
+    }
+    if let Some(p) = args.api_port {
+        node.pool.local_api_port = p;
+    }
+    Ok(node)
+}
+
+/// Host name cut to the hub's 48 character limit.
+fn host_label() -> String {
+    let name = sysinfo::System::host_name().unwrap_or_default();
+    let name: String = name.trim_end_matches(".local").chars().filter(|c| !c.is_control()).take(48).collect();
+    if name.is_empty() {
+        "hyverk-node".into()
+    } else {
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_flags_in_both_forms() {
+        let a = parse_args(args(&["--hub", "http://h:8080", "--name=studio", "--api-port", "17081"])).unwrap();
+        assert_eq!(a.hub.as_deref(), Some("http://h:8080"));
+        assert_eq!(a.name.as_deref(), Some("studio"));
+        assert_eq!(a.api_port, Some(17081));
+        assert!(parse_args(args(&["--bogus"])).is_err());
+        assert!(parse_args(args(&["--hub"])).is_err());
+        assert!(parse_args(args(&["--help"])).unwrap().help);
+    }
+
+    #[test]
+    fn defaults_then_file_then_env_then_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = PoolArgs { state_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+
+        let c = node_config(&base, None).unwrap();
+        assert!(c.pool.enabled);
+        assert_eq!(c.coordinator_url, DEFAULT_HUB);
+        assert!(!c.name.is_empty() && c.name.chars().count() <= 48);
+        assert_eq!(c.pool.state_dir.as_deref(), Some(dir.path()));
+
+        std::fs::write(
+            dir.path().join("pool.toml"),
+            "[node]\nname = \"from-file\"\ncoordinator_url = \"http://file:1\"\n[node.pool]\nmemory_fraction = 0.8\n",
+        )
+        .unwrap();
+        let c = node_config(&base, None).unwrap();
+        assert_eq!((c.name.as_str(), c.coordinator_url.as_str()), ("from-file", "http://file:1"));
+        assert_eq!(c.pool.memory_fraction, 0.8);
+        assert_eq!(node_config(&base, Some("http://env:2".into())).unwrap().coordinator_url, "http://env:2");
+
+        let flags = PoolArgs { hub: Some("http://flag:3".into()), name: Some("flag".into()), ..base };
+        let c = node_config(&flags, Some("http://env:2".into())).unwrap();
+        assert_eq!((c.name.as_str(), c.coordinator_url.as_str()), ("flag", "http://flag:3"));
+    }
+}

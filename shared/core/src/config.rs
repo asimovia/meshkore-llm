@@ -229,10 +229,21 @@ fn expand_tilde(path: &PathBuf) -> PathBuf {
 }
 
 pub fn load_config(path: &str) -> Result<HyverkConfig, crate::error::HyverkError> {
+    load(path, false)
+}
+
+/// Same as [`load_config`] with `node.pool.enabled` forced on, for
+/// `hyverk-node pool`, where a settings file need not repeat it.
+pub fn load_pool_config(path: &str) -> Result<HyverkConfig, crate::error::HyverkError> {
+    load(path, true)
+}
+
+fn load(path: &str, pool_mode: bool) -> Result<HyverkConfig, crate::error::HyverkError> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| crate::error::HyverkError::Config(format!("Failed to read {path}: {e}")))?;
     let mut config: HyverkConfig = toml::from_str(&contents)
         .map_err(|e| crate::error::HyverkError::Config(format!("Failed to parse config: {e}")))?;
+    config.node.pool.enabled |= pool_mode;
 
     // Expand tilde in paths
     config.node.models_dir = expand_tilde(&config.node.models_dir);
