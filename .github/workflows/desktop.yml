@@ -1,12 +1,20 @@
 name: desktop
 
 # Builds the Hyverk app for macOS (Apple silicon .app and .dmg) and Windows
-# (NSIS setup .exe and .msi). Runs by hand or on a desktop-v* tag. Builds are
-# unsigned unless the signing secrets below exist in the repository.
+# (NSIS setup .exe and .msi). Runs by hand, on a desktop-v* tag, and on
+# pushes to main that touch the app. Builds are unsigned unless the signing
+# secrets below exist in the repository.
 on:
   workflow_dispatch:
   push:
     tags: ["desktop-v*"]
+    branches: [main]
+    paths:
+      - "client/node/**"
+      - "client/tray/**"
+      - "shared/**"
+      - "scripts/package-*"
+      - ".github/workflows/desktop.yml"
 
 permissions:
   contents: read
