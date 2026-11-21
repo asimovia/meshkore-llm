@@ -1,0 +1,37 @@
+# Pool hub at llm.meshkore.com. Deploy from the repository root:
+#   fly deploy . --config server/pool-hub/deploy/fly.toml --dockerfile server/pool-hub/deploy/Dockerfile
+# The hub keeps the pool in memory: run exactly one machine.
+
+app = "hyverk-pool"
+primary_region = "cdg"
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
+
+[env]
+  HYVERK_CLIENT_IP_HEADER = "fly-client-ip"
+  RUST_LOG = "info"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Nodes hold a WebSocket open; a stopped machine drops the whole pool.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 8000
+    hard_limit = 12000
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "15s"
+    method = "GET"
+    path = "/health"
+    timeout = "2s"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 2
+  memory = "1gb"
