@@ -135,6 +135,7 @@ pub fn head_args(h: &HeadSpec) -> Vec<String> {
         KV_CACHE_TYPE.into(),
         "--jinja".into(),
         "--metrics".into(),
+        "--no-webui".into(),
     ]);
     if !h.peers.is_empty() {
         args.push("-sm".into());

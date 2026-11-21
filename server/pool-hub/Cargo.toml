@@ -1,0 +1,25 @@
+[package]
+name = "hyverk-pool-hub"
+version = "0.1.0"
+edition = "2021"
+description = "Public hub of the Hyverk LLM pool: scheduler, link relay, live stats and site"
+
+[[bin]]
+name = "hyverk-pool-hub"
+path = "src/main.rs"
+
+[dependencies]
+hyverk-pool = { path = "../../shared/pool" }
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-util = "0.7"
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tokio-tungstenite = "0.24"
+reqwest = { workspace = true }

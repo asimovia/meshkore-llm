@@ -1,8 +1,9 @@
 //! The owner's door into the pool: an OpenAI-compatible API on 127.0.0.1.
 //!
-//! - `POST /v1/chat/completions`, `POST /v1/completions`: proxied to the
-//!   current head. Responses stream through as they arrive (SSE included);
-//!   nothing is buffered.
+//! - `POST /v1/chat/completions`, `POST /v1/completions`: sent to the
+//!   current head, over an API link when the head is another node.
+//!   Responses stream through as they arrive (SSE included); nothing is
+//!   buffered.
 //! - `GET /v1/models`: the model the pool is serving.
 //! - `GET /status`, `POST /control/settings`: for the tray app.
 //!
@@ -11,8 +12,8 @@
 //! the `Host` header must name a loopback address, and a request carrying an
 //! `Origin` must come from a loopback origin.
 
-use super::{Runtime, RouteFailure};
-use axum::body::{Body, Bytes};
+use super::{head, Runtime, RouteFailure};
+use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -25,7 +26,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_BODY: usize = head::MAX_BODY;
 
 pub async fn serve(rt: Arc<Runtime>, port: u16, shutdown: CancellationToken) {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -83,61 +84,68 @@ fn is_loopback_authority(authority: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-fn engine_client() -> &'static reqwest::Client {
+/// Client for the local forwarder that reaches a remote head. Each pooled
+/// connection holds one link open at the hub, so idle ones close quickly.
+fn remote_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(super::REMOTE_SLOTS)
             // No total timeout: a reasoning answer can stream for many minutes.
             // Stalls are caught by the read timeout instead.
             .read_timeout(Duration::from_secs(300))
             .build()
-            .expect("engine http client")
+            .expect("remote http client")
     })
 }
 
 async fn proxy(State(rt): State<Arc<Runtime>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    let path = uri.path();
+    let accept = headers.get(header::ACCEPT).cloned();
     for attempt in 0..2 {
         let route = match rt.route(attempt > 0).await {
             Ok(r) => r,
             Err(e) => return route_failure(e),
         };
-        let url = format!("{}{}", route.base_url, uri.path());
-        let mut req = engine_client()
-            .post(&url)
-            .bearer_auth(&route.api_key)
+        if route.head == rt.node_id {
+            match rt.head_ctx() {
+                Some(ctx) if ctx.generation == route.generation => {
+                    return head::forward(&ctx, path, accept, &body).await;
+                }
+                _ => {
+                    rt.forget_route();
+                    continue;
+                }
+            }
+        }
+        let permit = rt.remote_slots.clone().acquire_owned().await.expect("remote slots never close");
+        let addr = match rt.api_forwarder(&route).await {
+            Ok(a) => a,
+            Err(e) => return error(StatusCode::BAD_GATEWAY, &format!("local forwarder: {e}")),
+        };
+        let mut req = remote_client()
+            .post(format!("http://{addr}{path}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.clone());
-        if let Some(accept) = headers.get(header::ACCEPT) {
-            req = req.header(header::ACCEPT, accept);
+        if let Some(a) = &accept {
+            req = req.header(header::ACCEPT, a);
         }
         match req.send().await {
-            // A new generation rotated the key or moved the head: look again.
-            Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 => rt.forget_route(),
-            Ok(resp) => return stream_back(resp),
-            Err(e) if attempt == 0 && (e.is_connect() || e.is_timeout()) => {
-                warn!(error = %e, "Head unreachable; refreshing route");
+            Ok(resp) => return head::stream_back(resp, permit),
+            // The hub refuses a link by closing it, and a new generation
+            // closes the old ones, so a dropped connection means "look again".
+            Err(e) if attempt == 0 => {
+                warn!(error = %e, "Head link failed; refreshing route");
                 rt.forget_route();
+                rt.forget_forwarder().await;
             }
             Err(e) => return error(StatusCode::BAD_GATEWAY, &format!("pool head: {e}")),
         }
     }
     error(StatusCode::SERVICE_UNAVAILABLE, "pool head unavailable")
-}
-
-fn stream_back(resp: reqwest::Response) -> Response {
-    let status = resp.status();
-    let mut out = Response::builder().status(status);
-    for name in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
-        if let Some(v) = resp.headers().get(&name) {
-            out = out.header(name, v);
-        }
-    }
-    out.header("x-accel-buffering", HeaderValue::from_static("no"))
-        .body(Body::from_stream(resp.bytes_stream()))
-        .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "bad upstream response"))
 }
 
 fn route_failure(e: RouteFailure) -> Response {

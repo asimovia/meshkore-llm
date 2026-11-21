@@ -1,24 +1,40 @@
-//! Messages between the coordinator and a node on `/pool/v1/ws`, plus the
-//! HTTP bodies of the pool API.
+//! Messages between the hub and a node on `/pool/v1/ws`, plus the HTTP
+//! bodies of the pool API.
 //!
-//! The WebSocket only carries control traffic (a few messages per minute).
-//! Model traffic goes straight between nodes and never through the
-//! coordinator.
+//! The control WebSocket carries a few messages per minute. Model traffic
+//! (llama.cpp RPC between head and workers, chat requests from a node to the
+//! head) runs over links: one WebSocket per TCP connection on
+//! `/pool/v1/link`, spliced by the hub after it checked that both ends are
+//! members allowed to talk. Engines listen on loopback only, so a link is
+//! the only way in.
 //!
 //! Session:
 //!
-//! 1. Coordinator sends [`ToNode::Challenge`].
+//! 1. Hub sends [`ToNode::Challenge`].
 //! 2. Node answers [`ToCoordinator::Hello`] signed over the nonce.
-//! 3. Coordinator answers [`ToNode::Welcome`] or [`ToNode::Reject`].
-//! 4. From then on: [`ToNode::Assign`] / [`ToNode::Release`] one way,
-//!    [`ToCoordinator::Lending`] / [`ToCoordinator::Engine`] the other.
+//! 3. Hub answers [`ToNode::Welcome`] or [`ToNode::Reject`].
+//! 4. From then on: [`ToNode::Assign`], [`ToNode::Release`] and
+//!    [`ToNode::Link`] one way; [`ToCoordinator::Lending`],
+//!    [`ToCoordinator::Engine`] and [`ToCoordinator::Stats`] the other.
+//!
+//! Link (opener A, target B):
+//!
+//! 1. A opens `GET /pool/v1/link?to=B&purpose=..&generation=..`, signed.
+//! 2. The hub checks membership and limits, then sends B
+//!    [`ToNode::Link`] with a fresh stream id.
+//! 3. B opens `GET /pool/v1/link?accept=<stream>`, signed.
+//! 4. The hub forwards binary frames both ways until either side closes.
 
 use serde::{Deserialize, Serialize};
 
 use crate::budget::HostMemory;
 use crate::catalog::ModelSpec;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
+
+pub const WS_PATH: &str = "/pool/v1/ws";
+pub const LINK_PATH: &str = "/pool/v1/link";
+pub const ROUTE_PATH: &str = "/pool/v1/route";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -29,6 +45,8 @@ pub enum ToNode {
     Assign(Assignment),
     /// Stop the engine for this generation and free its memory.
     Release { generation: u64 },
+    /// Another member opened a link to this node; accept it with `stream`.
+    Link(LinkOffer),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +56,8 @@ pub enum ToCoordinator {
     /// The owner switched lending on or off, or moved the resource slider.
     Lending { lending: bool, budget_bytes: u64 },
     Engine { generation: u64, state: EngineState },
+    /// Sent by a serving head every few seconds.
+    Stats(HeadStats),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,19 +66,27 @@ pub struct Hello {
     pub node_id: String,
     /// Signature over the challenge nonce, see [`crate::identity`].
     pub sig: String,
+    /// Shown on the public dashboard.
     pub name: String,
     pub version: String,
     pub os: String,
     pub host: HostMemory,
     pub budget_bytes: u64,
     pub lending: bool,
-    /// Address other nodes use to reach this one (LAN IP or hostname).
-    pub advertise_host: String,
-    pub rpc_port: u16,
-    pub head_port: u16,
+    /// Set only when the owner opted into plain RPC on a trusted LAN.
+    #[serde(default)]
+    pub direct: Option<DirectRpc>,
     /// Model ids already complete on disk; placement prefers these as heads.
     #[serde(default)]
     pub cached_models: Vec<String>,
+}
+
+/// Address where this node's RPC server listens without a link, for a head
+/// on the same trusted network. llama.cpp RPC has no authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectRpc {
+    pub host: String,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,13 +100,10 @@ pub struct Assignment {
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Role {
     /// Expose this node's accelerator to the head over llama.cpp RPC.
-    Worker { port: u16, mem_limit_bytes: u64 },
+    Worker { mem_limit_bytes: u64 },
     /// Load the model, spread it across the local device and `peers`, and
-    /// serve the OpenAI-compatible API.
+    /// answer requests. The head picks its own engine key and never shares it.
     Head {
-        port: u16,
-        /// Required on every call to the head's HTTP API.
-        api_key: String,
         peers: Vec<RpcPeer>,
         /// Share of the model per device: this node first, then `peers` in
         /// order. Bytes, not fractions, so rounding stays on the node.
@@ -89,7 +114,9 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcPeer {
     pub node_id: String,
-    pub addr: String,
+    /// Present when both ends opted into direct RPC; otherwise use a link.
+    #[serde(default)]
+    pub direct: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,14 +129,60 @@ pub enum EngineState {
     Stopped,
 }
 
-/// `POST /pool/v1/route` response: where to send one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPurpose {
+    /// Head to worker: llama.cpp RPC.
+    Rpc,
+    /// Any node to the head: OpenAI-compatible HTTP.
+    Api,
+}
+
+impl LinkPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rpc => "rpc",
+            Self::Api => "api",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "rpc" => Some(Self::Rpc),
+            "api" => Some(Self::Api),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkOffer {
+    pub stream: String,
+    pub from: String,
+    pub purpose: LinkPurpose,
+    pub generation: u64,
+}
+
+/// Counters from the head's engine, cumulative for the generation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeadStats {
+    pub generation: u64,
+    pub requests_total: u64,
+    pub requests_active: u32,
+    pub prompt_tokens_total: u64,
+    pub predicted_tokens_total: u64,
+    /// Average single-stream generation speed reported by the engine.
+    pub predicted_tps: f64,
+}
+
+/// `POST /pool/v1/route` response: where the owner's request goes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub generation: u64,
     pub model_id: String,
     pub model_name: String,
-    pub base_url: String,
-    pub api_key: String,
+    /// Node id of the head. Equal to the caller's id when it is the head.
+    pub head: String,
     pub context: u32,
 }
 
@@ -154,9 +227,7 @@ mod tests {
             host: HostMemory { total_ram_bytes: 1, accelerator: Accelerator::AppleUnified },
             budget_bytes: 1,
             lending: true,
-            advertise_host: "10.0.0.2".into(),
-            rpc_port: 50052,
-            head_port: 18200,
+            direct: None,
             cached_models: vec![],
         });
         let json = serde_json::to_string(&hello).unwrap();
@@ -166,5 +237,21 @@ mod tests {
         let engine = ToCoordinator::Engine { generation: 3, state: EngineState::Ready };
         let json = serde_json::to_string(&engine).unwrap();
         assert_eq!(json, r#"{"type":"engine","generation":3,"state":{"state":"ready"}}"#);
+
+        let link = ToNode::Link(LinkOffer {
+            stream: "s".into(),
+            from: "a".into(),
+            purpose: LinkPurpose::Rpc,
+            generation: 1,
+        });
+        let json = serde_json::to_string(&link).unwrap();
+        assert_eq!(json, r#"{"type":"link","stream":"s","from":"a","purpose":"rpc","generation":1}"#);
+    }
+
+    #[test]
+    fn purpose_parses_only_known_values() {
+        assert_eq!(LinkPurpose::parse("rpc"), Some(LinkPurpose::Rpc));
+        assert_eq!(LinkPurpose::parse("api"), Some(LinkPurpose::Api));
+        assert_eq!(LinkPurpose::parse("RPC"), None);
     }
 }

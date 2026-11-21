@@ -1,9 +1,12 @@
 //! Pool mode of `hyverk-node`.
 //!
-//! One process does three jobs:
+//! One process does four jobs:
 //!
-//! - [`session`]: control session with the coordinator. Receives
-//!   assignments and runs the matching engine (see [`engine`]).
+//! - [`session`]: control session with the hub. Receives assignments and
+//!   link offers, runs the matching engine (see [`engine`]).
+//! - [`link`]: carries engine traffic between nodes over signed WebSockets
+//!   through the hub, so engines never listen beyond loopback.
+//! - [`head`]: when this node is the head, the only gate to its engine.
 //! - [`local_api`]: OpenAI-compatible endpoint on 127.0.0.1 for the owner's
 //!   programs, plus the settings the tray app drives.
 //! - [`models`]: keeps model files present and verified.
@@ -12,26 +15,33 @@
 //! its local endpoint, so its owner can use the pool while lending nothing.
 
 pub mod engine;
+pub mod head;
 pub mod host;
+pub mod link;
 pub mod local_api;
 pub mod models;
 pub mod session;
 pub mod state;
 
-use hyverk_core::config::NodeConfig;
+use hyverk_core::config::{NodeConfig, PoolTransport};
 use hyverk_pool::budget::{self, HostMemory};
 use hyverk_pool::catalog::Catalog;
 use hyverk_pool::identity::{self, NodeKey};
-use hyverk_pool::protocol::{EngineState, PoolStatus, Route};
+use hyverk_pool::protocol::{EngineState, LinkPurpose, PoolStatus, Route, ROUTE_PATH};
 use serde::Serialize;
 use state::{Settings, StateDir};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 const ROUTE_TTL: Duration = Duration::from_secs(30);
+/// Requests this node sends to a remote head at once. Matches the hub's
+/// per-node cap on API links, so extra requests wait here instead of
+/// being refused there.
+pub const REMOTE_SLOTS: usize = 4;
 
 /// State shared by the session and the local API.
 pub struct Runtime {
@@ -43,8 +53,12 @@ pub struct Runtime {
     pub state_dir: StateDir,
     pub settings: watch::Sender<Settings>,
     pub view: RwLock<EngineView>,
+    /// Set while this node's engine serves as head.
+    pub head: RwLock<Option<Arc<head::HeadCtx>>>,
+    pub remote_slots: Arc<Semaphore>,
     control_http: reqwest::Client,
     route: Mutex<Option<(Route, Instant)>>,
+    api_forward: tokio::sync::Mutex<Option<(u64, String, link::Forwarder)>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -58,7 +72,7 @@ pub struct EngineView {
 
 #[derive(Debug)]
 pub enum RouteFailure {
-    /// The pool has no serving generation; body is the coordinator's status.
+    /// The pool has no serving generation; body is the hub's status.
     NotServing(Option<PoolStatus>),
     Coordinator(String),
 }
@@ -91,6 +105,10 @@ impl Runtime {
         Ok(next)
     }
 
+    pub fn head_ctx(&self) -> Option<Arc<head::HeadCtx>> {
+        self.head.read().unwrap().clone()
+    }
+
     /// Where to send a request. Cached for a short time; `refresh` forces a
     /// new lookup after the cached head refused or vanished.
     pub async fn route(&self, refresh: bool) -> Result<Route, RouteFailure> {
@@ -101,12 +119,11 @@ impl Runtime {
                 }
             }
         }
-        let path = "/pool/v1/route";
         let body = b"{}".to_vec();
-        let signed = self.key.sign_request("POST", path, &body, unix_now());
+        let signed = self.key.sign_request("POST", ROUTE_PATH, &body, unix_now());
         let resp = self
             .control_http
-            .post(format!("{}{path}", self.coordinator))
+            .post(format!("{}{ROUTE_PATH}", self.coordinator))
             .header("content-type", "application/json")
             .header(identity::HEADER_NODE, &signed.node)
             .header(identity::HEADER_TS, signed.ts.to_string())
@@ -128,13 +145,33 @@ impl Runtime {
             }
             s => {
                 let text = resp.text().await.unwrap_or_default();
-                Err(RouteFailure::Coordinator(format!("coordinator answered {s}: {text}")))
+                Err(RouteFailure::Coordinator(format!("hub answered {s}: {text}")))
             }
         }
     }
 
     pub fn forget_route(&self) {
         *self.route.lock().unwrap() = None;
+    }
+
+    /// Local address that reaches `route`'s head over API links. One
+    /// forwarder per head and generation; HTTP keep-alive on top of it
+    /// reuses links between requests.
+    pub async fn api_forwarder(self: &Arc<Self>, route: &Route) -> std::io::Result<SocketAddr> {
+        let mut slot = self.api_forward.lock().await;
+        if let Some((gen, head, f)) = slot.as_ref() {
+            if *gen == route.generation && *head == route.head {
+                return Ok(f.addr);
+            }
+        }
+        let f = link::Forwarder::bind(self.clone(), route.head.clone(), LinkPurpose::Api, route.generation).await?;
+        let addr = f.addr;
+        *slot = Some((route.generation, route.head.clone(), f));
+        Ok(addr)
+    }
+
+    pub async fn forget_forwarder(&self) {
+        *self.api_forward.lock().await = None;
     }
 
     pub async fn pool_status(&self) -> Option<PoolStatus> {
@@ -182,11 +219,14 @@ pub async fn run_pool_node(
         state_dir,
         settings: settings_tx,
         view: RwLock::new(EngineView::default()),
+        head: RwLock::new(None),
+        remote_slots: Arc::new(Semaphore::new(REMOTE_SLOTS)),
         control_http: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()?,
         route: Mutex::new(None),
+        api_forward: tokio::sync::Mutex::new(None),
     });
 
     info!(
@@ -195,6 +235,7 @@ pub async fn run_pool_node(
         ram_gib = rt.host.total_ram_bytes / hyverk_pool::GIB,
         lending = settings.lending,
         budget_gib = rt.budget_if_lending() as f64 / hyverk_pool::GIB as f64,
+        transport = ?pool.transport,
         "Pool node starting"
     );
 
@@ -211,6 +252,7 @@ pub async fn run_pool_node(
         catalog,
         store,
         binaries: binaries.ok(),
+        direct: pool.transport == PoolTransport::Direct,
         advertise_host: pool.advertise_host.clone(),
         rpc_port: pool.rpc_port,
         head_port: pool.head_port,

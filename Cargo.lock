@@ -1901,7 +1901,7 @@ dependencies = [
  "futures-util",
  "hyverk-comms",
  "hyverk-core",
- "hyverk-pool",
+ "hyverk-pool-hub",
  "hyverk-proto",
  "hyverk-rag",
  "hyverk-sandbox",
@@ -1943,6 +1943,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "http-body-util",
+ "hyper 1.9.0",
+ "hyper-util",
  "hyverk-comms",
  "hyverk-core",
  "hyverk-pool",
@@ -1975,6 +1978,24 @@ dependencies = [
  "sha2",
  "thiserror 2.0.18",
  "toml",
+]
+
+[[package]]
+name = "hyverk-pool-hub"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.8",
+ "futures-util",
+ "hyverk-pool",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite 0.24.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3956,6 +3977,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

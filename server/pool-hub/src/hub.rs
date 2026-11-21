@@ -1,0 +1,1269 @@
+//! Pool scheduler: which nodes serve which model, generation by generation,
+//! and who may open a link to whom.
+//!
+//! A generation is one plan (model + members). Lifecycle:
+//!
+//! 1. Forming: workers get `Assign(Worker)` and start their RPC servers.
+//! 2. Once every worker reports `Ready`, the head gets `Assign(Head)`, loads
+//!    the model across itself and the workers, and starts its engine.
+//! 3. Serving: the head reported `Ready`; `/pool/v1/route` names it and
+//!    API links to it are allowed.
+//!
+//! Any change in the lending set re-runs placement. A plan that is still
+//! feasible stays (see `hyverk_pool::placement`). A member that fails or
+//! stalls is benched for a cooldown so the pool does not retry the same
+//! broken node in a loop.
+//!
+//! All state sits behind one `std::sync::Mutex`. Every critical section is
+//! short and never awaits; outbound messages go through unbounded channels
+//! drained by each node's WebSocket task.
+
+use hyverk_pool::budget::Accelerator;
+use hyverk_pool::catalog::{Catalog, ModelSpec};
+use hyverk_pool::identity::{self, MAX_SKEW_SECS};
+use hyverk_pool::placement::{self, Candidate, Decision, Plan, Policy};
+use hyverk_pool::protocol::{
+    Assignment, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, PoolState, PoolStatus, Role, Route,
+    RpcPeer, ToCoordinator, ToNode, PROTOCOL_VERSION,
+};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{info, warn};
+
+/// Samples kept for the dashboard chart; one per head report.
+const HISTORY_LEN: usize = 120;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct PoolConfig {
+    /// How long the lending set must stay unchanged before moving to a
+    /// bigger model.
+    pub upgrade_after: Duration,
+    /// How long a node that failed is left out of placement.
+    pub failure_cooldown: Duration,
+    /// A forming generation with no engine progress for this long is
+    /// abandoned and its silent members benched.
+    pub stall_timeout: Duration,
+    pub policy: Policy,
+    pub max_nodes: usize,
+    /// Sessions from one client address. Stops one machine from filling the
+    /// registry with throwaway keys.
+    pub max_nodes_per_ip: usize,
+    /// Concurrent API links per consuming node, so one node cannot take
+    /// every engine slot.
+    pub max_api_links_per_node: u32,
+    /// Link opens per node: sustained rate and burst.
+    pub link_rate_per_sec: f64,
+    pub link_burst: f64,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            upgrade_after: Duration::from_secs(600),
+            failure_cooldown: Duration::from_secs(300),
+            stall_timeout: Duration::from_secs(900),
+            policy: Policy::default(),
+            max_nodes: 5000,
+            max_nodes_per_ip: 8,
+            max_api_links_per_node: 4,
+            link_rate_per_sec: 2.0,
+            link_burst: 40.0,
+        }
+    }
+}
+
+impl PoolConfig {
+    pub fn from_env() -> Self {
+        fn var<T: std::str::FromStr>(k: &str) -> Option<T> {
+            std::env::var(k).ok().and_then(|v| v.parse().ok())
+        }
+        let secs = |k: &str, d: Duration| var::<u64>(k).map(Duration::from_secs).unwrap_or(d);
+        let base = Self::default();
+        Self {
+            upgrade_after: secs("HYVERK_POOL_UPGRADE_SECS", base.upgrade_after),
+            failure_cooldown: secs("HYVERK_POOL_COOLDOWN_SECS", base.failure_cooldown),
+            stall_timeout: secs("HYVERK_POOL_STALL_SECS", base.stall_timeout),
+            policy: Policy { max_members: var("HYVERK_POOL_MAX_MEMBERS").unwrap_or(base.policy.max_members) },
+            max_nodes: var("HYVERK_POOL_MAX_NODES").unwrap_or(base.max_nodes),
+            max_nodes_per_ip: var("HYVERK_POOL_MAX_NODES_PER_IP").unwrap_or(base.max_nodes_per_ip),
+            max_api_links_per_node: var("HYVERK_POOL_MAX_API_LINKS").unwrap_or(base.max_api_links_per_node),
+            link_rate_per_sec: base.link_rate_per_sec,
+            link_burst: base.link_burst,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteError {
+    UnknownNode,
+    NotServing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkError {
+    /// The opener has no live session.
+    UnknownNode,
+    /// The pair is not allowed to talk in this generation.
+    NotAllowed,
+    NotServing,
+    /// Too many API links open for this node.
+    Busy,
+    RateLimited,
+    TargetGone,
+}
+
+impl LinkError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownNode => "node is not connected; only running nodes can open links",
+            Self::NotAllowed => "link not allowed for this generation",
+            Self::NotServing => "the pool is not serving",
+            Self::Busy => "too many open requests for this node",
+            Self::RateLimited => "too many links opened; slow down",
+            Self::TargetGone => "target node is not connected",
+        }
+    }
+}
+
+pub struct PoolHub {
+    catalog: Catalog,
+    cfg: PoolConfig,
+    inner: Mutex<Inner>,
+    replay: Mutex<HashMap<String, u64>>,
+    started: Instant,
+    pub relay_bytes: AtomicU64,
+}
+
+struct NodeEntry {
+    hello: Hello,
+    lending: bool,
+    budget_bytes: u64,
+    session: u64,
+    ip: Option<IpAddr>,
+    joined: Instant,
+    api_links: u32,
+    links: Bucket,
+    tx: UnboundedSender<ToNode>,
+}
+
+struct Generation {
+    id: u64,
+    plan: Plan,
+    model: ModelSpec,
+    states: HashMap<String, EngineState>,
+    head_sent: bool,
+    serving: bool,
+    last_progress: Instant,
+    stats: Option<HeadStats>,
+}
+
+#[derive(Default)]
+struct Traffic {
+    links_active: u32,
+    requests_total: u64,
+    tokens_total: u64,
+    prompt_tokens_total: u64,
+    last: Option<(Instant, HeadStats)>,
+    /// `(at, seconds covered, tokens, requests)` per stats report.
+    window: VecDeque<(Instant, f64, u64, u64)>,
+    tokens_per_sec: f64,
+    requests_per_min: f64,
+    history: VecDeque<Sample>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Sample {
+    pub t: u64,
+    pub tokens_per_sec: f64,
+    pub requests_per_min: f64,
+    pub active: u32,
+}
+
+struct Inner {
+    nodes: HashMap<String, NodeEntry>,
+    next_generation: u64,
+    next_session: u64,
+    current: Option<Generation>,
+    pool_changed_at: Instant,
+    benched_until: HashMap<String, Instant>,
+    traffic: Traffic,
+}
+
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn full(burst: f64, now: Instant) -> Self {
+        Self { tokens: burst, at: now }
+    }
+
+    fn take(&mut self, now: Instant, rate: f64, burst: f64) -> bool {
+        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f64() * rate).min(burst);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Holds a link's slot in the per-node and global counters until dropped.
+pub struct LinkGuard {
+    hub: Arc<PoolHub>,
+    from: String,
+    purpose: LinkPurpose,
+}
+
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        let mut inner = self.hub.inner.lock().unwrap();
+        inner.traffic.links_active = inner.traffic.links_active.saturating_sub(1);
+        if self.purpose == LinkPurpose::Api {
+            if let Some(n) = inner.nodes.get_mut(&self.from) {
+                n.api_links = n.api_links.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Public dashboard payload. Node ids are shortened and no address leaves
+/// the hub.
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolStats {
+    pub state: PoolState,
+    pub generation: Option<u64>,
+    pub model: Option<ModelInfo>,
+    pub nodes_online: usize,
+    pub nodes_lending: usize,
+    pub lent_bytes: u64,
+    pub members: usize,
+    pub nodes: Vec<NodeInfo>,
+    pub traffic: TrafficInfo,
+    pub history: Vec<Sample>,
+    pub hub: HubInfo,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub license: String,
+    pub params_total_b: f32,
+    pub params_active_b: f32,
+    pub context: u32,
+    pub parallel: u32,
+    pub footprint_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub accelerator: &'static str,
+    pub ram_bytes: u64,
+    pub budget_bytes: u64,
+    pub lending: bool,
+    pub role: Option<&'static str>,
+    pub share_bytes: Option<u64>,
+    pub engine: Option<&'static str>,
+    pub online_secs: u64,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrafficInfo {
+    pub requests_active: u32,
+    pub requests_per_min: f64,
+    pub tokens_per_sec: f64,
+    /// Generation speed of one request, as the head's engine measures it.
+    pub single_stream_tps: f64,
+    /// `single_stream_tps` times the engine's parallel slots.
+    pub capacity_tps: f64,
+    pub requests_total: u64,
+    pub tokens_total: u64,
+    pub prompt_tokens_total: u64,
+    pub links_active: u32,
+    pub relay_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HubInfo {
+    pub version: &'static str,
+    pub protocol: u16,
+    pub uptime_secs: u64,
+}
+
+impl PoolHub {
+    pub fn new(catalog: Catalog, cfg: PoolConfig) -> Self {
+        let now = Instant::now();
+        Self {
+            catalog,
+            cfg,
+            inner: Mutex::new(Inner {
+                nodes: HashMap::new(),
+                next_generation: 1,
+                next_session: 1,
+                current: None,
+                pool_changed_at: now,
+                benched_until: HashMap::new(),
+                traffic: Traffic::default(),
+            }),
+            replay: Mutex::new(HashMap::new()),
+            started: now,
+            relay_bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn challenge(&self) -> ToNode {
+        ToNode::Challenge { protocol: PROTOCOL_VERSION, nonce: identity::random_nonce() }
+    }
+
+    /// Verify a hello against the nonce this connection was challenged with
+    /// and register the node. Returns the session id the caller passes back
+    /// to [`PoolHub::disconnect`].
+    pub fn admit(
+        &self,
+        nonce: &str,
+        hello: Hello,
+        ip: Option<IpAddr>,
+        tx: UnboundedSender<ToNode>,
+    ) -> Result<u64, String> {
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(format!("protocol {} not supported, need {PROTOCOL_VERSION}", hello.protocol));
+        }
+        identity::verify_hello(&hello.node_id, nonce, &hello.sig).map_err(|e| e.to_string())?;
+        validate_hello(&hello)?;
+
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let replacing = inner.nodes.contains_key(&hello.node_id);
+        if !replacing {
+            if inner.nodes.len() >= self.cfg.max_nodes {
+                return Err("pool is full".into());
+            }
+            if let Some(ip) = ip {
+                let same_ip = inner.nodes.values().filter(|n| n.ip == Some(ip)).count();
+                if same_ip >= self.cfg.max_nodes_per_ip {
+                    return Err("too many nodes from this address".into());
+                }
+            }
+        }
+        let session = inner.next_session;
+        inner.next_session += 1;
+        let node_id = hello.node_id.clone();
+        let entry = NodeEntry {
+            lending: hello.lending,
+            budget_bytes: hello.budget_bytes,
+            hello,
+            session,
+            ip,
+            joined: now,
+            api_links: 0,
+            links: Bucket::full(self.cfg.link_burst, now),
+            tx,
+        };
+        let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
+        if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
+            info!(node = %short(&node_id), old_session = old.session, "Node reconnected; old session replaced");
+        }
+        let n = &inner.nodes[&node_id];
+        info!(
+            node = %short(&node_id),
+            name = %n.hello.name,
+            budget_gib = gib(n.budget_bytes),
+            lending = n.lending,
+            direct = n.hello.direct.is_some(),
+            "Pool node admitted"
+        );
+        inner.pool_changed_at = now;
+        self.reconcile(&mut inner, now);
+        Ok(session)
+    }
+
+    pub fn disconnect(&self, node_id: &str, session: u64) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.nodes.get(node_id).map(|n| n.session) != Some(session) {
+            return;
+        }
+        inner.nodes.remove(node_id);
+        info!(node = %short(node_id), "Pool node left");
+        inner.pool_changed_at = now;
+        self.reconcile(&mut inner, now);
+    }
+
+    pub fn on_message(&self, node_id: &str, msg: ToCoordinator) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        match msg {
+            ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
+            ToCoordinator::Lending { lending, budget_bytes } => {
+                let Some(n) = inner.nodes.get_mut(node_id) else { return };
+                if n.lending == lending && n.budget_bytes == budget_bytes {
+                    return;
+                }
+                n.lending = lending;
+                n.budget_bytes = budget_bytes;
+                info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), "Lending changed");
+                inner.pool_changed_at = now;
+                self.reconcile(&mut inner, now);
+            }
+            ToCoordinator::Engine { generation, state } => {
+                let Some(g) = inner.current.as_mut() else { return };
+                if g.id != generation || !g.plan.contains(node_id) {
+                    return;
+                }
+                g.last_progress = now;
+                let failed = matches!(state, EngineState::Failed { .. } | EngineState::Stopped);
+                if let EngineState::Failed { detail } = &state {
+                    warn!(node = %short(node_id), generation, %detail, "Engine failed");
+                }
+                let head_ready = node_id == g.plan.head() && state == EngineState::Ready;
+                g.states.insert(node_id.to_string(), state);
+                if head_ready && !g.serving {
+                    g.serving = true;
+                    info!(generation, model = %g.model.id, members = g.plan.members.len(), "Pool serving");
+                }
+                if failed {
+                    inner.benched_until.insert(node_id.to_string(), now + self.cfg.failure_cooldown);
+                }
+                self.reconcile(&mut inner, now);
+            }
+            ToCoordinator::Stats(s) => {
+                let Inner { current, traffic, .. } = &mut *inner;
+                let Some(g) = current.as_mut() else { return };
+                if g.id != s.generation || node_id != g.plan.head() {
+                    return;
+                }
+                traffic.record(now, &s);
+                g.stats = Some(s);
+            }
+        }
+    }
+
+    /// Periodic housekeeping: cooldown expiry, stalled generations, upgrades.
+    pub fn tick(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.benched_until.len();
+        inner.benched_until.retain(|_, until| *until > now);
+        if inner.benched_until.len() != before {
+            inner.pool_changed_at = now;
+        }
+
+        let stalled: Vec<String> = match inner.current.as_ref() {
+            Some(g) if !g.serving && now.duration_since(g.last_progress) > self.cfg.stall_timeout => g
+                .plan
+                .members
+                .iter()
+                .filter(|m| g.states.get(&m.node_id) != Some(&EngineState::Ready))
+                .map(|m| m.node_id.clone())
+                .collect(),
+            _ => vec![],
+        };
+        for id in stalled {
+            warn!(node = %short(&id), "Generation stalled on this node; benching it");
+            inner.benched_until.insert(id, now + self.cfg.failure_cooldown);
+        }
+        self.reconcile(&mut inner, now);
+        drop(inner);
+
+        let wall = unix_now();
+        self.replay.lock().unwrap().retain(|_, expires| *expires > wall);
+    }
+
+    /// Where a registered node should send its owner's request.
+    pub fn route(&self, node_id: &str) -> Result<Route, RouteError> {
+        let inner = self.inner.lock().unwrap();
+        if !inner.nodes.contains_key(node_id) {
+            return Err(RouteError::UnknownNode);
+        }
+        let g = inner.current.as_ref().filter(|g| g.serving).ok_or(RouteError::NotServing)?;
+        if !inner.nodes.contains_key(g.plan.head()) {
+            return Err(RouteError::NotServing);
+        }
+        Ok(Route {
+            generation: g.id,
+            model_id: g.model.id.clone(),
+            model_name: g.model.name.clone(),
+            head: g.plan.head().to_string(),
+            context: g.model.context,
+        })
+    }
+
+    /// Authorize a link from `from` to `to` and tell `to` to accept it.
+    /// Returns the stream id and a guard that holds the link's slot.
+    pub fn open_link(
+        self: &Arc<Self>,
+        from: &str,
+        to: &str,
+        purpose: LinkPurpose,
+        generation: u64,
+    ) -> Result<(String, LinkGuard), LinkError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let Inner { nodes, current, traffic, .. } = &mut *inner;
+        let opener_api_links = {
+            let opener = nodes.get_mut(from).ok_or(LinkError::UnknownNode)?;
+            if !opener.links.take(now, self.cfg.link_rate_per_sec, self.cfg.link_burst) {
+                return Err(LinkError::RateLimited);
+            }
+            opener.api_links
+        };
+        let g = current.as_ref().filter(|g| g.id == generation).ok_or(LinkError::NotAllowed)?;
+        match purpose {
+            LinkPurpose::Rpc => {
+                if from != g.plan.head() || to == from || !g.plan.contains(to) {
+                    return Err(LinkError::NotAllowed);
+                }
+            }
+            LinkPurpose::Api => {
+                if !g.serving {
+                    return Err(LinkError::NotServing);
+                }
+                if to != g.plan.head() || to == from {
+                    return Err(LinkError::NotAllowed);
+                }
+                if opener_api_links >= self.cfg.max_api_links_per_node {
+                    return Err(LinkError::Busy);
+                }
+            }
+        }
+        let stream = identity::random_nonce();
+        let offer = ToNode::Link(LinkOffer { stream: stream.clone(), from: from.to_string(), purpose, generation });
+        let target = nodes.get(to).ok_or(LinkError::TargetGone)?;
+        target.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        if purpose == LinkPurpose::Api {
+            if let Some(n) = nodes.get_mut(from) {
+                n.api_links += 1;
+            }
+        }
+        traffic.links_active += 1;
+        Ok((stream, LinkGuard { hub: self.clone(), from: from.to_string(), purpose }))
+    }
+
+    /// Whether `node_id` has a live session.
+    pub fn is_online(&self, node_id: &str) -> bool {
+        self.inner.lock().unwrap().nodes.contains_key(node_id)
+    }
+
+    pub fn status(&self) -> PoolStatus {
+        let inner = self.inner.lock().unwrap();
+        let lending: Vec<&NodeEntry> = inner.nodes.values().filter(|n| n.lending).collect();
+        let g = inner.current.as_ref();
+        PoolStatus {
+            state: pool_state(g),
+            generation: g.map(|g| g.id),
+            model_id: g.map(|g| g.model.id.clone()),
+            model_name: g.map(|g| g.model.name.clone()),
+            members: g.map_or(0, |g| g.plan.members.len()),
+            nodes_online: inner.nodes.len(),
+            nodes_lending: lending.len(),
+            lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+        }
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        let now = Instant::now();
+        let inner = self.inner.lock().unwrap();
+        let g = inner.current.as_ref();
+        let t = &inner.traffic;
+        let mut nodes: Vec<NodeInfo> = inner
+            .nodes
+            .values()
+            .map(|n| {
+                let id = &n.hello.node_id;
+                let member = g.and_then(|g| g.plan.members.iter().position(|m| &m.node_id == id).map(|i| (g, i)));
+                NodeInfo {
+                    id: short(id).to_string(),
+                    name: n.hello.name.clone(),
+                    os: n.hello.os.clone(),
+                    accelerator: match n.hello.host.accelerator {
+                        Accelerator::AppleUnified => "apple",
+                        Accelerator::Cuda { .. } => "cuda",
+                        Accelerator::None => "cpu",
+                    },
+                    ram_bytes: n.hello.host.total_ram_bytes,
+                    budget_bytes: n.budget_bytes,
+                    lending: n.lending,
+                    role: member.map(|(_, i)| if i == 0 { "head" } else { "worker" }),
+                    share_bytes: member.map(|(g, i)| g.plan.members[i].share_bytes),
+                    engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
+                    online_secs: now.duration_since(n.joined).as_secs(),
+                    version: n.hello.version.clone(),
+                }
+            })
+            .collect();
+        nodes.sort_by(|a, b| b.role.is_some().cmp(&a.role.is_some()).then(b.budget_bytes.cmp(&a.budget_bytes)));
+        let lending: Vec<&NodeEntry> = inner.nodes.values().filter(|n| n.lending).collect();
+        let head_stats = g.and_then(|g| g.stats.as_ref());
+        let single = head_stats.map_or(0.0, |s| s.predicted_tps);
+        PoolStats {
+            state: pool_state(g),
+            generation: g.map(|g| g.id),
+            model: g.map(|g| ModelInfo {
+                id: g.model.id.clone(),
+                name: g.model.name.clone(),
+                license: g.model.license.clone(),
+                params_total_b: g.model.params_total_b,
+                params_active_b: g.model.params_active_b,
+                context: g.model.context,
+                parallel: g.model.parallel,
+                footprint_bytes: g.model.footprint_bytes(),
+            }),
+            nodes_online: inner.nodes.len(),
+            nodes_lending: lending.len(),
+            lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+            members: g.map_or(0, |g| g.plan.members.len()),
+            nodes,
+            traffic: TrafficInfo {
+                requests_active: head_stats.map_or(0, |s| s.requests_active),
+                requests_per_min: t.requests_per_min,
+                tokens_per_sec: t.tokens_per_sec,
+                single_stream_tps: single,
+                capacity_tps: single * g.map_or(0, |g| g.model.parallel) as f64,
+                requests_total: t.requests_total,
+                tokens_total: t.tokens_total,
+                prompt_tokens_total: t.prompt_tokens_total,
+                links_active: t.links_active,
+                relay_bytes: self.relay_bytes.load(Ordering::Relaxed),
+            },
+            history: t.history.iter().copied().collect(),
+            hub: HubInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                protocol: PROTOCOL_VERSION,
+                uptime_secs: now.duration_since(self.started).as_secs(),
+            },
+        }
+    }
+
+    /// Record a signed-request nonce. False when it was already used inside
+    /// the replay window.
+    pub fn remember_nonce(&self, node_id: &str, nonce: &str) -> bool {
+        let key = format!("{node_id}:{nonce}");
+        let expires = unix_now() + 2 * MAX_SKEW_SECS;
+        let mut replay = self.replay.lock().unwrap();
+        if replay.contains_key(&key) {
+            return false;
+        }
+        replay.insert(key, expires);
+        true
+    }
+
+    fn reconcile(&self, inner: &mut Inner, now: Instant) {
+        let candidates: Vec<Candidate> = inner
+            .nodes
+            .values()
+            .filter(|n| n.lending && n.hello.host.accelerator != Accelerator::None)
+            .filter(|n| !inner.benched_until.get(&n.hello.node_id).is_some_and(|t| *t > now))
+            .map(|n| Candidate {
+                node_id: n.hello.node_id.clone(),
+                budget_bytes: n.budget_bytes,
+                cached_models: n.hello.cached_models.clone(),
+            })
+            .collect();
+
+        let upgrade_allowed = now.duration_since(inner.pool_changed_at) >= self.cfg.upgrade_after;
+        let decision = placement::decide(
+            &self.catalog,
+            &candidates,
+            inner.current.as_ref().map(|g| &g.plan),
+            upgrade_allowed,
+            self.cfg.policy,
+        );
+
+        match decision {
+            Decision::Keep => {}
+            Decision::Idle => {
+                if inner.current.is_some() {
+                    info!("Nothing fits the lending nodes; pool idle");
+                }
+                release_current(inner);
+            }
+            Decision::Switch(plan) => {
+                release_current(inner);
+                self.start_generation(inner, plan, now);
+            }
+        }
+
+        maybe_send_head(inner);
+    }
+
+    fn start_generation(&self, inner: &mut Inner, plan: Plan, now: Instant) {
+        let Some(model) = self.catalog.get(&plan.model_id).cloned() else { return };
+        let id = inner.next_generation;
+        inner.next_generation += 1;
+        info!(
+            generation = id,
+            model = %model.id,
+            footprint_gib = gib(model.footprint_bytes()),
+            members = plan.members.len(),
+            head = %short(plan.head()),
+            "New generation"
+        );
+        for m in plan.members.iter().skip(1) {
+            if let Some(n) = inner.nodes.get(&m.node_id) {
+                let _ = n.tx.send(ToNode::Assign(Assignment {
+                    generation: id,
+                    model: model.clone(),
+                    role: Role::Worker { mem_limit_bytes: m.share_bytes },
+                }));
+            }
+        }
+        inner.current = Some(Generation {
+            id,
+            plan,
+            model,
+            states: HashMap::new(),
+            head_sent: false,
+            serving: false,
+            last_progress: now,
+            stats: None,
+        });
+        inner.traffic.last = None;
+    }
+}
+
+impl Traffic {
+    fn record(&mut self, now: Instant, s: &HeadStats) {
+        if let Some((at, prev)) = &self.last {
+            let dt = now.duration_since(*at).as_secs_f64();
+            // Counters only grow within a generation; a smaller value means
+            // the engine restarted and the delta is the new value itself.
+            let delta = |cur: u64, old: u64| if cur >= old { cur - old } else { cur };
+            let tokens = delta(s.predicted_tokens_total, prev.predicted_tokens_total);
+            let requests = delta(s.requests_total, prev.requests_total);
+            self.tokens_total += tokens;
+            self.requests_total += requests;
+            self.prompt_tokens_total += delta(s.prompt_tokens_total, prev.prompt_tokens_total);
+            // llama.cpp adds a request's tokens when it finishes, so a 5 s
+            // delta is a burst. A minute-long window shows the real rate.
+            self.window.push_back((now, dt, tokens, requests));
+            while self.window.front().is_some_and(|(at, ..)| now.duration_since(*at) > RATE_WINDOW) {
+                self.window.pop_front();
+            }
+            let span: f64 = self.window.iter().map(|(_, dt, ..)| dt).sum();
+            if span > 0.5 {
+                let tokens: u64 = self.window.iter().map(|(_, _, t, _)| t).sum();
+                let requests: u64 = self.window.iter().map(|(.., r)| r).sum();
+                self.tokens_per_sec = tokens as f64 / span;
+                self.requests_per_min = requests as f64 * 60.0 / span;
+            }
+        } else {
+            self.tokens_total += s.predicted_tokens_total;
+            self.requests_total += s.requests_total;
+            self.prompt_tokens_total += s.prompt_tokens_total;
+        }
+        self.last = Some((now, s.clone()));
+        if self.history.len() == HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back(Sample {
+            t: unix_now(),
+            tokens_per_sec: self.tokens_per_sec,
+            requests_per_min: self.requests_per_min,
+            active: s.requests_active,
+        });
+    }
+}
+
+fn validate_hello(h: &Hello) -> Result<(), String> {
+    let printable = |s: &str| s.chars().all(|c| !c.is_control());
+    if h.name.is_empty() || h.name.chars().count() > 48 || !printable(&h.name) {
+        return Err("name must be 1 to 48 printable characters".into());
+    }
+    if h.version.len() > 32 || h.os.len() > 16 || !printable(&h.version) || !printable(&h.os) {
+        return Err("version or os too long".into());
+    }
+    if h.cached_models.len() > 64 || h.cached_models.iter().any(|m| m.len() > 96) {
+        return Err("cached_models too long".into());
+    }
+    if let Some(d) = &h.direct {
+        if d.host.is_empty() || d.host.len() > 253 || d.port == 0 {
+            return Err("direct.host must be a host name or IP".into());
+        }
+    }
+    Ok(())
+}
+
+fn pool_state(g: Option<&Generation>) -> PoolState {
+    match g {
+        None => PoolState::Idle,
+        Some(g) if g.serving => PoolState::Serving,
+        Some(_) => PoolState::Forming,
+    }
+}
+
+fn engine_label(s: &EngineState) -> &'static str {
+    match s {
+        EngineState::Downloading { .. } => "downloading",
+        EngineState::Starting => "starting",
+        EngineState::Ready => "ready",
+        EngineState::Failed { .. } => "failed",
+        EngineState::Stopped => "stopped",
+    }
+}
+
+fn release_current(inner: &mut Inner) {
+    let Some(g) = inner.current.take() else { return };
+    for m in &g.plan.members {
+        if let Some(n) = inner.nodes.get(&m.node_id) {
+            let _ = n.tx.send(ToNode::Release { generation: g.id });
+        }
+    }
+    info!(generation = g.id, model = %g.model.id, "Generation released");
+}
+
+/// The head connects to every worker at start-up, so it is only assigned
+/// once all of them listen.
+fn maybe_send_head(inner: &mut Inner) {
+    let Some(g) = inner.current.as_mut() else { return };
+    if g.head_sent {
+        return;
+    }
+    let workers_ready = g
+        .plan
+        .members
+        .iter()
+        .skip(1)
+        .all(|m| g.states.get(&m.node_id) == Some(&EngineState::Ready));
+    if !workers_ready {
+        return;
+    }
+    let Some(head) = inner.nodes.get(g.plan.head()) else { return };
+    let head_direct = head.hello.direct.is_some();
+    let mut peers = Vec::with_capacity(g.plan.members.len() - 1);
+    for m in g.plan.members.iter().skip(1) {
+        let Some(n) = inner.nodes.get(&m.node_id) else { return };
+        peers.push(RpcPeer {
+            node_id: m.node_id.clone(),
+            direct: n
+                .hello
+                .direct
+                .as_ref()
+                .filter(|_| head_direct)
+                .map(|d| format!("{}:{}", url_host(&d.host), d.port)),
+        });
+    }
+    let _ = head.tx.send(ToNode::Assign(Assignment {
+        generation: g.id,
+        model: g.model.clone(),
+        role: Role::Head { peers, split_bytes: g.plan.members.iter().map(|m| m.share_bytes).collect() },
+    }));
+    g.head_sent = true;
+    info!(generation = g.id, head = %short(g.plan.head()), "Head assigned");
+}
+
+fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+pub fn short(node_id: &str) -> &str {
+    &node_id[..node_id.len().min(12)]
+}
+
+fn gib(bytes: u64) -> f64 {
+    (bytes as f64 / hyverk_pool::GIB as f64 * 10.0).round() / 10.0
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyverk_pool::budget::HostMemory;
+    use hyverk_pool::catalog::ModelFile;
+    use hyverk_pool::identity::NodeKey;
+    use hyverk_pool::protocol::DirectRpc;
+    use hyverk_pool::GIB;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    fn catalog() -> Catalog {
+        let m = |id: &str, rank: u32, weights: u64| ModelSpec {
+            id: id.into(),
+            name: id.into(),
+            rank,
+            license: "MIT".into(),
+            params_total_b: 1.0,
+            params_active_b: 1.0,
+            context: 4096,
+            parallel: 2,
+            overhead_pct: 0,
+            files: vec![ModelFile {
+                name: format!("{id}.gguf"),
+                bytes: weights * GIB,
+                sha256: "0".repeat(64),
+                urls: vec![],
+            }],
+        };
+        Catalog::from_models(vec![m("small", 10, 20), m("mid", 20, 40)]).unwrap()
+    }
+
+    fn hub_with(cfg: PoolConfig) -> Arc<PoolHub> {
+        Arc::new(PoolHub::new(catalog(), cfg))
+    }
+
+    fn hub(upgrade_after: Duration) -> Arc<PoolHub> {
+        hub_with(PoolConfig { upgrade_after, ..PoolConfig::default() })
+    }
+
+    struct FakeNode {
+        key: NodeKey,
+        rx: UnboundedReceiver<ToNode>,
+        session: u64,
+    }
+
+    impl FakeNode {
+        fn id(&self) -> String {
+            self.key.node_id()
+        }
+
+        fn drain(&mut self) -> Vec<ToNode> {
+            let mut out = vec![];
+            while let Ok(m) = self.rx.try_recv() {
+                out.push(m);
+            }
+            out
+        }
+    }
+
+    fn hello(key: &NodeKey, nonce: &str, name: &str, budget_gib: u64) -> Hello {
+        Hello {
+            protocol: PROTOCOL_VERSION,
+            node_id: key.node_id(),
+            sig: key.sign_hello(nonce),
+            name: name.into(),
+            version: "test".into(),
+            os: "macos".into(),
+            host: HostMemory { total_ram_bytes: 48 * GIB, accelerator: Accelerator::AppleUnified },
+            budget_bytes: budget_gib * GIB,
+            lending: true,
+            direct: None,
+            cached_models: vec![],
+        }
+    }
+
+    fn join_from(hub: &PoolHub, name: &str, budget_gib: u64, ip: Option<IpAddr>) -> Result<FakeNode, String> {
+        let key = NodeKey::generate();
+        let (tx, rx) = unbounded_channel();
+        let session = hub.admit("nonce-1", hello(&key, "nonce-1", name, budget_gib), ip, tx)?;
+        Ok(FakeNode { key, rx, session })
+    }
+
+    fn join(hub: &PoolHub, name: &str, budget_gib: u64) -> FakeNode {
+        join_from(hub, name, budget_gib, None).expect("admitted")
+    }
+
+    fn assignment(msgs: &[ToNode]) -> Option<&Assignment> {
+        msgs.iter().find_map(|m| match m {
+            ToNode::Assign(a) => Some(a),
+            _ => None,
+        })
+    }
+
+    /// Assignment for generation `gen`, ignoring earlier generations.
+    fn in_gen(msgs: &[ToNode], gen: u64) -> Option<&Assignment> {
+        msgs.iter().rev().find_map(|m| match m {
+            ToNode::Assign(a) if a.generation == gen => Some(a),
+            _ => None,
+        })
+    }
+
+    /// Two nodes, `mid` model split across them, worker ready, head ready.
+    fn serving_pair(hub: &Arc<PoolHub>) -> (FakeNode, FakeNode, u64) {
+        let mut x = join(hub, "x", 23);
+        let mut y = join(hub, "y", 23);
+        let gen = hub.status().generation.unwrap();
+        let x_is_worker = in_gen(&x.drain(), gen).is_some();
+        y.drain();
+        let (mut head, worker) = if x_is_worker { (y, x) } else { (x, y) };
+        hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        head.drain();
+        hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        (head, worker, gen)
+    }
+
+    #[test]
+    fn rejects_bad_signature_wrong_protocol_and_bad_fields() {
+        let hub = hub(Duration::ZERO);
+        let key = NodeKey::generate();
+        let (tx, _rx) = unbounded_channel();
+        let mut h = hello(&key, "a", "x", 1);
+        assert!(hub.admit("b", h.clone(), None, tx.clone()).is_err());
+        h.protocol = 99;
+        assert!(hub.admit("a", h, None, tx.clone()).is_err());
+        let mut h = hello(&key, "a", "x", 1);
+        h.name = "\u{7}bell".into();
+        assert!(hub.admit("a", h, None, tx.clone()).is_err());
+        let mut h = hello(&key, "a", "x", 1);
+        h.cached_models = vec!["m".into(); 65];
+        assert!(hub.admit("a", h, None, tx).is_err());
+    }
+
+    #[test]
+    fn caps_nodes_per_address() {
+        let hub = hub_with(PoolConfig { max_nodes_per_ip: 2, ..PoolConfig::default() });
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert!(join_from(&hub, "a", 1, Some(ip)).is_ok());
+        assert!(join_from(&hub, "b", 1, Some(ip)).is_ok());
+        assert!(join_from(&hub, "c", 1, Some(ip)).is_err());
+        assert!(join_from(&hub, "d", 1, Some("203.0.113.8".parse().unwrap())).is_ok());
+    }
+
+    #[test]
+    fn single_node_becomes_head_and_serves() {
+        let hub = hub(Duration::ZERO);
+        let mut a = join(&hub, "a", 23);
+        let msgs = a.drain();
+        assert!(matches!(msgs[0], ToNode::Welcome { .. }));
+        let asg = assignment(&msgs).expect("head assignment");
+        let Role::Head { peers, split_bytes } = &asg.role else { panic!("expected head") };
+        assert!(peers.is_empty());
+        assert_eq!(split_bytes, &vec![20 * GIB]);
+        assert_eq!(hub.route(&a.id()), Err(RouteError::NotServing));
+
+        hub.on_message(&a.id(), ToCoordinator::Engine { generation: asg.generation, state: EngineState::Ready });
+        let route = hub.route(&a.id()).unwrap();
+        assert_eq!(route.head, a.id());
+        assert_eq!(route.model_id, "small");
+        assert_eq!(hub.status().state, PoolState::Serving);
+    }
+
+    #[test]
+    fn upgrade_waits_for_stable_pool() {
+        let hub = hub(Duration::from_secs(3600));
+        let mut a = join(&hub, "a", 23);
+        assert_eq!(assignment(&a.drain()).unwrap().model.id, "small");
+        let _b = join(&hub, "b", 23);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn head_waits_for_workers_and_gets_links_by_default() {
+        let hub = hub(Duration::ZERO);
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        assert_eq!(hub.status().model_id.as_deref(), Some("mid"));
+        let gen = hub.status().generation.unwrap();
+        let x_is_worker = in_gen(&x.drain(), gen).is_some();
+        let y_is_worker = in_gen(&y.drain(), gen).is_some();
+        assert!(x_is_worker != y_is_worker, "exactly one worker; the head waits");
+        let (worker, head) = if x_is_worker { (&x, &mut y) } else { (&y, &mut x) };
+
+        hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        let msgs = head.drain();
+        let asg = in_gen(&msgs, gen).expect("head assigned after worker ready");
+        let Role::Head { peers, split_bytes } = &asg.role else { panic!("expected head") };
+        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None }]);
+        assert_eq!(split_bytes.iter().sum::<u64>(), 40 * GIB);
+    }
+
+    #[test]
+    fn direct_rpc_only_when_both_ends_opt_in() {
+        let hub = hub(Duration::ZERO);
+        let mut nodes = vec![];
+        for (name, direct) in [("x", true), ("y", true)] {
+            let key = NodeKey::generate();
+            let (tx, rx) = unbounded_channel();
+            let mut h = hello(&key, "n", name, 23);
+            if direct {
+                h.direct = Some(DirectRpc { host: format!("{name}.lan"), port: 50052 });
+            }
+            let session = hub.admit("n", h, None, tx).unwrap();
+            nodes.push(FakeNode { key, rx, session });
+        }
+        let gen = hub.status().generation.unwrap();
+        let workers: Vec<bool> = nodes.iter_mut().map(|n| in_gen(&n.drain(), gen).is_some()).collect();
+        let worker_idx = workers.iter().position(|w| *w).unwrap();
+        let worker_id = nodes[worker_idx].id();
+        hub.on_message(&worker_id, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        let head = &mut nodes[1 - worker_idx];
+        let msgs = head.drain();
+        let Role::Head { peers, .. } = &in_gen(&msgs, gen).unwrap().role else { panic!() };
+        assert!(peers[0].direct.as_deref().unwrap().ends_with(".lan:50052"));
+    }
+
+    #[test]
+    fn rpc_links_only_from_head_to_members() {
+        let hub = hub(Duration::ZERO);
+        let (head, worker, gen) = serving_pair(&hub);
+        let outsider = join(&hub, "o", 0);
+
+        assert!(hub.open_link(&head.id(), &worker.id(), LinkPurpose::Rpc, gen).is_ok());
+        assert_eq!(
+            hub.open_link(&worker.id(), &head.id(), LinkPurpose::Rpc, gen).err(),
+            Some(LinkError::NotAllowed)
+        );
+        assert_eq!(
+            hub.open_link(&outsider.id(), &worker.id(), LinkPurpose::Rpc, gen).err(),
+            Some(LinkError::NotAllowed)
+        );
+        assert_eq!(
+            hub.open_link(&head.id(), &worker.id(), LinkPurpose::Rpc, gen + 1).err(),
+            Some(LinkError::NotAllowed)
+        );
+        assert_eq!(hub.open_link("ghost", &worker.id(), LinkPurpose::Rpc, gen).err(), Some(LinkError::UnknownNode));
+    }
+
+    #[test]
+    fn api_links_go_to_the_head_with_a_per_node_cap() {
+        let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, max_api_links_per_node: 2, ..Default::default() });
+        let (mut head, worker, gen) = serving_pair(&hub);
+        let mut consumer = join(&hub, "c", 0);
+        consumer.drain();
+        head.drain();
+
+        let (stream, g1) = hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+        let offer = head.drain().into_iter().find_map(|m| match m {
+            ToNode::Link(o) => Some(o),
+            _ => None,
+        });
+        assert_eq!(
+            offer,
+            Some(LinkOffer { stream, from: consumer.id(), purpose: LinkPurpose::Api, generation: gen })
+        );
+        let _g2 = hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+        assert_eq!(hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).err(), Some(LinkError::Busy));
+        drop(g1);
+        let _g3 = hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+
+        assert_eq!(
+            hub.open_link(&consumer.id(), &worker.id(), LinkPurpose::Api, gen).err(),
+            Some(LinkError::NotAllowed)
+        );
+        assert_eq!(hub.stats().traffic.links_active, 2);
+    }
+
+    #[test]
+    fn link_opens_are_rate_limited() {
+        let hub = hub_with(PoolConfig {
+            upgrade_after: Duration::ZERO,
+            link_burst: 3.0,
+            link_rate_per_sec: 0.0,
+            ..Default::default()
+        });
+        let (head, worker, gen) = serving_pair(&hub);
+        for _ in 0..3 {
+            assert!(hub.open_link(&head.id(), &worker.id(), LinkPurpose::Rpc, gen).is_ok());
+        }
+        assert_eq!(
+            hub.open_link(&head.id(), &worker.id(), LinkPurpose::Rpc, gen).err(),
+            Some(LinkError::RateLimited)
+        );
+    }
+
+    #[test]
+    fn head_stats_feed_traffic_and_only_the_head_counts() {
+        let hub = hub(Duration::ZERO);
+        let (head, worker, gen) = serving_pair(&hub);
+        let s = |req, tok| HeadStats {
+            generation: gen,
+            requests_total: req,
+            requests_active: 1,
+            prompt_tokens_total: 10,
+            predicted_tokens_total: tok,
+            predicted_tps: 25.0,
+        };
+        hub.on_message(&head.id(), ToCoordinator::Stats(s(1, 100)));
+        hub.on_message(&worker.id(), ToCoordinator::Stats(s(999, 999_999)));
+        let st = hub.stats();
+        assert_eq!(st.traffic.tokens_total, 100);
+        assert_eq!(st.traffic.requests_total, 1);
+        assert_eq!(st.traffic.single_stream_tps, 25.0);
+        assert_eq!(st.traffic.capacity_tps, 50.0);
+        assert_eq!(st.history.len(), 1);
+        assert_eq!(st.nodes.iter().filter(|n| n.role == Some("head")).count(), 1);
+        assert!(st.nodes.iter().all(|n| n.id.len() == 12));
+    }
+
+    #[test]
+    fn member_leaving_releases_and_replans() {
+        let hub = hub(Duration::ZERO);
+        let mut a = join(&hub, "a", 23);
+        let mut b = join(&hub, "b", 23);
+        assert_eq!(hub.status().model_id.as_deref(), Some("mid"));
+        a.drain();
+        b.drain();
+
+        hub.disconnect(&b.id(), b.session);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+        let msgs = a.drain();
+        assert!(msgs.iter().any(|m| matches!(m, ToNode::Release { .. })));
+        assert!(assignment(&msgs).is_some());
+    }
+
+    #[test]
+    fn failed_engine_benches_node() {
+        let hub = hub(Duration::ZERO);
+        let mut a = join(&hub, "a", 23);
+        let gen = assignment(&a.drain()).unwrap().generation;
+        hub.on_message(
+            &a.id(),
+            ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "oom".into() } },
+        );
+        assert_eq!(hub.status().state, PoolState::Idle);
+        hub.tick();
+        assert_eq!(hub.status().state, PoolState::Idle);
+    }
+
+    #[test]
+    fn pausing_lending_keeps_route_access_but_leaves_plan() {
+        let hub = hub(Duration::ZERO);
+        let mut a = join(&hub, "a", 23);
+        let mut b = join(&hub, "b", 23);
+        a.drain();
+        b.drain();
+        hub.on_message(&b.id(), ToCoordinator::Lending { lending: false, budget_bytes: 23 * GIB });
+        let st = hub.status();
+        assert_eq!(st.model_id.as_deref(), Some("small"));
+        assert_eq!(st.nodes_lending, 1);
+        assert_eq!(st.nodes_online, 2);
+        assert_ne!(hub.route(&b.id()), Err(RouteError::UnknownNode));
+    }
+
+    #[test]
+    fn stale_session_disconnect_is_ignored() {
+        let hub = hub(Duration::ZERO);
+        let a = join(&hub, "a", 23);
+        hub.disconnect(&a.id(), a.session + 100);
+        assert_eq!(hub.status().nodes_online, 1);
+    }
+
+    #[test]
+    fn nonce_replay_is_detected() {
+        let hub = hub(Duration::ZERO);
+        assert!(hub.remember_nonce("n", "1"));
+        assert!(!hub.remember_nonce("n", "1"));
+        assert!(hub.remember_nonce("n", "2"));
+    }
+
+    #[test]
+    fn ipv6_hosts_are_bracketed() {
+        assert_eq!(url_host("fe80::1"), "[fe80::1]");
+        assert_eq!(url_host("10.0.0.2"), "10.0.0.2");
+    }
+}

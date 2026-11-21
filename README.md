@@ -83,12 +83,19 @@ HYVERK_CONFIG=./config.toml ./target/release/hyverk-node
 
 Use a **gitignored** `config.toml` with `coordinator_url`, `node.name`, and `hardware_info` (see **Config** below).
 
-### LLM pool (phase 1, trusted LAN)
+### LLM pool
 
 With `[node.pool] enabled = true`, `hyverk-node` lends a share of its memory
-(50% by default) and the coordinator serves the strongest catalog model that
-fits, split across machines with llama.cpp RPC. Each machine calls it on
-`http://127.0.0.1:17080/v1/chat/completions`. Setup: `scripts/POOL.md`.
+(50% by default) and the pool hub serves the strongest catalog model that
+fits, split across machines with llama.cpp RPC. Engines listen on loopback;
+traffic between machines goes through signed links relayed by the hub, so
+members can be on different networks. Each machine calls the model on
+`http://127.0.0.1:17080/v1/chat/completions`. No accounts: a node is an
+Ed25519 key created on first run.
+
+The hub (`server/pool-hub`) also serves a live dashboard and Markdown docs
+written for agents (`site/llms.txt`, `site/docs/`). Runbook:
+`scripts/POOL.md`.
 
 ## MeshKore Standard
 
@@ -113,6 +120,7 @@ Ask a lead for an invite URL. Spec for agents: https://api.meshkore.com/v1/stand
 .meshkore/         MeshKore Standard (docs, modules, public cluster.yaml)
 server/
   coordinator/     Orchestrator: HTTP API, WebSocket, gRPC, dashboard
+  pool-hub/        LLM pool hub: node sessions, relay links, stats, site
   rag/             Knowledge base (BM25 + SQLite)
   sandbox/         Code verification (compile check)
 
@@ -149,8 +157,14 @@ scripts/           Local cluster + MeshKore helpers
 | `/api/v1/dataset/stats` | GET | Training dataset statistics |
 | `/api/v1/layer-training/rounds` | GET | Training round status |
 | `/pool/v1/status` | GET | Pool state: model, members, lent memory |
+| `/pool/v1/stats` | GET | Public pool stats: nodes, tokens per second, capacity |
+| `/pool/v1/events` | GET | The same stats as server-sent events |
 | `/pool/v1/ws` | GET | Pool node session (signed, WebSocket) |
+| `/pool/v1/link` | GET | Signed byte link between two nodes, relayed |
 | `/pool/v1/route` | POST | Current head for a signed node request |
+
+The pool routes are also served on their own by `hyverk-pool-hub`; the
+full protocol is in `server/pool-hub/site/docs/protocol.md`.
 
 ## Config
 

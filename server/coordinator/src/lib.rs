@@ -5,8 +5,6 @@ pub mod layer_training;
 pub mod metrics;
 pub mod model_paths;
 pub mod node_stats;
-pub mod pool;
-pub mod pool_api;
 pub mod registry;
 pub mod router;
 pub mod serving_clusters;
@@ -169,7 +167,7 @@ pub async fn run_coordinator(
         counters: counters.clone(),
         started_at_secs,
     })
-    .merge(pool_api::router(start_pool(shutdown.clone())?));
+    .merge(start_pool(shutdown.clone())?);
     let listener = tokio::net::TcpListener::bind(&http_addr).await?;
     info!(%http_addr, "HTTP server listening");
 
@@ -183,32 +181,16 @@ pub async fn run_coordinator(
     run_until_exit(grpc_handle, http_handle).await
 }
 
-/// Pool scheduler with the built-in catalog, or `HYVERK_CATALOG` when set.
-fn start_pool(
-    shutdown: CancellationToken,
-) -> Result<Arc<pool::PoolHub>, Box<dyn std::error::Error + Send + Sync>> {
-    let catalog = match std::env::var("HYVERK_CATALOG") {
-        Ok(path) if !path.is_empty() => {
-            hyverk_pool::catalog::Catalog::parse(&std::fs::read_to_string(&path)?)?
-        }
-        _ => hyverk_pool::catalog::Catalog::builtin(),
-    };
+/// Pool hub routes for a local cluster: the pool API without the public
+/// site, which only `hyverk-pool-hub` serves.
+fn start_pool(shutdown: CancellationToken) -> Result<axum::Router, Box<dyn std::error::Error + Send + Sync>> {
+    let catalog = hyverk_pool_hub::load_catalog()?;
     info!(
         models = ?catalog.ranked().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         "Pool catalog loaded"
     );
-    let hub = Arc::new(pool::PoolHub::new(catalog, pool::PoolConfig::from_env()));
-    let ticker = hub.clone();
-    tokio::spawn(async move {
-        let mut every = tokio::time::interval(Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = every.tick() => ticker.tick(),
-            }
-        }
-    });
-    Ok(hub)
+    let state = hyverk_pool_hub::start(catalog, hyverk_pool_hub::hub::PoolConfig::from_env(), shutdown);
+    Ok(hyverk_pool_hub::router(state, false))
 }
 
 async fn run_until_exit<A: std::fmt::Debug, B: std::fmt::Debug>(
