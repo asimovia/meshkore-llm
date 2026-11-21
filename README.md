@@ -93,6 +93,11 @@ members can be on different networks. Each machine calls the model on
 `http://127.0.0.1:17080/v1/chat/completions`. No accounts: a node is an
 Ed25519 key created on first run.
 
+`hyverk-node pool` starts a node with no config file. The desktop app in
+`client/tray` (macOS menu bar, Windows tray) bundles the node and the pinned
+llama.cpp build; `scripts/package-macos.sh` and `scripts/package-windows.ps1`
+build its installers.
+
 The hub (`server/pool-hub`) also serves a live dashboard and Markdown docs
 written for agents (`site/llms.txt`, `site/docs/`). Runbook:
 `scripts/POOL.md`.
@@ -126,6 +131,7 @@ server/
 
 client/
   node/            Connects to coordinator, trains, infers
+  tray/            Desktop app for the LLM pool (Tauri, node as sidecar)
   inference/       llama.cpp wrapper (Metal / CUDA / CPU)
   cli/             Unified CLI entry point
   desktop/         Electron desktop UI

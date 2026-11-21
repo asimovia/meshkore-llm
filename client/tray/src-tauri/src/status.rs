@@ -1,0 +1,102 @@
+//! Turn the node's `GET /status` into the two status lines of the menu.
+
+use serde_json::Value;
+
+#[derive(Debug, PartialEq)]
+pub struct View {
+    pub this_machine: String,
+    pub pool: String,
+    pub lending: bool,
+    pub share_pct: Option<u8>,
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.0} GB", bytes as f64 / 1e9)
+}
+
+pub fn summarize(s: Option<&Value>) -> View {
+    let Some(s) = s else {
+        return View {
+            this_machine: "Starting the node".into(),
+            pool: "Pool: connecting".into(),
+            lending: false,
+            share_pct: None,
+        };
+    };
+    let lending = s["lending"].as_bool().unwrap_or(false);
+    let budget = s["budget_bytes"].as_u64().unwrap_or(0);
+    let engine = &s["engine"]["state"];
+    let this_machine = if !lending {
+        "Not lending".to_string()
+    } else {
+        match engine["state"].as_str() {
+            Some("downloading") => {
+                let done = engine["done_bytes"].as_u64().unwrap_or(0);
+                let total = engine["total_bytes"].as_u64().unwrap_or(0).max(1);
+                format!("Downloading the model, {}%", done * 100 / total)
+            }
+            Some("starting") => "Loading the model".into(),
+            Some("ready") => format!("Lending {}", gb(budget)),
+            Some("failed") => "Engine failed, see the node log".into(),
+            _ => format!("Offering {}, waiting for the pool", gb(budget)),
+        }
+    };
+
+    let p = &s["pool"];
+    let model = p["model_name"].as_str().or(p["model_id"].as_str());
+    let nodes = p["nodes_lending"].as_u64().unwrap_or(0);
+    let pool = match (p["state"].as_str(), model) {
+        (Some("serving"), Some(m)) => format!("Pool: {m} on {nodes} node{}", if nodes == 1 { "" } else { "s" }),
+        (Some("forming"), _) => "Pool: loading a model".into(),
+        (Some(_), _) => format!("Pool: idle, {} offered", gb(p["lent_bytes"].as_u64().unwrap_or(0))),
+        (None, _) => "Pool: hub unreachable".into(),
+    };
+
+    let share_pct = s["memory_fraction"].as_f64().map(|f| (f * 100.0).round() as u8);
+    View { this_machine, pool, lending, share_pct }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn no_node_yet() {
+        let v = summarize(None);
+        assert_eq!(v.this_machine, "Starting the node");
+        assert!(!v.lending);
+    }
+
+    #[test]
+    fn lending_and_serving() {
+        let s = json!({
+            "lending": true, "memory_fraction": 0.75, "budget_bytes": 18_000_000_000u64,
+            "engine": { "state": { "state": "ready" } },
+            "pool": { "state": "serving", "model_name": "Qwen3.6 35B", "nodes_lending": 2, "lent_bytes": 40_000_000_000u64 },
+        });
+        let v = summarize(Some(&s));
+        assert_eq!(v.this_machine, "Lending 18 GB");
+        assert_eq!(v.pool, "Pool: Qwen3.6 35B on 2 nodes");
+        assert_eq!(v.share_pct, Some(75));
+    }
+
+    #[test]
+    fn downloading_and_hub_down() {
+        let s = json!({
+            "lending": true, "memory_fraction": 0.5, "budget_bytes": 1,
+            "engine": { "state": { "state": "downloading", "done_bytes": 25, "total_bytes": 100 } },
+            "pool": null,
+        });
+        let v = summarize(Some(&s));
+        assert_eq!(v.this_machine, "Downloading the model, 25%");
+        assert_eq!(v.pool, "Pool: hub unreachable");
+    }
+
+    #[test]
+    fn not_lending() {
+        let s = json!({ "lending": false, "memory_fraction": 0.25, "pool": { "state": "idle", "lent_bytes": 0 } });
+        let v = summarize(Some(&s));
+        assert_eq!((v.this_machine.as_str(), v.pool.as_str()), ("Not lending", "Pool: idle, 0 GB offered"));
+    }
+}

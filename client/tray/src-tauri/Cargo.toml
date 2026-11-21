@@ -1,0 +1,31 @@
+[package]
+name = "hyverk-tray"
+version = "0.1.0"
+edition = "2021"
+description = "Menu bar and system tray app for the Hyverk LLM pool"
+publish = false
+
+# Built on its own: Tauri is heavy and only the desktop packages need it.
+[workspace]
+
+[[bin]]
+name = "hyverk"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-shell = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
