@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Build Hyverk.app and Hyverk_<version>_aarch64.dmg for Apple silicon.
+#
+#   scripts/package-macos.sh
+#
+# Unsigned by default, which runs on the build machine and nowhere else
+# without a Gatekeeper override. For a release, export before running:
+#
+#   APPLE_SIGNING_IDENTITY  "Developer ID Application: <name> (<team>)"
+#   APPLE_ID, APPLE_PASSWORD (app-specific), APPLE_TEAM_ID   for notarization
+#
+# Tauri signs the app and the node sidecar and notarizes the bundle when
+# those are set; this script signs the bundled llama.cpp engines first,
+# because Tauri leaves resources alone and notarization rejects unsigned
+# Mach-O files.
+set -euo pipefail
+
+LLAMA_BUILD="${LLAMA_BUILD:-b12606}"
+TRIPLE=aarch64-apple-darwin
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TRAY="$ROOT/client/tray"
+SRC_TAURI="$TRAY/src-tauri"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/hyverk"
+
+[ "$(uname -m)" = arm64 ] || { echo "Apple silicon only: the engines are the macos-arm64 llama.cpp build" >&2; exit 1; }
+
+echo "==> hyverk-node"
+cargo build --release --locked -p hyverk-node --manifest-path "$ROOT/Cargo.toml"
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+mkdir -p "$SRC_TAURI/binaries"
+cp "$TARGET_DIR/release/hyverk-node" "$SRC_TAURI/binaries/hyverk-node-$TRIPLE"
+
+echo "==> llama.cpp $LLAMA_BUILD"
+TARBALL="$CACHE/llama-$LLAMA_BUILD-bin-macos-arm64.tar.gz"
+UNPACKED="$CACHE/llama-$LLAMA_BUILD"
+mkdir -p "$CACHE"
+if [ ! -f "$TARBALL" ]; then
+  curl -fL --retry 3 -o "$TARBALL.part" \
+    "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-bin-macos-arm64.tar.gz"
+  mv "$TARBALL.part" "$TARBALL"
+fi
+if [ ! -d "$UNPACKED" ]; then
+  mkdir -p "$UNPACKED.part"
+  tar -xzf "$TARBALL" -C "$UNPACKED.part"
+  mv "$UNPACKED.part" "$UNPACKED"
+fi
+BIN_DIR="$(dirname "$(find "$UNPACKED" -name llama-server -type f | head -1)")"
+
+# Copy the two engines and the dylibs they load, followed through @rpath,
+# as plain files under the names the loader asks for.
+ENGINES="$SRC_TAURI/engines"
+rm -rf "$ENGINES"
+mkdir -p "$ENGINES"
+queue=(llama-server ggml-rpc-server)
+seen=" "
+while [ ${#queue[@]} -gt 0 ]; do
+  name="${queue[0]}"
+  queue=("${queue[@]:1}")
+  case "$seen" in *" $name "*) continue ;; esac
+  seen="$seen$name "
+  cp -L "$BIN_DIR/$name" "$ENGINES/$name"
+  while read -r dep; do
+    queue+=("$dep")
+  done < <(otool -L "$BIN_DIR/$name" | awk '/@rpath\//{sub("@rpath/","",$1); print $1}')
+done
+cp "$BIN_DIR/LICENSE" "$ENGINES/LICENSE-llama.cpp" 2>/dev/null || true
+echo "$LLAMA_BUILD" > "$ENGINES/VERSION"
+"$ENGINES/llama-server" --version 2>&1 | grep -q "build" || { echo "bundled llama-server does not start" >&2; exit 1; }
+
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  echo "==> signing engines"
+  for f in "$ENGINES"/*; do
+    if file "$f" | grep -q Mach-O; then
+      codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$f"
+    fi
+  done
+fi
+
+echo "==> Hyverk.app"
+cd "$TRAY"
+npm ci --no-audit --no-fund
+npx tauri build --target "$TRIPLE" --bundles app
+
+# Tauri's own .dmg step drives Finder over AppleScript, which stalls on a
+# machine without a logged-in Finder session or Automation permission.
+echo "==> dmg"
+TRAY_TARGET="$(cargo metadata --format-version 1 --no-deps --manifest-path "$SRC_TAURI/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+APP="$TRAY_TARGET/$TRIPLE/release/bundle/macos/Hyverk.app"
+VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC_TAURI/tauri.conf.json")"
+DIST="$ROOT/dist"
+DMG="$DIST/Hyverk_${VERSION}_aarch64.dmg"
+STAGE="$(mktemp -d)"
+mkdir -p "$DIST"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+rm -f "$DMG"
+hdiutil create -quiet -volname Hyverk -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+rm -rf "$STAGE"
+
+# Endpoint DLP agents that encrypt writes to removable media (Forcepoint,
+# for one) treat disk images as removable and scramble every file in them.
+MNT="$(hdiutil attach -nobrowse -readonly "$DMG" | awk '/\/Volumes\//{print $NF}')"
+if ! file -b "$MNT/Hyverk.app/Contents/MacOS/hyverk" | grep -q Mach-O; then
+  hdiutil detach -quiet "$MNT"
+  echo "The .dmg came out unreadable: something on this machine rewrites files on disk images." >&2
+  echo "Build the .dmg on another machine or in CI. The app itself is fine: $APP" >&2
+  exit 1
+fi
+hdiutil detach -quiet "$MNT"
+
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+fi
+if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+  echo "==> notarizing dmg"
+  xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+  xcrun stapler staple "$DMG"
+fi
+
+echo
+echo "App: $APP"
+echo "DMG: $DMG"
