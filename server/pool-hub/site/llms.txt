@@ -27,4 +27,4 @@ up, run and use a node without a human filling anything in.
 
 ## Source
 
-- [Repository](https://github.com/capitaharlock/hyverk.com): `client/node` (the node), `client/tray` (the desktop app), `server/pool-hub` (the hub and this site)
+- [Repository](https://github.com/capitaharlock/hyverk-distributed-llm): `client/node` (the node), `client/tray` (the desktop app), `server/pool-hub` (the hub and this site)
