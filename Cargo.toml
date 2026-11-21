@@ -2,6 +2,7 @@
 members = [
     # Server
     "server/coordinator",
+    "server/pool-hub",
     "server/rag",
     "server/sandbox",
     # Client

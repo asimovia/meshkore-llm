@@ -13,14 +13,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config_path = std::env::var("HYVERK_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
-    let config = load_config(&config_path).unwrap_or_else(|e| {
-        info!("Using default config: {e}");
+    // A missing file means defaults; a file that does not parse is an error,
+    // or a typo would silently start the node without pool mode.
+    let config = if std::path::Path::new(&config_path).exists() {
+        load_config(&config_path)?
+    } else {
+        info!(path = %config_path, "No config file; using defaults");
         HyverkConfig::default()
-    });
+    };
 
     let shutdown = CancellationToken::new();
     let shutdown_sig = shutdown.clone();
+    // SIGTERM too: service managers stop the node that way, and a node that
+    // dies without unwinding leaves its engines running and holding memory.
     tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
         tokio::signal::ctrl_c().await.ok();
         shutdown_sig.cancel();
     });

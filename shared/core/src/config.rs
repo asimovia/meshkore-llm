@@ -4,12 +4,14 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Every table and key is optional; a pool node needs only `[node.pool]
+/// enabled = true` and `node.coordinator_url`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct HyverkConfig {
     pub mode: Mode,
     pub node: NodeConfig,
     pub coordinator: CoordinatorConfig,
-    #[serde(default)]
     pub synthesis: SynthesisConfig,
 }
 
@@ -49,6 +51,7 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct NodeConfig {
     pub name: String,
     pub coordinator_url: String,
@@ -75,9 +78,15 @@ pub struct NodePoolConfig {
     pub local_api_port: u16,
     /// Directory with `llama-server` and `ggml-rpc-server`. Defaults to PATH.
     pub engine_dir: Option<PathBuf>,
-    /// Address other pool members use to reach this machine. Detected from
-    /// the route to the coordinator when unset.
+    /// How other members reach this machine's engine. `relay` (default):
+    /// engines listen on loopback and traffic goes through signed links via
+    /// the hub, which works anywhere. `direct`: the RPC server listens on
+    /// `advertise_host` in plain text, for a trusted LAN only.
+    pub transport: PoolTransport,
+    /// Address for `direct` transport. Detected from the route to the hub
+    /// when unset.
     pub advertise_host: Option<String>,
+    /// Local engine ports. Loopback only unless `transport = "direct"`.
     pub rpc_port: u16,
     pub head_port: u16,
     /// Use an existing file for a catalog entry, keyed by catalog file name.
@@ -85,6 +94,14 @@ pub struct NodePoolConfig {
     /// Identity, settings and engine logs. Defaults to `~/.hyverk`; set it to
     /// run two nodes on one machine.
     pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolTransport {
+    #[default]
+    Relay,
+    Direct,
 }
 
 impl Default for NodePoolConfig {
@@ -95,6 +112,7 @@ impl Default for NodePoolConfig {
             memory_fraction: 0.5,
             local_api_port: 17080,
             engine_dir: None,
+            transport: PoolTransport::Relay,
             advertise_host: None,
             rpc_port: 50052,
             head_port: 18200,
@@ -105,6 +123,7 @@ impl Default for NodePoolConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct CoordinatorConfig {
     pub grpc_port: u16,
     pub http_port: u16,
@@ -112,25 +131,37 @@ pub struct CoordinatorConfig {
     pub heartbeat_timeout_secs: u64,
 }
 
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            name: "hyverk-node".to_string(),
+            coordinator_url: "http://127.0.0.1:17001".to_string(),
+            models_dir: default_models_dir(),
+            max_concurrent_tasks: 1,
+            poll_interval_ms: 1000,
+            hardware_info: String::new(),
+            pool: NodePoolConfig::default(),
+        }
+    }
+}
+
+impl Default for CoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            grpc_port: 17001,
+            http_port: 17000,
+            bind_addr: "0.0.0.0".to_string(),
+            heartbeat_timeout_secs: 30,
+        }
+    }
+}
+
 impl Default for HyverkConfig {
     fn default() -> Self {
         Self {
             mode: Mode::Node,
-            node: NodeConfig {
-                name: "hyverk-node".to_string(),
-                coordinator_url: "http://127.0.0.1:17001".to_string(),
-                models_dir: default_models_dir(),
-                max_concurrent_tasks: 1,
-                poll_interval_ms: 1000,
-                hardware_info: String::new(),
-                pool: NodePoolConfig::default(),
-            },
-            coordinator: CoordinatorConfig {
-                grpc_port: 17001,
-                http_port: 17000,
-                bind_addr: "0.0.0.0".to_string(),
-                heartbeat_timeout_secs: 30,
-            },
+            node: NodeConfig::default(),
+            coordinator: CoordinatorConfig::default(),
             synthesis: SynthesisConfig::default(),
         }
     }
@@ -220,4 +251,25 @@ pub fn load_config(path: &str) -> Result<HyverkConfig, crate::error::HyverkError
     }
 
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_pool_config_parses() {
+        let c: HyverkConfig = toml::from_str(
+            "[node]\nname = \"studio\"\ncoordinator_url = \"https://llm.meshkore.com\"\n\
+             [node.pool]\nenabled = true\nmemory_fraction = 0.6\n",
+        )
+        .unwrap();
+        assert_eq!(c.mode, Mode::Node);
+        assert!(c.node.pool.enabled);
+        assert_eq!(c.node.pool.transport, PoolTransport::Relay);
+        assert_eq!(c.node.pool.local_api_port, 17080);
+        assert_eq!(c.node.max_concurrent_tasks, 1);
+        assert_eq!(c.coordinator.http_port, 17000);
+        assert!(toml::from_str::<HyverkConfig>("[node.pool]\ntransport = \"udp\"\n").is_err());
+    }
 }

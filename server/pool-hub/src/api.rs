@@ -1,0 +1,264 @@
+//! HTTP surface of the pool hub.
+//!
+//! - `GET  /pool/v1/ws`: node control session (challenge, signed hello,
+//!   assignments). See `hyverk_pool::protocol`.
+//! - `GET  /pool/v1/link`: signed link open (`to`, `purpose`, `generation`)
+//!   or accept (`accept`), see [`crate::relay`].
+//! - `POST /pool/v1/route`: a node asks which head serves its owner's
+//!   request. Signed per call.
+//! - `GET  /pool/v1/status`, `/pool/v1/stats`: public state, no addresses.
+//! - `GET  /pool/v1/events`: the stats as server-sent events.
+
+use crate::hub::{unix_now, LinkError, RouteError};
+use crate::relay::{self, AcceptError};
+use crate::AppState;
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, FromRequestParts, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, Stream, StreamExt};
+use hyverk_pool::identity::{self, SignedRequest};
+use hyverk_pool::protocol::{LinkPurpose, ToCoordinator, ToNode, LINK_PATH, ROUTE_PATH, WS_PATH};
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio_stream::wrappers::WatchStream;
+use tracing::{debug, warn};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Nodes ping every 20 s; three missed pings means the node is gone even if
+/// TCP has not noticed yet.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Control messages are small; anything larger is not a pool message.
+const MAX_CONTROL_FRAME: usize = 64 * 1024;
+/// Nodes send link frames of at most 256 KiB; the margin covers older nodes.
+const MAX_LINK_FRAME: usize = 4 * 1024 * 1024;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(WS_PATH, get(ws_upgrade))
+        .route(LINK_PATH, get(link))
+        .route(ROUTE_PATH, post(route))
+        .route("/pool/v1/status", get(status))
+        .route("/pool/v1/stats", get(stats))
+        .route("/pool/v1/events", get(events))
+}
+
+/// Header that carries the real client address when the hub runs behind a
+/// proxy (`fly-client-ip` on Fly). Unset means the socket address is used;
+/// trusting the header without a proxy would let anyone spoof it.
+pub fn set_client_ip_header(name: Option<HeaderName>) {
+    let _ = CLIENT_IP_HEADER.set(name);
+}
+
+static CLIENT_IP_HEADER: OnceLock<Option<HeaderName>> = OnceLock::new();
+
+pub struct ClientIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        if let Some(Some(name)) = CLIENT_IP_HEADER.get() {
+            let ip = parts.headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
+            return Ok(Self(ip));
+        }
+        Ok(Self(parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())))
+    }
+}
+
+async fn status(State(s): State<AppState>) -> impl IntoResponse {
+    Json(s.hub.status())
+}
+
+async fn stats(State(s): State<AppState>) -> Response {
+    let body = s.feed.borrow().clone();
+    ([("content-type", "application/json"), ("cache-control", "no-store")], body.to_string()).into_response()
+}
+
+async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let stream = WatchStream::new(s.feed.clone()).map(|json| Ok(Event::default().event("stats").data(&*json)));
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// Check the four signature headers against `method` and `path`, then the
+/// replay cache. Returns the signer.
+#[allow(clippy::result_large_err)]
+fn authenticate(s: &AppState, headers: &HeaderMap, method: &str, path: &str, body: &[u8]) -> Result<String, Response> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (Some(node), Some(ts), Some(nonce), Some(sig)) = (
+        header(identity::HEADER_NODE),
+        header(identity::HEADER_TS).and_then(|t| t.parse::<u64>().ok()),
+        header(identity::HEADER_NONCE),
+        header(identity::HEADER_SIG),
+    ) else {
+        return Err(error(StatusCode::UNAUTHORIZED, "missing signature headers"));
+    };
+    let signed = SignedRequest { node, ts, nonce, sig };
+    identity::verify_request(&signed, method, path, body, unix_now())
+        .map_err(|e| error(StatusCode::UNAUTHORIZED, &e.to_string()))?;
+    if !s.hub.remember_nonce(&signed.node, &signed.nonce) {
+        return Err(error(StatusCode::UNAUTHORIZED, "nonce already used"));
+    }
+    Ok(signed.node)
+}
+
+async fn route(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let node = match authenticate(&s, &headers, "POST", ROUTE_PATH, &body) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    match s.hub.route(&node) {
+        Ok(r) => Json(r).into_response(),
+        Err(RouteError::UnknownNode) => error(
+            StatusCode::FORBIDDEN,
+            "node is not connected; only running nodes can use the pool",
+        ),
+        Err(RouteError::NotServing) => {
+            let mut resp = (StatusCode::SERVICE_UNAVAILABLE, Json(s.hub.status())).into_response();
+            resp.headers_mut().insert("retry-after", "30".parse().unwrap());
+            resp
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LinkQuery {
+    to: Option<String>,
+    purpose: Option<String>,
+    generation: Option<u64>,
+    accept: Option<String>,
+}
+
+async fn link(
+    State(s): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    Query(q): Query<LinkQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let path = uri.path_and_query().map_or(LINK_PATH, |p| p.as_str());
+    let node = match authenticate(&s, &headers, "GET", path, b"") {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let ws = ws.max_message_size(MAX_LINK_FRAME).max_frame_size(MAX_LINK_FRAME);
+
+    if let Some(stream) = q.accept {
+        return match s.relay.claim(&stream, &node) {
+            Ok(tx) => ws.on_upgrade(move |socket| async move {
+                let _ = tx.send(socket);
+            }),
+            Err(AcceptError::Unknown) => error(StatusCode::NOT_FOUND, "no such link"),
+            Err(AcceptError::WrongNode) => error(StatusCode::FORBIDDEN, "link was offered to another node"),
+        };
+    }
+
+    let (Some(to), Some(purpose), Some(generation)) =
+        (q.to, q.purpose.as_deref().and_then(LinkPurpose::parse), q.generation)
+    else {
+        return error(StatusCode::BAD_REQUEST, "need to, purpose and generation, or accept");
+    };
+    let (stream, guard) = match s.hub.open_link(&node, &to, purpose, generation) {
+        Ok(v) => v,
+        Err(e) => {
+            let code = match e {
+                LinkError::UnknownNode | LinkError::NotAllowed => StatusCode::FORBIDDEN,
+                LinkError::Busy | LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                LinkError::NotServing | LinkError::TargetGone => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return error(code, e.as_str());
+        }
+    };
+    let accepted = s.relay.expect(stream.clone(), to);
+    let (relay, hub) = (s.relay.clone(), s.hub.clone());
+    ws.on_upgrade(move |socket| relay::run_opened(socket, accepted, stream, relay, hub, guard))
+}
+
+fn error(code: StatusCode, msg: &str) -> Response {
+    (code, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+async fn ws_upgrade(ws: WebSocketUpgrade, ClientIp(ip): ClientIp, State(s): State<AppState>) -> impl IntoResponse {
+    ws.max_message_size(MAX_CONTROL_FRAME).on_upgrade(move |socket| session(socket, s, ip))
+}
+
+async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
+    let hub = s.hub;
+    let (mut sink, mut stream) = socket.split();
+
+    let challenge = hub.challenge();
+    let ToNode::Challenge { nonce, .. } = &challenge else { unreachable!() };
+    let nonce = nonce.clone();
+    if send(&mut sink, &challenge).await.is_err() {
+        return;
+    }
+
+    let hello = match tokio::time::timeout(HELLO_TIMEOUT, stream.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ToCoordinator>(&t) {
+            Ok(ToCoordinator::Hello(h)) => h,
+            _ => {
+                let _ = send(&mut sink, &ToNode::Reject { reason: "expected hello".into() }).await;
+                return;
+            }
+        },
+        _ => return,
+    };
+
+    let (tx, mut rx) = unbounded_channel::<ToNode>();
+    let node_id = hello.node_id.clone();
+    let session_id = match hub.admit(&nonce, hello, ip, tx) {
+        Ok(s) => s,
+        Err(reason) => {
+            warn!(%reason, "Pool hello rejected");
+            let _ = send(&mut sink, &ToNode::Reject { reason }).await;
+            return;
+        }
+    };
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if send(&mut sink, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let msg = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(m))) => m,
+            Ok(_) => break,
+            Err(_) => {
+                warn!(node = %crate::hub::short(&node_id), "Pool session silent; dropping it");
+                break;
+            }
+        };
+        match msg {
+            Message::Text(t) => match serde_json::from_str::<ToCoordinator>(&t) {
+                Ok(m) => hub.on_message(&node_id, m),
+                Err(e) => debug!(error = %e, "Unparseable pool message"),
+            },
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    hub.disconnect(&node_id, session_id);
+    writer.abort();
+}
+
+async fn send<S>(sink: &mut S, msg: &ToNode) -> Result<(), ()>
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let text = serde_json::to_string(msg).map_err(|_| ())?;
+    sink.send(Message::Text(text.into())).await.map_err(|_| ())
+}

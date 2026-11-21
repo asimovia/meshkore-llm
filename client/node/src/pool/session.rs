@@ -1,42 +1,60 @@
-//! Control session with the coordinator.
+//! Control session with the hub.
 //!
-//! The loop owns the WebSocket and reacts to four sources: coordinator
-//! messages, engine events, the owner's settings, and a keepalive tick. Each
+//! The loop owns the WebSocket and reacts to four sources: hub messages,
+//! engine events, the owner's settings, and a keepalive tick. Each
 //! assignment runs in its own task so a 30 GB download never blocks a
 //! `Release` or a lending switch. A new assignment first waits for the
 //! previous engine to exit, so ports and memory are free before reuse.
 //!
-//! When the session drops, the engine stops too: the coordinator has
-//! already replanned without this node.
+//! Engines listen on loopback. Traffic from other members arrives as link
+//! offers: the node accepts the link and splices it to its own engine, so
+//! nothing on this machine is reachable from outside except through a
+//! signed, hub-authorized link. `direct` transport is the LAN exception for
+//! RPC only.
+//!
+//! When the session drops, the engine stops too: the hub has already
+//! replanned without this node.
 
 use super::engine::{self, Binaries, Engine, HeadSpec, WorkerSpec};
+use super::head::{self, HeadCtx};
 use super::host;
+use super::link::{self, Forwarder};
 use super::models::ModelStore;
 use super::Runtime;
 use futures_util::{SinkExt, StreamExt};
 use hyverk_pool::catalog::Catalog;
-use hyverk_pool::protocol::{Assignment, EngineState, Hello, Role, ToCoordinator, ToNode, PROTOCOL_VERSION};
+use hyverk_pool::identity;
+use hyverk_pool::protocol::{
+    Assignment, DirectRpc, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, Role, ToCoordinator, ToNode,
+    PROTOCOL_VERSION, WS_PATH,
+};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(20);
+const STATS_EVERY: Duration = Duration::from_secs(5);
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
-/// Loading streams the workers' share of the weights over the LAN: 30 GB
-/// over 1 GbE is about five minutes, slower links take longer.
-const HEAD_START_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+/// Loading streams the workers' share of the weights to them: 30 GB over
+/// 1 GbE is about five minutes, a home uplink through the relay takes far
+/// longer.
+const HEAD_START_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const LOOPBACK: &str = "127.0.0.1";
 
 pub struct Session {
     pub rt: Arc<Runtime>,
     pub catalog: Arc<Catalog>,
     pub store: Arc<ModelStore>,
     pub binaries: Option<Binaries>,
+    /// RPC server on `advertise_host` in plain text, for a trusted LAN.
+    pub direct: bool,
     pub advertise_host: Option<String>,
     pub rpc_port: u16,
     pub head_port: u16,
@@ -49,7 +67,20 @@ struct Running {
     handle: JoinHandle<()>,
 }
 
-type Events = UnboundedSender<(u64, EngineState)>;
+/// What assignment tasks send back to the session loop.
+enum Outbound {
+    Engine(u64, EngineState),
+    Stats(HeadStats),
+}
+
+type Events = UnboundedSender<Outbound>;
+
+/// A running engine plus what must live exactly as long as it.
+struct Up {
+    engine: Engine,
+    head: Option<Arc<HeadCtx>>,
+    _forwarders: Vec<Forwarder>,
+}
 
 impl Session {
     pub async fn run(self, shutdown: CancellationToken) {
@@ -70,26 +101,32 @@ impl Session {
     }
 
     async fn connect_once(self: Arc<Self>, shutdown: &CancellationToken) -> Result<(), String> {
-        let ws_url = format!("{}/pool/v1/ws", self.rt.coordinator.replacen("http", "ws", 1));
+        let ws_url = format!("{}{WS_PATH}", self.rt.coordinator.replacen("http", "ws", 1));
         let (ws, _) = connect_async(&ws_url).await.map_err(|e| format!("connect {ws_url}: {e}"))?;
         let (mut sink, mut stream) = ws.split();
 
         let nonce = match next_msg(&mut stream).await? {
             ToNode::Challenge { protocol, nonce } if protocol == PROTOCOL_VERSION => nonce,
             ToNode::Challenge { protocol, .. } => {
-                return Err(format!("coordinator speaks protocol {protocol}, this node {PROTOCOL_VERSION}"))
+                return Err(format!("hub speaks protocol {protocol}, this node {PROTOCOL_VERSION}"))
             }
             other => return Err(format!("expected challenge, got {other:?}")),
         };
 
-        let advertise = match &self.advertise_host {
-            Some(h) => h.clone(),
-            None => host::detect_advertise_host(&self.rt.coordinator)
-                .await
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| "127.0.0.1".into()),
+        let direct = if self.direct {
+            let host = match &self.advertise_host {
+                Some(h) => h.clone(),
+                None => host::detect_advertise_host(&self.rt.coordinator)
+                    .await
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| LOOPBACK.into()),
+            };
+            *self.advertised.lock().unwrap() = host.clone();
+            Some(DirectRpc { host, port: self.rpc_port })
+        } else {
+            *self.advertised.lock().unwrap() = LOOPBACK.into();
+            None
         };
-        *self.advertised.lock().unwrap() = advertise.clone();
         let settings = *self.rt.settings.borrow();
         let hello = Hello {
             protocol: PROTOCOL_VERSION,
@@ -101,9 +138,7 @@ impl Session {
             host: self.rt.host,
             budget_bytes: self.rt.budget_bytes(),
             lending: settings.lending && self.binaries.is_some(),
-            advertise_host: advertise.clone(),
-            rpc_port: self.rpc_port,
-            head_port: self.head_port,
+            direct,
             cached_models: self.store.cached_models(&self.catalog),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
@@ -112,10 +147,10 @@ impl Session {
             ToNode::Reject { reason } => return Err(format!("rejected: {reason}")),
             other => return Err(format!("expected welcome, got {other:?}")),
         }
-        info!(coordinator = %self.rt.coordinator, %advertise, "Joined pool");
+        info!(hub = %self.rt.coordinator, direct = self.direct, "Joined pool");
         self.rt.view.write().unwrap().connected = true;
 
-        let (ev_tx, mut ev_rx) = unbounded_channel::<(u64, EngineState)>();
+        let (ev_tx, mut ev_rx) = unbounded_channel::<Outbound>();
         let mut settings_rx = self.rt.settings.subscribe();
         let mut running: Option<Running> = None;
         let mut retiring: Vec<JoinHandle<()>> = Vec::new();
@@ -147,14 +182,18 @@ impl Session {
                         break Err(e);
                     }
                 }
-                Some((generation, state)) = ev_rx.recv() => {
-                    {
-                        let mut v = self.rt.view.write().unwrap();
-                        if v.generation == Some(generation) {
-                            v.state = Some(state.clone());
+                Some(out) = ev_rx.recv() => {
+                    let msg = match out {
+                        Outbound::Engine(generation, state) => {
+                            let mut v = self.rt.view.write().unwrap();
+                            if v.generation == Some(generation) {
+                                v.state = Some(state.clone());
+                            }
+                            ToCoordinator::Engine { generation, state }
                         }
-                    }
-                    if let Err(e) = send(&mut sink, &ToCoordinator::Engine { generation, state }).await {
+                        Outbound::Stats(s) => ToCoordinator::Stats(s),
+                    };
+                    if let Err(e) = send(&mut sink, &msg).await {
                         break Err(e);
                     }
                 }
@@ -182,6 +221,9 @@ impl Session {
                                 *self.rt.view.write().unwrap() = super::EngineView { connected: true, ..Default::default() };
                             }
                         }
+                        ToNode::Link(offer) => {
+                            tokio::spawn(self.clone().on_link(offer));
+                        }
                         ToNode::Reject { reason } => break Err(format!("rejected: {reason}")),
                         ToNode::Challenge { .. } | ToNode::Welcome { .. } => {}
                     }
@@ -198,6 +240,42 @@ impl Session {
         }
         *self.rt.view.write().unwrap() = super::EngineView::default();
         result
+    }
+
+    /// Another member opened a link here. The hub already checked that the
+    /// opener may; the node still checks that the link fits its own role
+    /// and generation before touching the engine.
+    async fn on_link(self: Arc<Self>, offer: LinkOffer) {
+        let (generation, role) = {
+            let v = self.rt.view.read().unwrap();
+            (v.generation, v.role)
+        };
+        if generation != Some(offer.generation) {
+            debug!(offered = offer.generation, ?generation, "Link for another generation ignored");
+            return;
+        }
+        match (offer.purpose, role) {
+            (LinkPurpose::Rpc, Some("worker")) => {
+                let tcp = match TcpStream::connect((LOOPBACK, self.rpc_port)).await {
+                    Ok(t) => t,
+                    Err(e) => return warn!(error = %e, "RPC link: engine not reachable"),
+                };
+                match link::accept(&self.rt, &offer.stream).await {
+                    Ok(ws) => link::splice(tcp, ws).await,
+                    Err(e) => warn!(error = %e, "RPC link accept failed"),
+                }
+            }
+            (LinkPurpose::Api, Some("head")) => {
+                let Some(ctx) = self.rt.head_ctx().filter(|c| c.generation == offer.generation) else {
+                    return debug!("API link before the head is ready");
+                };
+                match link::accept(&self.rt, &offer.stream).await {
+                    Ok(ws) => head::serve_link(ctx, ws, offer.from).await,
+                    Err(e) => warn!(error = %e, "API link accept failed"),
+                }
+            }
+            (purpose, role) => debug!(?purpose, ?role, "Link does not match this node's role"),
+        }
     }
 
     fn start(self: Arc<Self>, a: Assignment, retiring: Vec<JoinHandle<()>>, events: Events) -> Running {
@@ -222,17 +300,34 @@ impl Session {
                 return;
             }
             let report = |s: EngineState| {
-                let _ = events.send((generation, s));
+                let _ = events.send(Outbound::Engine(generation, s));
             };
             let state = match self.bring_up(&a, &token, &events).await {
-                Ok(Some(mut engine)) => {
+                Ok(Some(mut up)) => {
+                    let reporter = up.head.clone().map(|ctx| {
+                        *self.rt.head.write().unwrap() = Some(ctx.clone());
+                        tokio::spawn(report_stats(ctx, events.clone()))
+                    });
                     report(EngineState::Ready);
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            engine.stop().await;
+                    let end = tokio::select! {
+                        _ = token.cancelled() => None,
+                        reason = up.engine.wait_exit() => Some(reason),
+                    };
+                    if let Some(r) = reporter {
+                        r.abort();
+                    }
+                    {
+                        let mut h = self.rt.head.write().unwrap();
+                        if h.as_ref().is_some_and(|c| c.generation == generation) {
+                            *h = None;
+                        }
+                    }
+                    match end {
+                        None => {
+                            up.engine.stop().await;
                             EngineState::Stopped
                         }
-                        reason = engine.wait_exit() => EngineState::Failed { detail: reason },
+                        Some(reason) => EngineState::Failed { detail: reason },
                     }
                 }
                 Ok(None) => EngineState::Stopped,
@@ -247,15 +342,10 @@ impl Session {
     }
 
     /// Start the engine for `a`. `Ok(None)` when cancelled on the way.
-    async fn bring_up(
-        &self,
-        a: &Assignment,
-        cancel: &CancellationToken,
-        events: &Events,
-    ) -> Result<Option<Engine>, String> {
+    async fn bring_up(&self, a: &Assignment, cancel: &CancellationToken, events: &Events) -> Result<Option<Up>, String> {
         let bins = self.binaries.as_ref().ok_or("engine binaries missing")?;
-        // The coordinator names the model; the node only runs files it knows
-        // from its own catalog, so a coordinator cannot push arbitrary URLs.
+        // The hub names the model; the node only runs files it knows from
+        // its own catalog, so a hub cannot push arbitrary URLs.
         match self.catalog.get(&a.model.id) {
             Some(m) if *m == a.model => {}
             _ => return Err(format!("model {} is not in this node's catalog", a.model.id)),
@@ -264,17 +354,17 @@ impl Session {
         let budget = self.rt.budget_bytes();
         let logs = self.rt.state_dir.logs();
         let report = |s: EngineState| {
-            let _ = events.send((a.generation, s));
+            let _ = events.send(Outbound::Engine(a.generation, s));
         };
-        let advertise = self.rt_advertise();
 
         match &a.role {
-            Role::Worker { port, mem_limit_bytes } => {
+            Role::Worker { mem_limit_bytes } => {
                 if *mem_limit_bytes > budget {
                     return Err(format!("share {mem_limit_bytes} B exceeds local budget {budget} B"));
                 }
                 report(EngineState::Starting);
-                let spec = WorkerSpec { bind: advertise.clone(), port: *port, device: device.into() };
+                let bind = if self.direct { self.advertised.lock().unwrap().clone() } else { LOOPBACK.into() };
+                let spec = WorkerSpec { bind: bind.clone(), port: self.rpc_port, device: device.into() };
                 let engine = Engine::spawn(
                     a.generation,
                     "worker",
@@ -283,13 +373,15 @@ impl Session {
                     &logs.join("engine-worker.log"),
                 )
                 .map_err(|e| e.to_string())?;
-                let addr = format!("{advertise}:{port}");
+                let addr = format!("{}:{}", url_host(&bind), self.rpc_port);
                 tokio::select! {
                     _ = cancel.cancelled() => { engine.stop().await; Ok(None) }
-                    r = engine::wait_tcp(&engine, &addr, WORKER_START_TIMEOUT) => r.map(|_| Some(engine)),
+                    r = engine::wait_tcp(&engine, &addr, WORKER_START_TIMEOUT) => {
+                        r.map(|_| Some(Up { engine, head: None, _forwarders: Vec::new() }))
+                    }
                 }
             }
-            Role::Head { port, api_key, peers, split_bytes } => {
+            Role::Head { peers, split_bytes } => {
                 if split_bytes.first().copied().unwrap_or(u64::MAX) > budget {
                     return Err(format!("head share exceeds local budget {budget} B"));
                 }
@@ -300,15 +392,34 @@ impl Session {
                     }) => r.map_err(|e| e.to_string())?,
                 };
                 report(EngineState::Starting);
+
+                let mut forwarders = Vec::new();
+                let mut rpc = Vec::with_capacity(peers.len());
+                for p in peers {
+                    match &p.direct {
+                        Some(addr) if self.direct => rpc.push(addr.clone()),
+                        _ => {
+                            let f = Forwarder::bind(self.rt.clone(), p.node_id.clone(), LinkPurpose::Rpc, a.generation)
+                                .await
+                                .map_err(|e| format!("RPC forwarder: {e}"))?;
+                            rpc.push(f.addr.to_string());
+                            forwarders.push(f);
+                        }
+                    }
+                }
+
+                // Generated here and never sent anywhere: every request,
+                // local or from a link, goes through `head::forward`.
+                let key = identity::random_secret();
                 let key_file = self.rt.state_dir.root().join("head.key");
-                engine::write_key_file(&key_file, api_key).map_err(|e| e.to_string())?;
+                engine::write_key_file(&key_file, &key).map_err(|e| e.to_string())?;
                 let spec = HeadSpec {
                     model_path,
-                    bind: advertise.clone(),
-                    port: *port,
+                    bind: LOOPBACK.into(),
+                    port: self.head_port,
                     api_key_file: key_file,
                     local_device: device.into(),
-                    peers: peers.iter().map(|p| p.addr.clone()).collect(),
+                    peers: rpc,
                     split_bytes: split_bytes.clone(),
                     context: a.model.context,
                     parallel: a.model.parallel,
@@ -321,19 +432,26 @@ impl Session {
                     &logs.join("engine-head.log"),
                 )
                 .map_err(|e| e.to_string())?;
-                let base = format!("http://{}:{port}", url_host(&advertise));
+                let base = format!("http://{LOOPBACK}:{}", self.head_port);
                 tokio::select! {
                     _ = cancel.cancelled() => { engine.stop().await; Ok(None) }
-                    r = engine::wait_healthy(&engine, &base, HEAD_START_TIMEOUT) => r.map(|_| Some(engine)),
+                    r = engine::wait_healthy(&engine, &base, HEAD_START_TIMEOUT) => r.map(|_| {
+                        let ctx = Arc::new(HeadCtx::new(a.generation, base, key));
+                        Some(Up { engine, head: Some(ctx), _forwarders: forwarders })
+                    }),
                 }
             }
         }
     }
+}
 
-    /// The address sent in the last hello. Engines bind to it so they listen
-    /// on the interface the other members were told about.
-    fn rt_advertise(&self) -> String {
-        self.advertised.lock().unwrap().clone()
+async fn report_stats(ctx: Arc<HeadCtx>, events: Events) {
+    let mut tick = tokio::time::interval(STATS_EVERY);
+    loop {
+        tick.tick().await;
+        if events.send(Outbound::Stats(head::stats(&ctx).await)).is_err() {
+            return;
+        }
     }
 }
 

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hyverk pool</title>
+<meta name="description" content="An open LLM served by machines that lend spare memory. Live state of the Hyverk pool.">
+<link rel="stylesheet" href="/style.css">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <h1>Hyverk pool</h1>
+  </div>
+  <nav>
+    <a href="/docs/join.md">Join</a>
+    <a href="/docs/use.md">Use</a>
+    <a href="/docs/security.md">Security</a>
+    <a href="/docs/index.md">Docs</a>
+    <a href="/llms.txt">llms.txt</a>
+  </nav>
+</header>
+
+<main>
+  <section class="model">
+    <div>
+      <p class="label">Serving</p>
+      <h2 id="model-name">connecting</h2>
+      <p id="model-meta" class="muted"></p>
+    </div>
+    <span id="state" class="state">connecting</span>
+  </section>
+
+  <section class="cards">
+    <article><p class="label">Generating</p><p class="big"><span id="tps">0</span><small> tok/s</small></p><p class="muted">last minute</p></article>
+    <article><p class="label">Capacity</p><p class="big"><span id="capacity">0</span><small> tok/s</small></p><p id="single" class="muted"></p></article>
+    <article><p class="label">Requests</p><p class="big"><span id="rpm">0</span><small> /min</small></p><p id="active" class="muted"></p></article>
+    <article><p class="label">Nodes</p><p class="big"><span id="nodes">0</span><small> online</small></p><p id="lending" class="muted"></p></article>
+    <article><p class="label">Memory lent</p><p class="big"><span id="lent">0</span><small> GiB</small></p><p id="members" class="muted"></p></article>
+    <article><p class="label">Served</p><p class="big"><span id="tokens">0</span><small> tokens</small></p><p id="reqtotal" class="muted"></p></article>
+  </section>
+
+  <section class="chart">
+    <div class="chart-head">
+      <p class="label">Tokens per second, one-minute average, last 10 minutes</p>
+      <p id="peak" class="muted"></p>
+    </div>
+    <svg id="spark" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per second over time">
+      <path id="spark-area" class="area" d=""></path>
+      <path id="spark-line" class="line" d=""></path>
+    </svg>
+  </section>
+
+  <section class="table">
+    <p class="label">Machines</p>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>Node</th><th>Name</th><th>Hardware</th><th>Role</th><th>Share</th><th>Lending</th><th>Engine</th><th>Online</th></tr>
+        </thead>
+        <tbody id="node-rows"></tbody>
+      </table>
+    </div>
+    <p id="empty" class="muted hidden">No machine is connected. <a href="/docs/join.md">Lend one.</a></p>
+  </section>
+
+  <section class="explain">
+    <div>
+      <h3>Lend</h3>
+      <p>Run <code>hyverk-node</code> with a share of your memory, from 10% to 90%. The hub splits the strongest open model that fits across the machines that are lending. No account: a node is an Ed25519 key created on first run.</p>
+    </div>
+    <div>
+      <h3>Use</h3>
+      <p>Every running node exposes an OpenAI-compatible endpoint on <code>127.0.0.1:17080</code>. Requests reach the head machine through a signed link; engines never listen on the internet.</p>
+    </div>
+    <div>
+      <h3>Agents</h3>
+      <p>The docs are plain Markdown so an agent can set up a node on its own. Start at <a href="/llms.txt">/llms.txt</a>.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="hub" class="muted"></span>
+  <a href="https://github.com/capitaharlock/hyverk.com">Source</a>
+</footer>
+<script src="/app.js" defer></script>
+</body>
+</html>
