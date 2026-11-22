@@ -854,12 +854,13 @@ impl PoolHub {
             head = %short(plan.head()),
             "New generation"
         );
+        let head_peer = inner.nodes.get(plan.head()).and_then(|n| n.hello.peer.clone());
         for m in plan.members.iter().skip(1) {
             if let Some(n) = inner.nodes.get(&m.node_id) {
                 let _ = n.tx.send(ToNode::Assign(Assignment {
                     generation: id,
                     model: model.clone(),
-                    role: Role::Worker { mem_limit_bytes: m.share_bytes },
+                    role: Role::Worker { mem_limit_bytes: m.share_bytes, head_peer: head_peer.clone() },
                 }));
             }
         }
@@ -931,6 +932,9 @@ fn validate_hello(h: &Hello) -> Result<(), String> {
     }
     if h.cached_models.len() > 64 || h.cached_models.iter().any(|m| m.len() > 96) {
         return Err("cached_models too long".into());
+    }
+    if h.peer.as_ref().is_some_and(|p| p.len() > 2048 || !printable(p)) {
+        return Err("peer address too long".into());
     }
     if let Some(d) = &h.direct {
         if d.host.is_empty() || d.host.len() > 253 || d.port == 0 {
@@ -1020,6 +1024,7 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
                 .as_ref()
                 .filter(|_| head_direct)
                 .map(|d| format!("{}:{}", url_host(&d.host), d.port)),
+            peer: n.hello.peer.clone(),
         });
     }
     let _ = head.tx.send(ToNode::Assign(Assignment {
@@ -1126,6 +1131,7 @@ mod tests {
             lending: true,
             direct: None,
             cached_models: vec![],
+            peer: None,
         }
     }
 
@@ -1240,7 +1246,7 @@ mod tests {
         let msgs = head.drain();
         let asg = in_gen(&msgs, gen).expect("head assigned after worker ready");
         let Role::Head { peers, split_bytes } = &asg.role else { panic!("expected head") };
-        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None }]);
+        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None, peer: None }]);
         assert_eq!(split_bytes.iter().sum::<u64>(), 40 * GIB);
     }
 

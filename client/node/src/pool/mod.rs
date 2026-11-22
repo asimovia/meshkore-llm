@@ -21,6 +21,7 @@ pub mod host;
 pub mod link;
 pub mod local_api;
 pub mod models;
+pub mod p2p;
 pub mod seed;
 pub mod session;
 pub mod state;
@@ -168,7 +169,7 @@ impl Runtime {
                 return Ok(f.addr);
             }
         }
-        let f = link::Forwarder::bind(self.clone(), route.head.clone(), LinkPurpose::Api, route.generation).await?;
+        let f = link::Forwarder::bind(self.clone(), route.head.clone(), LinkPurpose::Api, route.generation, None).await?;
         let addr = f.addr;
         *slot = Some((route.generation, route.head.clone(), f));
         Ok(addr)
@@ -272,6 +273,9 @@ pub async fn run_pool_node(
     let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?);
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
+    // Direct links are off on a trusted LAN (direct RPC) and when the
+    // endpoint cannot bind; hub links always work.
+    let p2p = if pool.transport == PoolTransport::Direct { None } else { p2p::P2p::start(rt.state_dir.root()).await };
     let sess = session::Session {
         rt: rt.clone(),
         catalog,
@@ -284,6 +288,7 @@ pub async fn run_pool_node(
         head_port: pool.head_port,
         advertised: Mutex::new("127.0.0.1".into()),
         seeder: Mutex::new(None),
+        p2p,
     };
     sess.run(shutdown.clone()).await;
     let _ = api.await;

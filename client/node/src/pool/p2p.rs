@@ -1,0 +1,233 @@
+//! Direct links between nodes (POOL20): QUIC with NAT hole punching (iroh).
+//!
+//! The hub relay puts a second internet trip into every RPC call of every
+//! token. When two members can reach each other, the head's RPC traffic
+//! goes straight to the worker instead:
+//!
+//! - Every node binds an iroh endpoint with its own key (`p2p.key` in the
+//!   state dir) and sends its address in the hello. The hub passes it on,
+//!   opaque: the worker's address to the head in `RpcPeer::peer`, and the
+//!   head's id to the worker in `Role::Worker::head_peer`.
+//! - The worker accepts connections only from its current head's id, and
+//!   only on [`ALPN`]. Each QUIC stream becomes one TCP connection to its
+//!   loopback `ggml-rpc-server`, through the same tensor seeding as a hub
+//!   link.
+//! - The head dials the worker. When the direct path cannot be made, the
+//!   connection goes through the hub link as before, so nothing breaks
+//!   where hole punching fails.
+//!
+//! When neither side can punch through, iroh falls back to its own relay;
+//! traffic stays end-to-end encrypted by QUIC. The link log says which path
+//! was used and its round trip, so a measurement always names its path
+//! (POOL18).
+
+use super::seed::{forward_commands, Seeder};
+use iroh::endpoint::{presets, Connection};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tracing::{debug, info, warn};
+
+pub const ALPN: &[u8] = b"meshkore-llm/rpc/1";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest address string accepted from the hub.
+pub const MAX_ADDR_LEN: usize = 2048;
+
+/// What a worker accepts right now: connections from one head, into one
+/// local port.
+#[derive(Clone)]
+pub struct WorkerGate {
+    pub generation: u64,
+    pub head: EndpointId,
+    pub rpc_port: u16,
+    pub seeder: Option<Arc<Seeder>>,
+}
+
+pub struct P2p {
+    pub endpoint: Endpoint,
+    gate: Mutex<Option<WorkerGate>>,
+    conns: Mutex<HashMap<EndpointId, Connection>>,
+}
+
+/// The node's iroh key, created once next to the identity key.
+fn load_key(path: &Path) -> std::io::Result<SecretKey> {
+    if let Ok(b) = std::fs::read(path) {
+        if let Ok(bytes) = <[u8; 32]>::try_from(b.as_slice()) {
+            return Ok(SecretKey::from_bytes(&bytes));
+        }
+    }
+    let key = SecretKey::generate();
+    std::fs::write(path, key.to_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(key)
+}
+
+pub fn parse_addr(s: &str) -> Option<EndpointAddr> {
+    if s.len() > MAX_ADDR_LEN {
+        return None;
+    }
+    serde_json::from_str(s).ok()
+}
+
+impl P2p {
+    /// Bind the endpoint. `None` when the machine cannot (no network); the
+    /// node then uses hub links only.
+    pub async fn start(state_dir: &Path) -> Option<Arc<Self>> {
+        let key = match load_key(&state_dir.join("p2p.key")) {
+            Ok(k) => k,
+            Err(e) => {
+                warn!(error = %e, "No p2p key; direct links off");
+                return None;
+            }
+        };
+        let endpoint = match Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(error = %e, "Could not bind the p2p endpoint; direct links off");
+                return None;
+            }
+        };
+        // The home relay makes the address reachable behind NAT; without it
+        // the address still carries the local candidates.
+        let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
+        let p2p = Arc::new(Self { endpoint, gate: Mutex::new(None), conns: Mutex::new(HashMap::new()) });
+        tokio::spawn(accept_loop(p2p.clone()));
+        info!(id = %p2p.endpoint.id().fmt_short(), "Direct links ready");
+        Some(p2p)
+    }
+
+    /// This node's address for the hello, as JSON.
+    pub fn addr_json(&self) -> Option<String> {
+        serde_json::to_string(&self.endpoint.addr()).ok().filter(|s| s.len() <= MAX_ADDR_LEN)
+    }
+
+    pub fn set_gate(&self, gate: Option<WorkerGate>) {
+        *self.gate.lock().unwrap() = gate;
+    }
+
+    /// A connection to `addr`, reused while it lives.
+    async fn connection(&self, addr: &EndpointAddr) -> Result<Connection, String> {
+        if let Some(c) = self.conns.lock().unwrap().get(&addr.id).cloned() {
+            if c.close_reason().is_none() {
+                return Ok(c);
+            }
+        }
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr.clone(), ALPN))
+            .await
+            .map_err(|_| "direct connect timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        let (path, rtt) = path_of(&conn);
+        info!(peer = %addr.id.fmt_short(), path, rtt_ms = rtt.as_millis() as u64, "Direct link up");
+        self.conns.lock().unwrap().insert(addr.id, conn.clone());
+        Ok(conn)
+    }
+
+    /// Carry one local TCP connection from the head's engine to the worker
+    /// at `addr`. `Err(tcp)` gives the socket back when no direct stream
+    /// could be opened, so the caller can use a hub link instead.
+    pub async fn carry(&self, tcp: TcpStream, addr: &EndpointAddr) -> Result<(), TcpStream> {
+        let conn = match self.connection(addr).await {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(error = %e, "No direct path; using the hub link");
+                return Err(tcp);
+            }
+        };
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(error = %e, "Direct stream refused; using the hub link");
+                self.conns.lock().unwrap().remove(&addr.id);
+                return Err(tcp);
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
+        let up = async {
+            let r = tokio::io::copy(&mut tcp_rd, &mut send).await;
+            let _ = send.finish();
+            r
+        };
+        let down = async {
+            let r = tokio::io::copy(&mut recv, &mut tcp_wr).await;
+            let _ = tcp_wr.shutdown().await;
+            r
+        };
+        let (u, d) = tokio::join!(up, down);
+        debug!(up = ?u.ok(), down = ?d.ok(), "Direct RPC stream closed");
+        Ok(())
+    }
+}
+
+/// Label of the path a connection uses now: direct IP or iroh relay.
+pub fn path_of(conn: &Connection) -> (&'static str, Duration) {
+    let paths = conn.paths();
+    match paths.iter().find(|p| p.is_selected()) {
+        Some(p) if p.is_ip() => ("direct", p.rtt()),
+        Some(p) => ("relay", p.rtt()),
+        None => ("unknown", Duration::ZERO),
+    }
+}
+
+async fn accept_loop(p2p: Arc<P2p>) {
+    while let Some(incoming) = p2p.endpoint.accept().await {
+        let p2p = p2p.clone();
+        tokio::spawn(async move {
+            let conn = match incoming.await {
+                Ok(c) => c,
+                Err(e) => return debug!(error = %e, "Incoming direct link failed"),
+            };
+            let Some(gate) = p2p.gate.lock().unwrap().clone() else {
+                return conn.close(0u32.into(), b"not a worker");
+            };
+            if conn.remote_id() != gate.head || conn.alpn() != ALPN {
+                warn!(remote = %conn.remote_id().fmt_short(), "Direct link from a node that is not this worker's head");
+                return conn.close(1u32.into(), b"not your worker");
+            }
+            let (path, rtt) = path_of(&conn);
+            info!(generation = gate.generation, path, rtt_ms = rtt.as_millis() as u64, "Head connected directly");
+            while let Ok((send, recv)) = conn.accept_bi().await {
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let tcp = match TcpStream::connect(("127.0.0.1", gate.rpc_port)).await {
+                        Ok(t) => t,
+                        Err(e) => return warn!(error = %e, "Direct link: engine not reachable"),
+                    };
+                    serve_stream(tcp, send, recv, gate.seeder).await;
+                });
+            }
+        });
+    }
+}
+
+async fn serve_stream(tcp: TcpStream, mut send: iroh::endpoint::SendStream, recv: iroh::endpoint::RecvStream, seeder: Option<Arc<Seeder>>) {
+    let _ = tcp.set_nodelay(true);
+    let (mut tcp_rd, tcp_wr) = tcp.into_split();
+    let inbound = async move {
+        match seeder {
+            Some(s) => forward_commands(recv, tcp_wr, s).await.map(|st| st.hits),
+            None => {
+                let (mut recv, mut tcp_wr) = (recv, tcp_wr);
+                let r = tokio::io::copy(&mut recv, &mut tcp_wr).await.map(|_| 0);
+                let _ = tcp_wr.shutdown().await;
+                r
+            }
+        }
+    };
+    let outbound = async move {
+        let r = tokio::io::copy(&mut tcp_rd, &mut send).await;
+        let _ = send.finish();
+        r
+    };
+    let (i, o) = tokio::join!(inbound, outbound);
+    debug!(hits = ?i.ok(), down = ?o.ok(), "Direct RPC stream served");
+}

@@ -79,6 +79,10 @@ pub struct Hello {
     /// Model ids already complete on disk; placement prefers these as heads.
     #[serde(default)]
     pub cached_models: Vec<String>,
+    /// Address for direct links between nodes (iroh `EndpointAddr` as JSON).
+    /// Opaque to the hub, which only passes it to the node's cluster mates.
+    #[serde(default)]
+    pub peer: Option<String>,
 }
 
 /// Address where this node's RPC server listens without a link, for a head
@@ -100,7 +104,13 @@ pub struct Assignment {
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Role {
     /// Expose this node's accelerator to the head over llama.cpp RPC.
-    Worker { mem_limit_bytes: u64 },
+    Worker {
+        mem_limit_bytes: u64,
+        /// The head's direct-link address; the worker accepts direct links
+        /// from that node only.
+        #[serde(default)]
+        head_peer: Option<String>,
+    },
     /// Load the model, spread it across the local device and `peers`, and
     /// answer requests. The head picks its own engine key and never shares it.
     Head {
@@ -117,6 +127,10 @@ pub struct RpcPeer {
     /// Present when both ends opted into direct RPC; otherwise use a link.
     #[serde(default)]
     pub direct: Option<String>,
+    /// The worker's direct-link address. Tried first; the hub link is the
+    /// fallback.
+    #[serde(default)]
+    pub peer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,6 +247,7 @@ mod tests {
             lending: true,
             direct: None,
             cached_models: vec![],
+            peer: None,
         });
         let json = serde_json::to_string(&hello).unwrap();
         assert!(json.contains("\"type\":\"hello\""));
