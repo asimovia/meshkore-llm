@@ -1,6 +1,9 @@
-# Pool hub at llm.meshkore.com. Deploy from the repository root:
-#   fly deploy . --config server/pool-hub/deploy/fly.toml --dockerfile server/pool-hub/deploy/Dockerfile
+# Pool hub at llm.meshkore.com. From the repository root, with no local
+# builder: fly deploy . --config server/pool-hub/deploy/fly.toml --remote-only
 # The hub keeps the pool in memory: run exactly one machine.
+
+[build]
+  dockerfile = "server/pool-hub/deploy/Dockerfile"
 
 app = "hyverk-pool"
 primary_region = "cdg"

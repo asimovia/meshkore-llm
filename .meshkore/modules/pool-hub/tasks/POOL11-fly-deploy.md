@@ -39,7 +39,8 @@ Not deployed. The work machine has `~/.fly/bin/flyctl` without a login, and
 the deploy continues from the operator's own computer:
 
 1. `fly auth login`, then `fly apps create hyverk-pool`.
-2. The commands in `server/pool-hub/deploy/README.md`: deploy, one machine,
+2. The commands in `server/pool-hub/deploy/README.md`: `fly deploy
+   --remote-only` (Fly builds it; no builder on the machine), one machine,
    `fly certs add llm.meshkore.com`.
 3. Cloudflare: `CNAME llm -> hyverk-pool.fly.dev`, DNS only.
 4. Check: `curl https://llm.meshkore.com/llms.txt`, then open the desktop

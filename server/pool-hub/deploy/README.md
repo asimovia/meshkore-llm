@@ -16,10 +16,12 @@ fly apps create hyverk-pool            # org: the MeshKore one
 
 ## Deploy
 
-From the repository root (the build needs the whole workspace):
+From the repository root. `--remote-only` builds on Fly's builders, so the
+machine that deploys needs `flyctl` and a login, and nothing else. The
+`Dockerfile` in this folder is the recipe those builders read.
 
 ```bash
-fly deploy . --config server/pool-hub/deploy/fly.toml --dockerfile server/pool-hub/deploy/Dockerfile
+fly deploy . --config server/pool-hub/deploy/fly.toml --remote-only
 fly scale count 1 --config server/pool-hub/deploy/fly.toml   # state is in memory: never 2
 curl -s https://hyverk-pool.fly.dev/health
 curl -s https://hyverk-pool.fly.dev/pool/v1/status

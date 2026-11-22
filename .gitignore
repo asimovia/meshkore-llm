@@ -93,6 +93,6 @@ training/tokenizer.json
 .meshkore-listener.state.json
 CLAUDE.md
 
-# Pool hub image: tracked, it holds no secret
+# Pool hub build recipe: tracked, it holds no secret. Fly's builders read it.
 !/server/pool-hub/deploy/Dockerfile
 !/.dockerignore
