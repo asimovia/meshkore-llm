@@ -39,7 +39,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const PING_EVERY: Duration = Duration::from_secs(20);
+/// Three missed pings (30 s) and the hub drops the node and replans its
+/// cluster (POOL19). The prior art waited 60 s and saw requests hang.
+const PING_EVERY: Duration = Duration::from_secs(10);
 const STATS_EVERY: Duration = Duration::from_secs(5);
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Loading streams the workers' share of the weights to them: 30 GB over

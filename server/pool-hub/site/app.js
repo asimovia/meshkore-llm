@@ -62,11 +62,13 @@ function render(s) {
   setText("nodes", fmt.num(s.nodes_online));
   setText("lending", `${s.nodes_lending || 0} lending`);
   setText("lent", fmt.gib(s.lent_bytes));
-  setText("members", s.members ? `${s.members} in the current split` : "no split running");
+  const nc = (s.clusters || []).length;
+  setText("members", s.members ? `${s.members} machines in ${nc} cluster${nc === 1 ? "" : "s"}` : "no cluster running");
   setText("tokens", fmt.compact(t.tokens_total));
   setText("reqtotal", `${fmt.compact(t.requests_total)} requests this generation`);
 
   renderChart(s.history || []);
+  renderClusters(s.clusters || []);
   renderNodes(s.nodes || []);
 
   if (s.hub) setText("hub", `hub ${s.hub.version}, protocol ${s.hub.protocol}, up ${fmt.duration(s.hub.uptime_secs)}`);
@@ -96,6 +98,26 @@ function cell(text, cls) {
   return td;
 }
 
+function renderClusters(clusters) {
+  const body = $("cluster-rows");
+  const rows = clusters.map((c) => {
+    const tr = document.createElement("tr");
+    tr.append(
+      cell(String(c.generation), "id"),
+      cell(c.model_name),
+      cell(STATE_TEXT[c.state] || c.state, `engine-${c.state === "serving" ? "ready" : "starting"}`),
+      cell(String(c.machines)),
+      cell(`${fmt.gib(c.footprint_bytes)} of ${fmt.gib(c.lent_bytes)} GiB`),
+      cell(`${c.requests_active} / ${c.slots}`),
+      cell(c.single_stream_tps ? `${fmt.num(c.single_stream_tps, 1)} tok/s` : "-"),
+      cell(c.head, "id"),
+    );
+    return tr;
+  });
+  body.replaceChildren(...rows);
+  $("no-clusters").classList.toggle("hidden", clusters.length > 0);
+}
+
 function renderNodes(nodes) {
   const body = $("node-rows");
   const rows = nodes.map((n) => {
@@ -103,6 +125,7 @@ function renderNodes(nodes) {
     tr.append(
       cell(n.id, "id"),
       cell(n.name || ""),
+      cell(n.cluster ? String(n.cluster) : "-"),
       cell(`${HW_TEXT[n.accelerator] || n.accelerator}, ${fmt.gib(n.ram_bytes)} GiB, ${n.os}`),
       cell(n.role || "standby", n.role === "head" ? "role-head" : ""),
       cell(n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB` : "-"),
