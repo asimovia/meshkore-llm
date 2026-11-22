@@ -18,8 +18,8 @@ engines and frees the memory.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.0-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.0-macos-arm64.dmg),
-  sha256 `b9dea8f49cf1ad6735c201e60c7da7bd7acdfb63104b6ac73271128ed9ec89a8`.
+  [meshkore-llm-0.1.1-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.1-macos-arm64.dmg),
+  sha256 `8b464d64627c37c425634974bff5982d2ce65d89e46d4522fe2173d5c3933f3a`.
   It is not signed yet. Drag the app to Applications, and the first time
   open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
