@@ -59,8 +59,8 @@ Live 2026-11-22: agents-host release v37 at https://llm.meshkore.com.
 - CNAME `llm -> meshkore-agents-host.fly.dev` is DNS only; the Fly
   certificate is issued.
 - The host side lives in the asimovia/agents repo (`infra/agents-host/`).
-  `deploy.sh` stages this repo from `HYVERK_SRC`, by default
-  `../../../../hyverk.com`. Without that checkout it deploys the host
+  `deploy.sh` stages this repo (asimovia/meshkore-llm, checked out as
+  `meshkore/llm` beside `meshkore/agents`), or `HYVERK_SRC`. Without that checkout it deploys the host
   without the hub, warns, and drops the tenant entry.
 - Every deploy of agents-host rebuilds the hub from the local checkout of
   this repo, so deploy from a committed tree.

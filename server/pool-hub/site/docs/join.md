@@ -61,7 +61,7 @@ curl -fL https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin
 ### 2. Build the node
 
 ```bash
-git clone https://github.com/capitaharlock/hyverk-distributed-llm ~/.hyverk/src/hyverk
+git clone https://github.com/asimovia/meshkore-llm ~/.hyverk/src/hyverk
 cd ~/.hyverk/src/hyverk
 cargo build --release -p hyverk-node
 ```
