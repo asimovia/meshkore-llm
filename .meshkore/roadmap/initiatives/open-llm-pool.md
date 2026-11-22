@@ -366,3 +366,4 @@ Starting points, to be tested and not yet decided:
 | POOL20 | client | Direct node-to-node links (iroh QUIC), hub as fallback relay | done (local; WAN to measure) |
 | POOL21 | coordinator | Latency-budget planner for the number of stages | todo |
 | POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | todo |
+| POOL23 | client | Workers download only their layer range (HTTP ranges from R2) | todo |
