@@ -26,6 +26,9 @@ Options:
   --engine-dir DIR   Folder with llama-server and ggml-rpc-server
   --api-port PORT    Local API port (default 17080)
   --lend             Lend on first start (otherwise off until switched on)
+  --pause-on-battery on|off
+                     Stop lending while on battery or in a power-saving mode
+                     (default on; the choice is saved)
   -h, --help         Show this help
 
 A <state-dir>/pool.toml, when present, is read first; flags override it.
@@ -39,6 +42,7 @@ pub struct PoolArgs {
     pub engine_dir: Option<PathBuf>,
     pub api_port: Option<u16>,
     pub lend: bool,
+    pub pause_on_battery: Option<bool>,
     pub help: bool,
 }
 
@@ -58,6 +62,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, S
             "--engine-dir" => out.engine_dir = Some(PathBuf::from(value()?)),
             "--api-port" => out.api_port = Some(value()?.parse().map_err(|_| "--api-port must be a port number")?),
             "--lend" => out.lend = true,
+            "--pause-on-battery" => {
+                out.pause_on_battery = Some(match value()?.as_str() {
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    _ => return Err("--pause-on-battery takes on or off".into()),
+                })
+            }
             "-h" | "--help" => out.help = true,
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
@@ -105,6 +116,9 @@ pub fn node_config(args: &PoolArgs, env_hub: Option<String>, env_state: Option<S
     if let Some(p) = args.api_port {
         node.pool.local_api_port = p;
     }
+    if args.pause_on_battery.is_some() {
+        node.pool.pause_on_battery = args.pause_on_battery;
+    }
     Ok(node)
 }
 
@@ -136,6 +150,10 @@ mod tests {
         assert!(parse_args(args(&["--bogus"])).is_err());
         assert!(parse_args(args(&["--hub"])).is_err());
         assert!(parse_args(args(&["--help"])).unwrap().help);
+        assert_eq!(parse_args(args(&[])).unwrap().pause_on_battery, None);
+        assert_eq!(parse_args(args(&["--pause-on-battery", "off"])).unwrap().pause_on_battery, Some(false));
+        assert_eq!(parse_args(args(&["--pause-on-battery=on"])).unwrap().pause_on_battery, Some(true));
+        assert!(parse_args(args(&["--pause-on-battery", "maybe"])).is_err());
     }
 
     #[test]
@@ -146,6 +164,9 @@ mod tests {
         let c = node_config(&base, None, None).unwrap();
         assert!(c.pool.enabled);
         assert!(!c.pool.lend);
+        assert_eq!(c.pool.pause_on_battery, None, "no flag keeps the saved choice");
+        let keep = PoolArgs { pause_on_battery: Some(false), state_dir: base.state_dir.clone(), ..Default::default() };
+        assert_eq!(node_config(&keep, None, None).unwrap().pool.pause_on_battery, Some(false));
         let lend = PoolArgs { lend: true, state_dir: base.state_dir.clone(), ..Default::default() };
         assert!(node_config(&lend, None, None).unwrap().pool.lend);
         let from_env = node_config(&PoolArgs::default(), None, Some(dir.path().display().to_string())).unwrap();

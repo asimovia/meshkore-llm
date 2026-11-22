@@ -11,6 +11,8 @@
 //!   programs, plus the settings the tray app drives.
 //! - [`models`]: keeps model files present and verified.
 //!
+//! - [`power`]: pauses lending on battery or in a power-saving mode.
+//!
 //! Lending and spending are separate: a node with lending off still serves
 //! its local endpoint, so its owner can use the pool while lending nothing.
 
@@ -22,6 +24,7 @@ pub mod link;
 pub mod local_api;
 pub mod models;
 pub mod p2p;
+pub mod power;
 pub mod seed;
 pub mod session;
 pub mod state;
@@ -55,6 +58,8 @@ pub struct Runtime {
     pub host: HostMemory,
     pub state_dir: StateDir,
     pub settings: watch::Sender<Settings>,
+    /// Debounced power source; see [`power`].
+    pub power: watch::Sender<power::PowerState>,
     pub view: RwLock<EngineView>,
     /// Set while this node's engine serves as head.
     pub head: RwLock<Option<Arc<head::HeadCtx>>>,
@@ -84,12 +89,21 @@ pub enum RouteFailure {
 
 impl Runtime {
     pub fn budget_bytes(&self) -> u64 {
-        let s = *self.settings.borrow();
-        if s.lending {
-            budget::lend_budget(&self.host, s.memory_fraction)
+        if self.lending_now() {
+            budget::lend_budget(&self.host, self.settings.borrow().memory_fraction)
         } else {
             0
         }
+    }
+
+    /// Why lending is paused although the owner switched it on.
+    pub fn paused(&self) -> Option<&'static str> {
+        paused(&self.settings.borrow(), &self.power.borrow())
+    }
+
+    /// The owner's choice, minus a power pause.
+    pub fn lending_now(&self) -> bool {
+        self.settings.borrow().lending && self.paused().is_none()
     }
 
     /// Budget at the current fraction, whether or not lending is on.
@@ -97,10 +111,18 @@ impl Runtime {
         budget::lend_budget(&self.host, self.settings.borrow().memory_fraction)
     }
 
-    pub fn update_settings(&self, lending: Option<bool>, fraction: Option<f32>) -> std::io::Result<Settings> {
+    pub fn update_settings(
+        &self,
+        lending: Option<bool>,
+        fraction: Option<f32>,
+        pause_on_battery: Option<bool>,
+    ) -> std::io::Result<Settings> {
         let mut next = *self.settings.borrow();
         if let Some(l) = lending {
             next.lending = l;
+        }
+        if let Some(p) = pause_on_battery {
+            next.pause_on_battery = p;
         }
         if let Some(f) = fraction {
             next.memory_fraction = budget::clamp_fraction(f);
@@ -191,6 +213,16 @@ impl Runtime {
     }
 }
 
+/// Lending pauses only when the owner wants it on, asked for the pause, and
+/// the power source gives a reason.
+pub fn paused(s: &Settings, p: &power::PowerState) -> Option<&'static str> {
+    if s.lending && s.pause_on_battery {
+        p.pause_reason()
+    } else {
+        None
+    }
+}
+
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -207,10 +239,15 @@ pub async fn run_pool_node(
     let state_dir = StateDir::new(pool.state_dir.clone().unwrap_or_else(StateDir::default_root))?;
     let key = state_dir.load_or_create_key()?;
     let node_id = key.node_id();
-    let settings = state_dir.load_settings(Settings {
+    let mut settings = state_dir.load_settings(Settings {
         lending: pool.lend,
         memory_fraction: budget::clamp_fraction(pool.memory_fraction),
+        pause_on_battery: true,
     });
+    if let Some(p) = pool.pause_on_battery.filter(|p| *p != settings.pause_on_battery) {
+        settings.pause_on_battery = p;
+        state_dir.save_settings(&settings)?;
+    }
     engine::reap_stale(&state_dir.logs());
     let binaries = engine::Binaries::locate(pool.engine_dir.as_deref());
     let mut host = host::detect();
@@ -229,6 +266,7 @@ pub async fn run_pool_node(
     let coordinator = config.coordinator_url.trim_end_matches('/').to_string();
 
     let (settings_tx, _) = watch::channel(settings);
+    let (power_tx, _) = watch::channel(tokio::task::spawn_blocking(power::read).await.unwrap_or_default());
     let rt = Arc::new(Runtime {
         node_id: node_id.clone(),
         key,
@@ -237,6 +275,7 @@ pub async fn run_pool_node(
         host,
         state_dir,
         settings: settings_tx,
+        power: power_tx,
         view: RwLock::new(EngineView::default()),
         head: RwLock::new(None),
         remote_slots: Arc::new(Semaphore::new(REMOTE_SLOTS)),
@@ -255,6 +294,8 @@ pub async fn run_pool_node(
         device = device.as_ref().map_or("none", |d| d.name.as_str()),
         ram_gib = rt.host.total_ram_bytes / hyverk_pool::GIB,
         lending = settings.lending,
+        pause_on_battery = settings.pause_on_battery,
+        paused = rt.paused().unwrap_or("no"),
         budget_gib = rt.budget_if_lending() as f64 / hyverk_pool::GIB as f64,
         transport = ?pool.transport,
         "Pool node starting"
@@ -273,6 +314,10 @@ pub async fn run_pool_node(
     let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?);
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
+    {
+        let (rt, shutdown) = (rt.clone(), shutdown.clone());
+        tokio::spawn(async move { power::watch_power(&rt.power, shutdown).await });
+    }
     // Direct links are off on a trusted LAN (direct RPC) and when the
     // endpoint cannot bind; hub links always work.
     let p2p = if pool.transport == PoolTransport::Direct { None } else { p2p::P2p::start(rt.state_dir.root()).await };
@@ -293,4 +338,21 @@ pub async fn run_pool_node(
     sess.run(shutdown.clone()).await;
     let _ = api.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::power::PowerState;
+    use super::*;
+
+    #[test]
+    fn power_pauses_only_lending_the_owner_wants_paused() {
+        let batt = PowerState { on_battery: true, low_power: false };
+        let ac = PowerState::default();
+        let s = |lending, pause_on_battery| Settings { lending, memory_fraction: 0.5, pause_on_battery };
+        assert_eq!(paused(&s(true, true), &batt), Some("on_battery"));
+        assert_eq!(paused(&s(true, true), &ac), None);
+        assert_eq!(paused(&s(true, false), &batt), None, "the owner turned the pause off");
+        assert_eq!(paused(&s(false, true), &batt), None, "not lending, nothing to pause");
+    }
 }

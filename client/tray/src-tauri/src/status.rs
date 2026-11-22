@@ -7,6 +7,7 @@ pub struct View {
     pub this_machine: String,
     pub pool: String,
     pub lending: bool,
+    pub pause_on_battery: bool,
     pub share_pct: Option<u8>,
 }
 
@@ -20,14 +21,21 @@ pub fn summarize(s: Option<&Value>) -> View {
             this_machine: "Starting the node".into(),
             pool: "Pool: connecting".into(),
             lending: false,
+            pause_on_battery: true,
             share_pct: None,
         };
     };
     let lending = s["lending"].as_bool().unwrap_or(false);
     let budget = s["budget_bytes"].as_u64().unwrap_or(0);
     let engine = &s["engine"]["state"];
+    // Nodes before POOL25 send no such field; their default was no pause.
+    let pause_on_battery = s["pause_on_battery"].as_bool().unwrap_or(false);
     let this_machine = if !lending {
         "Not lending".to_string()
+    } else if s["paused"].as_str() == Some("on_battery") {
+        "Paused: on battery".to_string()
+    } else if s["paused"].as_str() == Some("low_power") {
+        "Paused: Low Power Mode".to_string()
     } else {
         match engine["state"].as_str() {
             Some("downloading") => {
@@ -53,7 +61,7 @@ pub fn summarize(s: Option<&Value>) -> View {
     };
 
     let share_pct = s["memory_fraction"].as_f64().map(|f| (f * 100.0).round() as u8);
-    View { this_machine, pool, lending, share_pct }
+    View { this_machine, pool, lending, pause_on_battery, share_pct }
 }
 
 #[cfg(test)]
@@ -98,5 +106,20 @@ mod tests {
         let s = json!({ "lending": false, "memory_fraction": 0.25, "pool": { "state": "idle", "lent_bytes": 0 } });
         let v = summarize(Some(&s));
         assert_eq!((v.this_machine.as_str(), v.pool.as_str()), ("Not lending", "Pool: idle, 0 GB offered"));
+    }
+
+    #[test]
+    fn paused_by_power() {
+        let s = json!({
+            "lending": true, "memory_fraction": 0.5, "budget_bytes": 1,
+            "pause_on_battery": true, "paused": "on_battery",
+            "engine": { "state": null },
+            "pool": { "state": "idle", "lent_bytes": 0 },
+        });
+        let v = summarize(Some(&s));
+        assert_eq!(v.this_machine, "Paused: on battery");
+        assert!(v.lending && v.pause_on_battery, "the owner's choices stay checked");
+        let low = json!({ "lending": true, "pause_on_battery": true, "paused": "low_power", "pool": null });
+        assert_eq!(summarize(Some(&low)).this_machine, "Paused: Low Power Mode");
     }
 }

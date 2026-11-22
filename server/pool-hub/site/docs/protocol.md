@@ -47,7 +47,8 @@ hyverk-req-v1
 3. Node: `{"type":"hello", ...}` with `sig` over
    `hyverk-hello-v1\n<nonce>\n<node_id>`, plus `name`, `version`, `os`,
    `host` (memory and accelerator), `budget_bytes`, `lending`, `direct`
-   (null unless the node opts into LAN RPC), `cached_models`.
+   (null unless the node opts into LAN RPC), `cached_models`, and `paused`
+   when lending is off because of the power source.
 4. Hub: `welcome` or `reject` with a reason.
 
 Then, hub to node:
@@ -61,7 +62,10 @@ Then, hub to node:
 
 Node to hub:
 
-- `lending`: the owner switched lending or changed the budget.
+- `lending`: the owner switched lending or changed the budget, or the
+  power source paused or resumed it. `paused` is `on_battery` or
+  `low_power` while paused that way, absent otherwise; the dashboard shows
+  it, and hubs that predate it ignore it.
 - `engine`: `downloading`, `starting`, `ready`, `failed`, `stopped`.
 - `stats`: from the head every 5 s: request and token counters, generation
   speed.

@@ -118,6 +118,9 @@ function renderClusters(clusters) {
   $("no-clusters").classList.toggle("hidden", clusters.length > 0);
 }
 
+// Why a node is not lending, when its power source paused it (POOL25).
+const PAUSE_TEXT = { on_battery: "paused: on battery", low_power: "paused: low power" };
+
 function renderNodes(nodes) {
   const body = $("node-rows");
   const rows = nodes.map((n) => {
@@ -129,7 +132,7 @@ function renderNodes(nodes) {
       cell(`${HW_TEXT[n.accelerator] || n.accelerator}, ${fmt.gib(n.ram_bytes)} GiB, ${n.os}`),
       cell(n.role || "standby", n.role === "head" ? "role-head" : ""),
       cell(n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB` : "-"),
-      cell(n.lending ? `${fmt.gib(n.budget_bytes)} GiB` : "paused"),
+      cell(n.lending ? `${fmt.gib(n.budget_bytes)} GiB` : PAUSE_TEXT[n.paused] || "paused"),
       cell(n.engine || "-", n.engine ? `engine-${n.engine}` : ""),
       cell(fmt.duration(n.online_secs)),
     );

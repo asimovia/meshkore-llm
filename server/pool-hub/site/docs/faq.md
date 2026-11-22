@@ -25,6 +25,13 @@ Half of its memory by default: unified memory on a Mac, VRAM on a GPU. You
 can set anything from 10% to 90%. The engines run at low priority, and you
 can pause lending at any time without stopping the node.
 
+## Will it drain my laptop battery?
+
+No. By default the node stops lending while the computer runs on battery
+or in Low Power Mode, frees the memory, and lends again 30 seconds after
+it is plugged back in. You can turn that off in the app menu ("Pause on
+battery") if you want to lend on battery anyway.
+
 ## How do I use the model?
 
 Through your own node. It serves an OpenAI-compatible endpoint on

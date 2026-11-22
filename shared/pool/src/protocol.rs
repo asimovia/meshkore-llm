@@ -53,8 +53,16 @@ pub enum ToNode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToCoordinator {
     Hello(Hello),
-    /// The owner switched lending on or off, or moved the resource slider.
-    Lending { lending: bool, budget_bytes: u64 },
+    /// The owner switched lending on or off, or moved the resource slider,
+    /// or the power source paused or resumed lending.
+    Lending {
+        lending: bool,
+        budget_bytes: u64,
+        /// Why lending is off although the owner switched it on:
+        /// [`PAUSE_ON_BATTERY`] or [`PAUSE_LOW_POWER`]. Older hubs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paused: Option<String>,
+    },
     Engine { generation: u64, state: EngineState },
     /// Sent by a serving head every few seconds.
     Stats(HeadStats),
@@ -83,7 +91,14 @@ pub struct Hello {
     /// Opaque to the hub, which only passes it to the node's cluster mates.
     #[serde(default)]
     pub peer: Option<String>,
+    /// As in [`ToCoordinator::Lending`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
 }
+
+/// Pause reasons a node may report (POOL25).
+pub const PAUSE_ON_BATTERY: &str = "on_battery";
+pub const PAUSE_LOW_POWER: &str = "low_power";
 
 /// Address where this node's RPC server listens without a link, for a head
 /// on the same trusted network. llama.cpp RPC has no authentication.
@@ -248,10 +263,23 @@ mod tests {
             direct: None,
             cached_models: vec![],
             peer: None,
+            paused: None,
         });
         let json = serde_json::to_string(&hello).unwrap();
         assert!(json.contains("\"type\":\"hello\""));
+        assert!(!json.contains("paused"), "no pause, no field: older hubs see the same message");
         assert_eq!(serde_json::from_str::<ToCoordinator>(&json).unwrap(), hello);
+
+        // An older node sends no `paused`; a newer one sends the reason.
+        let old = r#"{"type":"lending","lending":false,"budget_bytes":0}"#;
+        assert_eq!(
+            serde_json::from_str::<ToCoordinator>(old).unwrap(),
+            ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: None }
+        );
+        let new = ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: Some(PAUSE_ON_BATTERY.into()) };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains("\"paused\":\"on_battery\""));
+        assert_eq!(serde_json::from_str::<ToCoordinator>(&json).unwrap(), new);
 
         let engine = ToCoordinator::Engine { generation: 3, state: EngineState::Ready };
         let json = serde_json::to_string(&engine).unwrap();

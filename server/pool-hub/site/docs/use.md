@@ -12,7 +12,7 @@ endpoint and no API key to manage. Lending is not required to use it.
 | POST | `/v1/chat/completions` | Chat, streaming with `"stream": true` |
 | POST | `/v1/completions` | Plain text completion |
 | GET | `/v1/models` | The model the pool serves now |
-| GET | `/status` | This node: lending, budget, engine, pool state |
+| GET | `/status` | This node: lending, budget, power pause, engine, pool state |
 
 ## curl
 

@@ -38,6 +38,7 @@ struct Items {
     this_machine: MenuItem<Wry>,
     pool: MenuItem<Wry>,
     lend: CheckMenuItem<Wry>,
+    pause_on_battery: CheckMenuItem<Wry>,
     shares: Vec<(u8, CheckMenuItem<Wry>)>,
 }
 
@@ -156,6 +157,8 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
     let _ = items.pool.set_text(view.pool);
     let _ = items.lend.set_enabled(s.is_some());
     let _ = items.lend.set_checked(view.lending);
+    let _ = items.pause_on_battery.set_enabled(s.is_some());
+    let _ = items.pause_on_battery.set_checked(view.pause_on_battery);
     for (pct, item) in &items.shares {
         let _ = item.set_enabled(s.is_some());
         let _ = item.set_checked(view.share_pct == Some(*pct));
@@ -171,6 +174,10 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             "lend" => {
                 let on = items.lend.is_checked().unwrap_or(false);
                 post("/control/settings", json!({ "lending": on })).await;
+            }
+            "pause_battery" => {
+                let on = items.pause_on_battery.is_checked().unwrap_or(true);
+                post("/control/settings", json!({ "pause_on_battery": on })).await;
             }
             "dashboard" => {
                 let _ = app.opener().open_url(hub_url(), None::<&str>);
@@ -203,6 +210,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let this_machine = MenuItem::with_id(app, "this", "Starting the node", false, None::<&str>)?;
     let pool = MenuItem::with_id(app, "pool", "Pool: connecting", false, None::<&str>)?;
     let lend = CheckMenuItem::with_id(app, "lend", "Lend this computer", false, false, None::<&str>)?;
+    let pause_on_battery = CheckMenuItem::with_id(app, "pause_battery", "Pause on battery", false, true, None::<&str>)?;
     let shares: Vec<(u8, CheckMenuItem<Wry>)> = SHARES
         .iter()
         .map(|p| CheckMenuItem::with_id(app, format!("share-{p}"), format!("{p}% of memory"), false, false, None::<&str>).map(|i| (*p, i)))
@@ -217,7 +225,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(
         app,
-        &[&this_machine, &pool, &sep()?, &lend, &share_menu, &sep()?, &dashboard, &log, &login, &sep()?, &quit],
+        &[&this_machine, &pool, &sep()?, &lend, &share_menu, &pause_on_battery, &sep()?, &dashboard, &log, &login, &sep()?, &quit],
     )?;
 
     #[cfg(target_os = "macos")]
@@ -233,7 +241,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(on_menu)
         .build(app)?;
 
-    app.manage(Items { this_machine, pool, lend, shares });
+    app.manage(Items { this_machine, pool, lend, pause_on_battery, shares });
     Ok(())
 }
 

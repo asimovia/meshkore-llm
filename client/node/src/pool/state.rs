@@ -19,6 +19,14 @@ pub struct StateDir {
 pub struct Settings {
     pub lending: bool,
     pub memory_fraction: f32,
+    /// Stop lending while on battery or in a power-saving mode (POOL25).
+    /// Files written before this setting existed read as on.
+    #[serde(default = "on")]
+    pub pause_on_battery: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl StateDir {
@@ -126,12 +134,21 @@ mod tests {
     fn settings_round_trip_and_default_on_garbage() {
         let dir = tempfile::tempdir().unwrap();
         let s = StateDir::new(dir.path().to_path_buf()).unwrap();
-        let d = Settings { lending: true, memory_fraction: 0.5 };
+        let d = Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true };
         assert_eq!(s.load_settings(d), d);
-        let changed = Settings { lending: false, memory_fraction: 0.3 };
+        let changed = Settings { lending: false, memory_fraction: 0.3, pause_on_battery: false };
         s.save_settings(&changed).unwrap();
         assert_eq!(s.load_settings(d), changed);
         std::fs::write(dir.path().join("pool_settings.json"), b"{not json").unwrap();
         assert_eq!(s.load_settings(d), d);
+    }
+
+    #[test]
+    fn old_settings_file_pauses_on_battery() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = StateDir::new(dir.path().to_path_buf()).unwrap();
+        std::fs::write(dir.path().join("pool_settings.json"), br#"{"lending":true,"memory_fraction":0.5}"#).unwrap();
+        let d = Settings { lending: false, memory_fraction: 0.2, pause_on_battery: false };
+        assert_eq!(s.load_settings(d), Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true });
     }
 }

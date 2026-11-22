@@ -15,6 +15,12 @@ sets the share of memory lent (25 to 90%), opens this dashboard, shows the
 node log and switches start at login on or off. Quitting the app stops the
 engines and frees the memory.
 
+"Pause on battery" is on by default: while the computer runs on battery or
+in Low Power Mode (battery saver on Windows), the node stops lending and
+frees the memory, and the dashboard shows it as "paused: on battery". It
+lends again by itself 30 seconds after the power is back. Untick it to
+lend on battery too.
+
 Downloads:
 
 - macOS, Apple silicon:
@@ -85,8 +91,12 @@ The binary is `target/release/hyverk-node`.
 
 That joins <https://llm.meshkore.com> under this machine's host name and
 lends half of its memory. `hyverk-node pool --help` lists the options
-(`--hub`, `--name`, `--state-dir`, `--api-port`). Without `--lend` the node
-starts with lending off.
+(`--hub`, `--name`, `--state-dir`, `--api-port`, `--pause-on-battery`).
+Without `--lend` the node starts with lending off.
+
+On a laptop the node pauses lending while on battery or in a power-saving
+mode, and resumes 30 seconds after mains power is back.
+`--pause-on-battery off` keeps it lending on battery; the choice is saved.
 
 For settings that the flags do not cover, write `~/.hyverk/pool.toml`; the
 `pool` command reads it first and flags override it:
@@ -97,6 +107,7 @@ name = "my-mac"                    # label on the dashboard, 1 to 48 characters
 
 [node.pool]
 memory_fraction = 0.5              # share of memory lent, 0.1 to 0.9
+pause_on_battery = true            # stop lending on battery or Low Power Mode
 engine_dir = "~/.hyverk/engines"
 ```
 
@@ -141,12 +152,17 @@ curl -s http://127.0.0.1:17080/control/settings \
 curl -s http://127.0.0.1:17080/control/settings \
   -H 'content-type: application/json' \
   -d '{"lending": true, "memory_fraction": 0.75}'
+
+curl -s http://127.0.0.1:17080/control/settings \
+  -H 'content-type: application/json' \
+  -d '{"pause_on_battery": false}'
 ```
 
 Settings persist in `~/.hyverk/pool_settings.json` and win over the config
 and flags from then on. Pausing frees the memory at once; the pool replans
 without this machine. `POST /control/shutdown` stops the engines and the
-node.
+node. `GET /status` shows `paused` (`on_battery`, `low_power` or null) and
+the `power` source the node reads.
 
 ### 6. Keep it running
 

@@ -26,7 +26,7 @@ use hyverk_pool::identity::{self, MAX_SKEW_SECS};
 use hyverk_pool::placement::{self, Candidate, Plan, Policy, DEFAULT_MAX_MEMBERS};
 use hyverk_pool::protocol::{
     Assignment, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, PoolState, PoolStatus, Role, Route,
-    RpcPeer, ToCoordinator, ToNode, PROTOCOL_VERSION,
+    RpcPeer, ToCoordinator, ToNode, PAUSE_LOW_POWER, PAUSE_ON_BATTERY, PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -149,6 +149,8 @@ struct NodeEntry {
     hello: Hello,
     lending: bool,
     budget_bytes: u64,
+    /// Why the node is not lending although its owner switched it on.
+    paused: Option<&'static str>,
     session: u64,
     ip: Option<IpAddr>,
     joined: Instant,
@@ -305,6 +307,8 @@ pub struct NodeInfo {
     pub ram_bytes: u64,
     pub budget_bytes: u64,
     pub lending: bool,
+    /// `on_battery` or `low_power` while the node's power source pauses it.
+    pub paused: Option<&'static str>,
     /// Generation id of the cluster this node is a member of.
     pub cluster: Option<u64>,
     pub role: Option<&'static str>,
@@ -419,6 +423,7 @@ impl PoolHub {
         let entry = NodeEntry {
             lending: hello.lending,
             budget_bytes: hello.budget_bytes,
+            paused: pause_reason(hello.lending, hello.paused.as_deref()),
             hello,
             session,
             ip,
@@ -462,14 +467,15 @@ impl PoolHub {
         let mut inner = self.inner.lock().unwrap();
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
-            ToCoordinator::Lending { lending, budget_bytes } => {
+            ToCoordinator::Lending { lending, budget_bytes, paused } => {
                 let Some(n) = inner.nodes.get_mut(node_id) else { return };
+                n.paused = pause_reason(lending, paused.as_deref());
                 if n.lending == lending && n.budget_bytes == budget_bytes {
                     return;
                 }
                 n.lending = lending;
                 n.budget_bytes = budget_bytes;
-                info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), "Lending changed");
+                info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), paused = n.paused.unwrap_or("no"), "Lending changed");
                 inner.pool_changed_at = now;
                 self.reconcile(&mut inner, now);
             }
@@ -708,6 +714,7 @@ impl PoolHub {
                     ram_bytes: n.hello.host.total_ram_bytes,
                     budget_bytes: n.budget_bytes,
                     lending: n.lending,
+                    paused: n.paused,
                     cluster: member.map(|(g, _)| g.id),
                     role: member.map(|(_, i)| if i == 0 { "head" } else { "worker" }),
                     share_bytes: member.map(|(g, i)| g.plan.members[i].share_bytes),
@@ -1059,6 +1066,17 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// A pause reason fit for the public dashboard: only the known ones, and
+/// only while the node is not lending.
+fn pause_reason(lending: bool, reported: Option<&str>) -> Option<&'static str> {
+    match reported {
+        _ if lending => None,
+        Some(PAUSE_ON_BATTERY) => Some(PAUSE_ON_BATTERY),
+        Some(PAUSE_LOW_POWER) => Some(PAUSE_LOW_POWER),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,6 +1150,7 @@ mod tests {
             direct: None,
             cached_models: vec![],
             peer: None,
+            paused: None,
         }
     }
 
@@ -1405,12 +1424,34 @@ mod tests {
         let mut b = join(&hub, "b", 23);
         a.drain();
         b.drain();
-        hub.on_message(&b.id(), ToCoordinator::Lending { lending: false, budget_bytes: 23 * GIB });
+        hub.on_message(&b.id(), ToCoordinator::Lending { lending: false, budget_bytes: 23 * GIB, paused: None });
         let st = hub.status();
         assert_eq!(st.model_id.as_deref(), Some("small"));
         assert_eq!(st.nodes_lending, 1);
         assert_eq!(st.nodes_online, 2);
         assert_ne!(hub.route(&b.id()), Err(RouteError::UnknownNode));
+    }
+
+    #[test]
+    fn power_pause_shows_on_the_dashboard_and_leaves_the_plan() {
+        let hub = hub(Duration::ZERO);
+        let mut a = join(&hub, "a", 23);
+        let mut b = join(&hub, "b", 23);
+        a.drain();
+        b.drain();
+        let pause = |reason: &str| ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: Some(reason.into()) };
+        hub.on_message(&b.id(), pause("on_battery"));
+        let node = |hub: &PoolHub| hub.stats().nodes.into_iter().find(|n| b.id().starts_with(&n.id)).unwrap();
+        assert_eq!(node(&hub).paused, Some("on_battery"));
+        assert_eq!(hub.status().nodes_lending, 1);
+        // Only known reasons reach the public page.
+        hub.on_message(&b.id(), pause("<script>"));
+        assert_eq!(node(&hub).paused, None);
+        hub.on_message(&b.id(), pause("low_power"));
+        assert_eq!(node(&hub).paused, Some("low_power"));
+        hub.on_message(&b.id(), ToCoordinator::Lending { lending: true, budget_bytes: 23 * GIB, paused: Some("on_battery".into()) });
+        assert_eq!(node(&hub).paused, None, "a lending node is never shown as paused");
+        assert_eq!(hub.status().nodes_lending, 2);
     }
 
     #[test]

@@ -137,7 +137,7 @@ impl Session {
             *self.advertised.lock().unwrap() = LOOPBACK.into();
             None
         };
-        let settings = *self.rt.settings.borrow();
+        let lending = self.rt.lending_now() && self.binaries.is_some();
         let hello = Hello {
             protocol: PROTOCOL_VERSION,
             node_id: self.rt.node_id.clone(),
@@ -147,10 +147,11 @@ impl Session {
             os: std::env::consts::OS.into(),
             host: self.rt.host,
             budget_bytes: self.rt.budget_bytes(),
-            lending: settings.lending && self.binaries.is_some(),
+            lending,
             direct,
             cached_models: self.store.cached_models(&self.catalog),
             peer: self.p2p.as_ref().and_then(|p| p.addr_json()),
+            paused: self.rt.paused().map(Into::into),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -158,11 +159,12 @@ impl Session {
             ToNode::Reject { reason } => return Err(format!("rejected: {reason}")),
             other => return Err(format!("expected welcome, got {other:?}")),
         }
-        info!(hub = %self.rt.coordinator, direct = self.direct, "Joined pool");
+        info!(hub = %self.rt.coordinator, direct = self.direct, lending, paused = self.rt.paused().unwrap_or("no"), "Joined pool");
         self.rt.view.write().unwrap().connected = true;
 
         let (ev_tx, mut ev_rx) = unbounded_channel::<Outbound>();
         let mut settings_rx = self.rt.settings.subscribe();
+        let mut power_rx = self.rt.power.subscribe();
         let mut running: Option<Running> = None;
         let mut retiring: Vec<JoinHandle<()>> = Vec::new();
         let mut ping = tokio::time::interval(PING_EVERY);
@@ -176,19 +178,33 @@ impl Session {
                         break Err("ping failed".into());
                     }
                 }
-                changed = settings_rx.changed() => {
+                changed = async {
+                    tokio::select! {
+                        c = settings_rx.changed() => c,
+                        c = power_rx.changed() => c,
+                    }
+                } => {
                     if changed.is_err() {
                         break Ok(());
                     }
-                    let s = *settings_rx.borrow_and_update();
-                    let lending = s.lending && self.binaries.is_some();
+                    settings_rx.borrow_and_update();
+                    power_rx.borrow_and_update();
+                    // Lending off, by the owner or by the power source: stop
+                    // the engine and free its memory. The hub replans the
+                    // cluster without this node as soon as it reads the message.
+                    let lending = self.rt.lending_now() && self.binaries.is_some();
+                    let paused = self.rt.paused();
                     if !lending {
                         if let Some(r) = running.take() {
                             r.cancel.cancel();
                             retiring.push(r.handle);
+                            *self.rt.view.write().unwrap() = super::EngineView { connected: true, ..Default::default() };
                         }
                     }
-                    let msg = ToCoordinator::Lending { lending, budget_bytes: self.rt.budget_bytes() };
+                    if let Some(reason) = paused {
+                        info!(reason, "Lending paused by the power source");
+                    }
+                    let msg = ToCoordinator::Lending { lending, budget_bytes: self.rt.budget_bytes(), paused: paused.map(Into::into) };
                     if let Err(e) = send(&mut sink, &msg).await {
                         break Err(e);
                     }

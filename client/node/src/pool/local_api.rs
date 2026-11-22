@@ -200,6 +200,9 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "lending": settings.lending,
         "memory_fraction": settings.memory_fraction,
         "budget_bytes": rt.budget_if_lending(),
+        "pause_on_battery": settings.pause_on_battery,
+        "paused": rt.paused(),
+        "power": *rt.power.borrow(),
         "engine": view,
         "pool": rt.pool_status().await,
     }))
@@ -217,14 +220,17 @@ async fn shutdown(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
 struct SettingsChange {
     lending: Option<bool>,
     memory_fraction: Option<f32>,
+    pause_on_battery: Option<bool>,
 }
 
 async fn update_settings(State(rt): State<Arc<Runtime>>, Json(change): Json<SettingsChange>) -> Response {
-    match rt.update_settings(change.lending, change.memory_fraction) {
+    match rt.update_settings(change.lending, change.memory_fraction, change.pause_on_battery) {
         Ok(s) => Json(serde_json::json!({
             "lending": s.lending,
             "memory_fraction": s.memory_fraction,
             "budget_bytes": rt.budget_if_lending(),
+            "pause_on_battery": s.pause_on_battery,
+            "paused": rt.paused(),
         }))
         .into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("saving settings: {e}")),
