@@ -359,3 +359,5 @@ Starting points, to be tested and not yet decided:
 | POOL13 | client | Load worker weights from the local GGUF instead of the relay; R2 mirror | done (~90% of the share local; small tensors still relayed) |
 | POOL14 | client | Desktop app and installers for macOS and Windows | in_progress |
 | POOL15 | pool-hub | Refuse nodes on another llama.cpp build | todo |
+| POOL16 | coordinator | Several clusters of the fixed model; split when one can hold two copies | todo |
+| POOL17 | pool-hub | Try-it page, FAQ, CORS for meshkore.com, MeshKore LLM branding | done |

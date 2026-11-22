@@ -15,6 +15,15 @@ sets the share of memory lent (25 to 90%), opens this dashboard, shows the
 node log and switches start at login on or off. Quitting the app stops the
 engines and frees the memory.
 
+Downloads:
+
+- macOS, Apple silicon:
+  [meshkore-llm-0.1.0-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.0-macos-arm64.dmg),
+  sha256 `b9dea8f49cf1ad6735c201e60c7da7bd7acdfb63104b6ac73271128ed9ec89a8`.
+  It is not signed yet. Drag the app to Applications, and the first time
+  open it with right click, then Open.
+- Windows: coming soon. Use the command line below meanwhile.
+
 ## Command line
 
 Run the steps on the machine that will lend. Commands are for macOS and

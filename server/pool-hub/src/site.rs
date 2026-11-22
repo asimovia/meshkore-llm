@@ -16,6 +16,8 @@ const INDEX_HTML: &str = include_str!("../site/index.html");
 const APP_JS: &str = include_str!("../site/app.js");
 const STYLE_CSS: &str = include_str!("../site/style.css");
 const LLMS_TXT: &str = include_str!("../site/llms.txt");
+const TRY_HTML: &str = include_str!("../site/try.html");
+const TRY_JS: &str = include_str!("../site/try.js");
 
 const DOCS: &[(&str, &str)] = &[
     ("index.md", include_str!("../site/docs/index.md")),
@@ -24,11 +26,15 @@ const DOCS: &[(&str, &str)] = &[
     ("security.md", include_str!("../site/docs/security.md")),
     ("credits.md", include_str!("../site/docs/credits.md")),
     ("protocol.md", include_str!("../site/docs/protocol.md")),
+    ("faq.md", include_str!("../site/docs/faq.md")),
 ];
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
+        .route("/cluster", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
+        .route("/try", get(|| async { asset("text/html; charset=utf-8", TRY_HTML) }))
+        .route("/try.js", get(|| async { asset("text/javascript; charset=utf-8", TRY_JS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/llms.txt", get(|| async { asset("text/plain; charset=utf-8", LLMS_TXT) }))
