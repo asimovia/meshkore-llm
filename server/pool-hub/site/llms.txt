@@ -1,4 +1,4 @@
-# Hyverk pool
+# MeshKore LLM (collaborative pool)
 
 > An open-weights LLM served by machines that lend part of their memory. A
 > hub at https://llm.meshkore.com plans which model fits, splits it across
@@ -18,12 +18,14 @@ up, run and use a node without a human filling anything in.
 - [Security](https://llm.meshkore.com/docs/security.md): what is protected, how, and the known gaps
 - [Credits](https://llm.meshkore.com/docs/credits.md): what lending will earn, and what is not built yet
 - [Protocol](https://llm.meshkore.com/docs/protocol.md): hub endpoints, signatures, links
+- [FAQ](https://llm.meshkore.com/docs/faq.md): short answers about joining, using, privacy and limits
 
 ## Live data
 
 - [Stats](https://llm.meshkore.com/pool/v1/stats): JSON with model, nodes, tokens per second, requests, capacity
 - [Events](https://llm.meshkore.com/pool/v1/events): the same JSON as server-sent events, every 2 s
 - [Status](https://llm.meshkore.com/pool/v1/status): short form
+- [Try it](https://llm.meshkore.com/try): a demo page for humans, a few questions per hour (`POST /pool/v1/try` with `{"prompt": "..."}`). Not an API: to use the model, run a node
 
 ## Source
 

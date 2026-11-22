@@ -1,4 +1,4 @@
-# Hyverk pool
+# MeshKore LLM (collaborative pool)
 
 Machines lend a share of their memory. The hub picks the strongest
 open-weights model that fits in the memory being lent, splits it across

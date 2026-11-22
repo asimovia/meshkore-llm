@@ -1,0 +1,61 @@
+---
+id: POOL16
+title: "Several clusters of the fixed model; split when one can hold two copies"
+status: todo
+priority: high
+owner: code-agent
+category: coordinator
+initiative: open-llm-pool
+created: 2026-11-22
+updated: 2026-11-22
+tags: [pool, placement, clusters, replication]
+depends_on: [POOL11, POOL13]
+blocks: []
+---
+
+## Operator's policy (2026-11-22)
+
+- **One fixed model**, chosen by us: today `qwen3.6-27b-q8`. The pool runs
+  around it and does not climb the model ladder on its own for now.
+- **Grow one cluster first.** New machines join the existing cluster.
+- **Split when it fits twice.** When the lending machines can hold two
+  full copies of the model, each with its own head, split into two
+  clusters that both serve. The same rule repeats for three, four and so
+  on.
+- **Route to free capacity.** Requests go to a cluster with free slots;
+  the try-it page uses the strongest cluster available.
+- **Bigger models later.** Once capacity sustains a bigger model with
+  replication, move to fewer, larger clusters running that model. That is
+  a deliberate operator decision, not automatic.
+
+## Today
+
+`shared/pool/src/placement.rs` makes exactly one plan: the strongest model
+that fits on the fewest machines. The hub holds one generation, so extra
+machines sit idle as spares.
+
+## Scope
+
+- `Plan` becomes a set of clusters, each with its own generation id, head
+  and members. Placement packs the machines into as many full copies of
+  the fixed model as fit, fewest machines per copy, with hysteresis so a
+  joining or leaving machine does not reshuffle healthy clusters.
+- The hub tracks generations per cluster. `route` picks the cluster with
+  the most free slots (`requests_active` against `parallel`) and falls
+  back to any serving one.
+- Stats and the dashboard show one block per cluster. The try-it summary
+  already names the cluster (generation and head).
+- `HYVERK_POOL_MODEL` fixes the model id. Unset means the model ladder as
+  before.
+
+## Done when
+
+With machines that fit two copies, two clusters serve at once. Taking a
+machine away from one cluster leaves the other serving. The dashboard and
+`/pool/v1/stats` show both.
+
+## Notes
+
+Prior-art review in progress (2026-11-22): Petals, exo, distributed-llama
+and others. Its findings may change the shape of this task, especially
+replication of layer ranges versus whole-model clusters.
