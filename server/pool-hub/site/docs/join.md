@@ -24,8 +24,8 @@ lend on battery too.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.1-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.1-macos-arm64.dmg),
-  sha256 `8b464d64627c37c425634974bff5982d2ce65d89e46d4522fe2173d5c3933f3a`.
+  [meshkore-llm-0.1.2-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.2-macos-arm64.dmg),
+  sha256 `e699e2973b8796d16f4a4683a0847640a74b824b1c72ae4c009727eacc7a11e6`.
   It is not signed yet. Drag the app to Applications, and the first time
   open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
