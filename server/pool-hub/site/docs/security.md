@@ -87,6 +87,6 @@ These are not solved and are on the roadmap:
 
 ## Reporting
 
-Open an issue on <https://github.com/capitaharlock/hyverk-distributed-llm>. For
+Open an issue on <https://github.com/asimovia/meshkore-llm>. For
 something exploitable, ask there for a private channel first and leave the
 details out of the public issue.

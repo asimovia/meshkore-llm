@@ -36,16 +36,16 @@ Contributors (Mac/Windows/Linux)     Coordinator (your host)
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/capitaharlock/hyverk-distributed-llm.git
-cd hyverk-distributed-llm
+git clone https://github.com/asimovia/meshkore-llm.git
+cd meshkore-llm
 bash deploy/setup.sh
 ```
 
 ### Windows
 
 ```powershell
-git clone https://github.com/capitaharlock/hyverk-distributed-llm.git
-cd hyverk-distributed-llm
+git clone https://github.com/asimovia/meshkore-llm.git
+cd meshkore-llm
 powershell -ExecutionPolicy Bypass -File deploy\setup.ps1
 ```
 
