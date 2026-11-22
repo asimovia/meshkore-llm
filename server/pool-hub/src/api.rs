@@ -34,9 +34,9 @@ use tokio_stream::wrappers::WatchStream;
 use tracing::{debug, warn};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Nodes ping every 20 s; three missed pings means the node is gone even if
-/// TCP has not noticed yet.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Nodes ping every 10 s; three missed pings means the node is gone even if
+/// TCP has not noticed yet, and only that node's cluster is replanned.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Control messages are small; anything larger is not a pool message.
 const MAX_CONTROL_FRAME: usize = 64 * 1024;
 /// Nodes send link frames of at most 256 KiB; the margin covers older nodes.

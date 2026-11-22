@@ -57,11 +57,24 @@
   </section>
 
   <section class="table">
+    <p class="label">Clusters</p>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>Cluster</th><th>Model</th><th>State</th><th>Machines</th><th>Model / lent</th><th>Requests / slots</th><th>Speed</th><th>Head</th></tr>
+        </thead>
+        <tbody id="cluster-rows"></tbody>
+      </table>
+    </div>
+    <p id="no-clusters" class="muted hidden">No cluster yet: the pool waits until the lent memory holds one full copy of the model.</p>
+  </section>
+
+  <section class="table">
     <p class="label">Machines</p>
     <div class="scroll">
       <table>
         <thead>
-          <tr><th>Node</th><th>Name</th><th>Hardware</th><th>Role</th><th>Share</th><th>Lending</th><th>Engine</th><th>Online</th></tr>
+          <tr><th>Node</th><th>Name</th><th>Cluster</th><th>Hardware</th><th>Role</th><th>Share</th><th>Lending</th><th>Engine</th><th>Online</th></tr>
         </thead>
         <tbody id="node-rows"></tbody>
       </table>

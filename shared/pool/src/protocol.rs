@@ -197,6 +197,10 @@ pub struct PoolStatus {
     pub nodes_online: usize,
     pub nodes_lending: usize,
     pub lent_bytes: u64,
+    /// Clusters serving or forming. `generation` and `model_*` describe the
+    /// first of them (the strongest serving one).
+    #[serde(default)]
+    pub clusters: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,9 @@
 //! Pool scheduler: which nodes serve which model, generation by generation,
 //! and who may open a link to whom.
 //!
-//! A generation is one plan (model + members). Lifecycle:
+//! A generation is one cluster: one plan (model + members). The pool runs
+//! several clusters of the same model at once (POOL16); each has its own
+//! generation id. Lifecycle of each:
 //!
 //! 1. Forming: workers get `Assign(Worker)` and start their RPC servers.
 //! 2. Once every worker reports `Ready`, the head gets `Assign(Head)`, loads
@@ -21,7 +23,7 @@
 use hyverk_pool::budget::Accelerator;
 use hyverk_pool::catalog::{Catalog, ModelSpec};
 use hyverk_pool::identity::{self, MAX_SKEW_SECS};
-use hyverk_pool::placement::{self, Candidate, Decision, Plan, Policy};
+use hyverk_pool::placement::{self, Candidate, Plan, Policy, DEFAULT_MAX_MEMBERS};
 use hyverk_pool::protocol::{
     Assignment, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, PoolState, PoolStatus, Role, Route,
     RpcPeer, ToCoordinator, ToNode, PROTOCOL_VERSION,
@@ -68,7 +70,7 @@ impl Default for PoolConfig {
             upgrade_after: Duration::from_secs(600),
             failure_cooldown: Duration::from_secs(300),
             stall_timeout: Duration::from_secs(900),
-            policy: Policy::default(),
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, None),
             max_nodes: 5000,
             max_nodes_per_ip: 8,
             max_api_links_per_node: 4,
@@ -89,7 +91,10 @@ impl PoolConfig {
             upgrade_after: secs("HYVERK_POOL_UPGRADE_SECS", base.upgrade_after),
             failure_cooldown: secs("HYVERK_POOL_COOLDOWN_SECS", base.failure_cooldown),
             stall_timeout: secs("HYVERK_POOL_STALL_SECS", base.stall_timeout),
-            policy: Policy { max_members: var("HYVERK_POOL_MAX_MEMBERS").unwrap_or(base.policy.max_members) },
+            policy: Policy::new(
+                var("HYVERK_POOL_MAX_MEMBERS").unwrap_or(base.policy.max_members),
+                std::env::var("HYVERK_POOL_MODEL").ok().filter(|m| !m.is_empty()),
+            ),
             max_nodes: var("HYVERK_POOL_MAX_NODES").unwrap_or(base.max_nodes),
             max_nodes_per_ip: var("HYVERK_POOL_MAX_NODES_PER_IP").unwrap_or(base.max_nodes_per_ip),
             max_api_links_per_node: var("HYVERK_POOL_MAX_API_LINKS").unwrap_or(base.max_api_links_per_node),
@@ -169,7 +174,8 @@ struct Traffic {
     requests_total: u64,
     tokens_total: u64,
     prompt_tokens_total: u64,
-    last: Option<(Instant, HeadStats)>,
+    /// Last report of each cluster's head, by generation.
+    last: HashMap<u64, (Instant, HeadStats)>,
     /// `(at, seconds covered, tokens, requests)` per stats report.
     window: VecDeque<(Instant, f64, u64, u64)>,
     tokens_per_sec: f64,
@@ -189,7 +195,8 @@ struct Inner {
     nodes: HashMap<String, NodeEntry>,
     next_generation: u64,
     next_session: u64,
-    current: Option<Generation>,
+    /// Strongest model first, then by generation.
+    clusters: Vec<Generation>,
     pool_changed_at: Instant,
     benched_until: HashMap<String, Instant>,
     traffic: Traffic,
@@ -271,6 +278,8 @@ pub struct PoolStats {
     pub members: usize,
     pub nodes: Vec<NodeInfo>,
     pub traffic: TrafficInfo,
+    /// One entry per cluster, strongest model first.
+    pub clusters: Vec<ClusterInfo>,
     pub history: Vec<Sample>,
     pub hub: HubInfo,
 }
@@ -296,6 +305,8 @@ pub struct NodeInfo {
     pub ram_bytes: u64,
     pub budget_bytes: u64,
     pub lending: bool,
+    /// Generation id of the cluster this node is a member of.
+    pub cluster: Option<u64>,
     pub role: Option<&'static str>,
     pub share_bytes: Option<u64>,
     pub engine: Option<&'static str>,
@@ -319,6 +330,23 @@ pub struct TrafficInfo {
     pub relay_bytes: u64,
 }
 
+/// One cluster on the dashboard: sums over its machines, never per machine.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterInfo {
+    pub generation: u64,
+    pub state: PoolState,
+    pub model_id: String,
+    pub model_name: String,
+    pub head: String,
+    pub machines: usize,
+    pub lent_bytes: u64,
+    pub footprint_bytes: u64,
+    pub requests_active: u32,
+    pub slots: u32,
+    pub single_stream_tps: f64,
+    pub capacity_tps: f64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HubInfo {
     pub version: &'static str,
@@ -336,7 +364,7 @@ impl PoolHub {
                 nodes: HashMap::new(),
                 next_generation: 1,
                 next_session: 1,
-                current: None,
+                clusters: Vec::new(),
                 pool_changed_at: now,
                 benched_until: HashMap::new(),
                 traffic: Traffic::default(),
@@ -446,8 +474,8 @@ impl PoolHub {
                 self.reconcile(&mut inner, now);
             }
             ToCoordinator::Engine { generation, state } => {
-                let Some(g) = inner.current.as_mut() else { return };
-                if g.id != generation || !g.plan.contains(node_id) {
+                let Some(g) = inner.clusters.iter_mut().find(|g| g.id == generation) else { return };
+                if !g.plan.contains(node_id) {
                     return;
                 }
                 g.last_progress = now;
@@ -467,9 +495,9 @@ impl PoolHub {
                 self.reconcile(&mut inner, now);
             }
             ToCoordinator::Stats(s) => {
-                let Inner { current, traffic, .. } = &mut *inner;
-                let Some(g) = current.as_mut() else { return };
-                if g.id != s.generation || node_id != g.plan.head() {
+                let Inner { clusters, traffic, .. } = &mut *inner;
+                let Some(g) = clusters.iter_mut().find(|g| g.id == s.generation) else { return };
+                if node_id != g.plan.head() {
                     return;
                 }
                 traffic.record(now, &s);
@@ -488,16 +516,19 @@ impl PoolHub {
             inner.pool_changed_at = now;
         }
 
-        let stalled: Vec<String> = match inner.current.as_ref() {
-            Some(g) if !g.serving && now.duration_since(g.last_progress) > self.cfg.stall_timeout => g
-                .plan
-                .members
-                .iter()
-                .filter(|m| g.states.get(&m.node_id) != Some(&EngineState::Ready))
-                .map(|m| m.node_id.clone())
-                .collect(),
-            _ => vec![],
-        };
+        let stalled: Vec<String> = inner
+            .clusters
+            .iter()
+            .filter(|g| !g.serving && now.duration_since(g.last_progress) > self.cfg.stall_timeout)
+            .flat_map(|g| {
+                g.plan
+                    .members
+                    .iter()
+                    .filter(|m| g.states.get(&m.node_id) != Some(&EngineState::Ready))
+                    .map(|m| m.node_id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         for id in stalled {
             warn!(node = %short(&id), "Generation stalled on this node; benching it");
             inner.benched_until.insert(id, now + self.cfg.failure_cooldown);
@@ -515,10 +546,14 @@ impl PoolHub {
         if !inner.nodes.contains_key(node_id) {
             return Err(RouteError::UnknownNode);
         }
-        let g = inner.current.as_ref().filter(|g| g.serving).ok_or(RouteError::NotServing)?;
-        if !inner.nodes.contains_key(g.plan.head()) {
-            return Err(RouteError::NotServing);
-        }
+        // The serving cluster with the most free slots; the strongest model
+        // first among equals.
+        let g = inner
+            .clusters
+            .iter()
+            .filter(|g| g.serving && inner.nodes.contains_key(g.plan.head()))
+            .min_by(|a, b| a.load().partial_cmp(&b.load()).unwrap_or(std::cmp::Ordering::Equal))
+            .ok_or(RouteError::NotServing)?;
         Ok(Route {
             generation: g.id,
             model_id: g.model.id.clone(),
@@ -539,7 +574,7 @@ impl PoolHub {
     ) -> Result<(String, LinkGuard), LinkError> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let Inner { nodes, current, traffic, .. } = &mut *inner;
+        let Inner { nodes, clusters, traffic, .. } = &mut *inner;
         let opener_api_links = {
             let opener = nodes.get_mut(from).ok_or(LinkError::UnknownNode)?;
             if !opener.links.take(now, self.cfg.link_rate_per_sec, self.cfg.link_burst) {
@@ -547,7 +582,7 @@ impl PoolHub {
             }
             opener.api_links
         };
-        let g = current.as_ref().filter(|g| g.id == generation).ok_or(LinkError::NotAllowed)?;
+        let g = clusters.iter().find(|g| g.id == generation).ok_or(LinkError::NotAllowed)?;
         match purpose {
             LinkPurpose::Rpc => {
                 if from != g.plan.head() || to == from || !g.plan.contains(to) {
@@ -584,17 +619,20 @@ impl PoolHub {
     /// opener id is [`DEMO_OPENER`], which is never a node.
     pub fn open_demo_link(self: &Arc<Self>) -> Result<(String, String, LinkGuard, DemoCluster), LinkError> {
         let mut inner = self.inner.lock().unwrap();
-        let Inner { nodes, current, traffic, .. } = &mut *inner;
-        let g = current.as_ref().filter(|g| g.serving).ok_or(LinkError::NotServing)?;
+        let Inner { nodes, clusters, traffic, .. } = &mut *inner;
+        // The strongest model, then the least loaded cluster that runs it.
+        let g = clusters
+            .iter()
+            .filter(|g| g.serving && nodes.contains_key(g.plan.head()))
+            .min_by(|a, b| {
+                b.model.rank.cmp(&a.model.rank).then(a.load().partial_cmp(&b.load()).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .ok_or(LinkError::NotServing)?;
         let head = g.plan.head().to_string();
         let members: Vec<&NodeEntry> = g.plan.members.iter().filter_map(|m| nodes.get(&m.node_id)).collect();
         let mut accelerators: Vec<&'static str> = members
             .iter()
-            .map(|n| match n.hello.host.accelerator {
-                Accelerator::AppleUnified => "apple",
-                Accelerator::Cuda { .. } => "cuda",
-                Accelerator::None => "cpu",
-            })
+            .map(|n| accelerator_label(&n.hello.host.accelerator))
             .collect();
         accelerators.sort_unstable();
         accelerators.dedup();
@@ -634,42 +672,43 @@ impl PoolHub {
     pub fn status(&self) -> PoolStatus {
         let inner = self.inner.lock().unwrap();
         let lending: Vec<&NodeEntry> = inner.nodes.values().filter(|n| n.lending).collect();
-        let g = inner.current.as_ref();
+        let g = primary(&inner.clusters);
         PoolStatus {
-            state: pool_state(g),
+            state: pool_state(&inner.clusters),
             generation: g.map(|g| g.id),
             model_id: g.map(|g| g.model.id.clone()),
             model_name: g.map(|g| g.model.name.clone()),
-            members: g.map_or(0, |g| g.plan.members.len()),
+            members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes_online: inner.nodes.len(),
             nodes_lending: lending.len(),
             lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+            clusters: inner.clusters.len(),
         }
     }
 
     pub fn stats(&self) -> PoolStats {
         let now = Instant::now();
         let inner = self.inner.lock().unwrap();
-        let g = inner.current.as_ref();
+        let g = primary(&inner.clusters);
         let t = &inner.traffic;
         let mut nodes: Vec<NodeInfo> = inner
             .nodes
             .values()
             .map(|n| {
                 let id = &n.hello.node_id;
-                let member = g.and_then(|g| g.plan.members.iter().position(|m| &m.node_id == id).map(|i| (g, i)));
+                let member = inner
+                    .clusters
+                    .iter()
+                    .find_map(|g| g.plan.members.iter().position(|m| &m.node_id == id).map(|i| (g, i)));
                 NodeInfo {
                     id: short(id).to_string(),
                     name: n.hello.name.clone(),
                     os: n.hello.os.clone(),
-                    accelerator: match n.hello.host.accelerator {
-                        Accelerator::AppleUnified => "apple",
-                        Accelerator::Cuda { .. } => "cuda",
-                        Accelerator::None => "cpu",
-                    },
+                    accelerator: accelerator_label(&n.hello.host.accelerator),
                     ram_bytes: n.hello.host.total_ram_bytes,
                     budget_bytes: n.budget_bytes,
                     lending: n.lending,
+                    cluster: member.map(|(g, _)| g.id),
                     role: member.map(|(_, i)| if i == 0 { "head" } else { "worker" }),
                     share_bytes: member.map(|(g, i)| g.plan.members[i].share_bytes),
                     engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
@@ -678,12 +717,40 @@ impl PoolHub {
                 }
             })
             .collect();
-        nodes.sort_by(|a, b| b.role.is_some().cmp(&a.role.is_some()).then(b.budget_bytes.cmp(&a.budget_bytes)));
+        nodes.sort_by(|a, b| {
+            a.cluster
+                .is_none()
+                .cmp(&b.cluster.is_none())
+                .then(a.cluster.cmp(&b.cluster))
+                .then(b.role.cmp(&a.role))
+                .then(b.budget_bytes.cmp(&a.budget_bytes))
+        });
+        let clusters: Vec<ClusterInfo> = inner
+            .clusters
+            .iter()
+            .map(|g| {
+                let members: Vec<&NodeEntry> = g.plan.members.iter().filter_map(|m| inner.nodes.get(&m.node_id)).collect();
+                let single = g.stats.as_ref().map_or(0.0, |s| s.predicted_tps);
+                ClusterInfo {
+                    generation: g.id,
+                    state: if g.serving { PoolState::Serving } else { PoolState::Forming },
+                    model_id: g.model.id.clone(),
+                    model_name: g.model.name.clone(),
+                    head: short(g.plan.head()).to_string(),
+                    machines: g.plan.members.len(),
+                    lent_bytes: members.iter().map(|n| n.budget_bytes).sum(),
+                    footprint_bytes: g.model.footprint_bytes(),
+                    requests_active: g.stats.as_ref().map_or(0, |s| s.requests_active),
+                    slots: g.model.parallel,
+                    single_stream_tps: single,
+                    capacity_tps: single * g.model.parallel as f64,
+                }
+            })
+            .collect();
         let lending: Vec<&NodeEntry> = inner.nodes.values().filter(|n| n.lending).collect();
-        let head_stats = g.and_then(|g| g.stats.as_ref());
-        let single = head_stats.map_or(0.0, |s| s.predicted_tps);
+        let single = g.and_then(|g| g.stats.as_ref()).map_or(0.0, |s| s.predicted_tps);
         PoolStats {
-            state: pool_state(g),
+            state: pool_state(&inner.clusters),
             generation: g.map(|g| g.id),
             model: g.map(|g| ModelInfo {
                 id: g.model.id.clone(),
@@ -698,20 +765,21 @@ impl PoolHub {
             nodes_online: inner.nodes.len(),
             nodes_lending: lending.len(),
             lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
-            members: g.map_or(0, |g| g.plan.members.len()),
+            members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes,
             traffic: TrafficInfo {
-                requests_active: head_stats.map_or(0, |s| s.requests_active),
+                requests_active: clusters.iter().map(|c| c.requests_active).sum(),
                 requests_per_min: t.requests_per_min,
                 tokens_per_sec: t.tokens_per_sec,
                 single_stream_tps: single,
-                capacity_tps: single * g.map_or(0, |g| g.model.parallel) as f64,
+                capacity_tps: clusters.iter().map(|c| c.capacity_tps).sum(),
                 requests_total: t.requests_total,
                 tokens_total: t.tokens_total,
                 prompt_tokens_total: t.prompt_tokens_total,
                 links_active: t.links_active,
                 relay_bytes: self.relay_bytes.load(Ordering::Relaxed),
             },
+            clusters,
             history: t.history.iter().copied().collect(),
             hub: HubInfo {
                 version: env!("CARGO_PKG_VERSION"),
@@ -748,29 +816,30 @@ impl PoolHub {
             .collect();
 
         let upgrade_allowed = now.duration_since(inner.pool_changed_at) >= self.cfg.upgrade_after;
-        let decision = placement::decide(
-            &self.catalog,
-            &candidates,
-            inner.current.as_ref().map(|g| &g.plan),
-            upgrade_allowed,
-            self.cfg.policy,
-        );
+        let plans: Vec<&Plan> = inner.clusters.iter().map(|g| &g.plan).collect();
+        let decision = placement::decide_clusters(&self.catalog, &candidates, &plans, upgrade_allowed, &self.cfg.policy);
 
-        match decision {
-            Decision::Keep => {}
-            Decision::Idle => {
-                if inner.current.is_some() {
-                    info!("Nothing fits the lending nodes; pool idle");
+        if decision.keep.len() < inner.clusters.len() || !decision.start.is_empty() {
+            let old = std::mem::take(&mut inner.clusters);
+            for (i, g) in old.into_iter().enumerate() {
+                if decision.keep.contains(&i) {
+                    inner.clusters.push(g);
+                } else {
+                    release(inner, g);
                 }
-                release_current(inner);
             }
-            Decision::Switch(plan) => {
-                release_current(inner);
+            if inner.clusters.is_empty() && decision.start.is_empty() {
+                info!("Nothing fits the lending nodes; pool idle");
+            }
+            for plan in decision.start {
                 self.start_generation(inner, plan, now);
             }
+            inner.clusters.sort_by(|a, b| b.model.rank.cmp(&a.model.rank).then(a.id.cmp(&b.id)));
         }
 
-        maybe_send_head(inner);
+        for g in inner.clusters.iter_mut() {
+            maybe_send_head(&inner.nodes, g);
+        }
     }
 
     fn start_generation(&self, inner: &mut Inner, plan: Plan, now: Instant) {
@@ -794,7 +863,7 @@ impl PoolHub {
                 }));
             }
         }
-        inner.current = Some(Generation {
+        inner.clusters.push(Generation {
             id,
             plan,
             model,
@@ -804,13 +873,12 @@ impl PoolHub {
             last_progress: now,
             stats: None,
         });
-        inner.traffic.last = None;
     }
 }
 
 impl Traffic {
     fn record(&mut self, now: Instant, s: &HeadStats) {
-        if let Some((at, prev)) = &self.last {
+        if let Some((at, prev)) = self.last.get(&s.generation) {
             let dt = now.duration_since(*at).as_secs_f64();
             // Counters only grow within a generation; a smaller value means
             // the engine restarted and the delta is the new value itself.
@@ -826,7 +894,9 @@ impl Traffic {
             while self.window.front().is_some_and(|(at, ..)| now.duration_since(*at) > RATE_WINDOW) {
                 self.window.pop_front();
             }
-            let span: f64 = self.window.iter().map(|(_, dt, ..)| dt).sum();
+            // Several heads report into one window, so the span is wall
+            // time, not the sum of report intervals.
+            let span = self.window.front().map_or(0.0, |(first, dt, ..)| now.duration_since(*first).as_secs_f64() + dt);
             if span > 0.5 {
                 let tokens: u64 = self.window.iter().map(|(_, _, t, _)| t).sum();
                 let requests: u64 = self.window.iter().map(|(.., r)| r).sum();
@@ -838,7 +908,7 @@ impl Traffic {
             self.requests_total += s.requests_total;
             self.prompt_tokens_total += s.prompt_tokens_total;
         }
-        self.last = Some((now, s.clone()));
+        self.last.insert(s.generation, (now, s.clone()));
         if self.history.len() == HISTORY_LEN {
             self.history.pop_front();
         }
@@ -870,11 +940,35 @@ fn validate_hello(h: &Hello) -> Result<(), String> {
     Ok(())
 }
 
-fn pool_state(g: Option<&Generation>) -> PoolState {
-    match g {
-        None => PoolState::Idle,
-        Some(g) if g.serving => PoolState::Serving,
-        Some(_) => PoolState::Forming,
+fn pool_state(clusters: &[Generation]) -> PoolState {
+    if clusters.iter().any(|g| g.serving) {
+        PoolState::Serving
+    } else if clusters.is_empty() {
+        PoolState::Idle
+    } else {
+        PoolState::Forming
+    }
+}
+
+/// The cluster the short status describes: the first serving one in
+/// strength order, else the first forming one.
+fn primary(clusters: &[Generation]) -> Option<&Generation> {
+    clusters.iter().find(|g| g.serving).or(clusters.first())
+}
+
+fn accelerator_label(a: &Accelerator) -> &'static str {
+    match a {
+        Accelerator::AppleUnified => "apple",
+        Accelerator::Cuda { .. } => "cuda",
+        Accelerator::None => "cpu",
+    }
+}
+
+impl Generation {
+    /// Busy share of the head's slots; 0 when it has not reported yet.
+    fn load(&self) -> f64 {
+        let slots = self.model.parallel.max(1) as f64;
+        self.stats.as_ref().map_or(0.0, |s| s.requests_active as f64 / slots)
     }
 }
 
@@ -888,8 +982,8 @@ fn engine_label(s: &EngineState) -> &'static str {
     }
 }
 
-fn release_current(inner: &mut Inner) {
-    let Some(g) = inner.current.take() else { return };
+fn release(inner: &mut Inner, g: Generation) {
+    inner.traffic.last.remove(&g.id);
     for m in &g.plan.members {
         if let Some(n) = inner.nodes.get(&m.node_id) {
             let _ = n.tx.send(ToNode::Release { generation: g.id });
@@ -900,8 +994,7 @@ fn release_current(inner: &mut Inner) {
 
 /// The head connects to every worker at start-up, so it is only assigned
 /// once all of them listen.
-fn maybe_send_head(inner: &mut Inner) {
-    let Some(g) = inner.current.as_mut() else { return };
+fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
     if g.head_sent {
         return;
     }
@@ -914,11 +1007,11 @@ fn maybe_send_head(inner: &mut Inner) {
     if !workers_ready {
         return;
     }
-    let Some(head) = inner.nodes.get(g.plan.head()) else { return };
+    let Some(head) = nodes.get(g.plan.head()) else { return };
     let head_direct = head.hello.direct.is_some();
     let mut peers = Vec::with_capacity(g.plan.members.len() - 1);
     for m in g.plan.members.iter().skip(1) {
-        let Some(n) = inner.nodes.get(&m.node_id) else { return };
+        let Some(n) = nodes.get(&m.node_id) else { return };
         peers.push(RpcPeer {
             node_id: m.node_id.clone(),
             direct: n
@@ -1334,5 +1427,65 @@ mod tests {
     fn ipv6_hosts_are_bracketed() {
         assert_eq!(url_host("fe80::1"), "[fe80::1]");
         assert_eq!(url_host("10.0.0.2"), "10.0.0.2");
+    }
+
+    /// Bring every cluster to serving: workers first, then heads.
+    fn serve_all(hub: &Arc<PoolHub>, nodes: &mut [FakeNode]) {
+        for _ in 0..2 {
+            let msgs: Vec<(String, Vec<ToNode>)> = nodes.iter_mut().map(|n| (n.id(), n.drain())).collect();
+            for (id, ms) in msgs {
+                for m in ms {
+                    if let ToNode::Assign(a) = m {
+                        hub.on_message(&id, ToCoordinator::Engine { generation: a.generation, state: EngineState::Ready });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_model_forms_a_second_cluster_and_routes_to_the_free_one() {
+        let cfg = PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())),
+            ..Default::default()
+        };
+        let hub = hub_with(cfg);
+        let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+        serve_all(&hub, &mut nodes);
+        assert_eq!(hub.status().clusters, 1);
+        assert_eq!(hub.status().state, PoolState::Serving);
+
+        // The fourth machine makes a second copy of "mid"; the first stays.
+        let first = hub.status().generation.unwrap();
+        nodes.push(join(&hub, "d", 23));
+        serve_all(&hub, &mut nodes);
+        let s = hub.stats();
+        assert_eq!(s.clusters.len(), 2);
+        assert!(s.clusters.iter().all(|c| c.model_id == "mid" && c.machines == 2));
+        assert!(s.clusters.iter().any(|c| c.generation == first));
+        assert_eq!(s.nodes.iter().filter(|n| n.cluster.is_some()).count(), 4);
+
+        // The busy cluster is skipped.
+        let busy = s.clusters[0].generation;
+        let busy_head = hub.inner.lock().unwrap().clusters.iter().find(|g| g.id == busy).unwrap().plan.head().to_string();
+        hub.on_message(
+            &busy_head,
+            ToCoordinator::Stats(HeadStats { generation: busy, requests_active: 2, ..Default::default() }),
+        );
+        let r = hub.route(&nodes[0].id()).unwrap();
+        assert_ne!(r.generation, busy);
+
+        // A member of one cluster leaves: only that cluster goes.
+        let other = s.clusters.iter().find(|c| c.generation != busy).unwrap().generation;
+        let leaving = {
+            let inner = hub.inner.lock().unwrap();
+            inner.clusters.iter().find(|g| g.id == other).unwrap().plan.members[1].node_id.clone()
+        };
+        let i = nodes.iter().position(|n| n.id() == leaving).unwrap();
+        let gone = nodes.remove(i);
+        hub.disconnect(&gone.id(), gone.session);
+        let s = hub.stats();
+        assert_eq!(s.clusters.len(), 1);
+        assert_eq!(s.clusters[0].generation, busy);
     }
 }
