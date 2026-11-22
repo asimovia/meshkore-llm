@@ -1,0 +1,542 @@
+//! Worker weights from the worker's own GGUF instead of the relay (POOL13).
+//!
+//! When `ggml-rpc-server` runs with `-c`, the head tries
+//! `SET_TENSOR_HASH` before every weight tensor above 10 MiB. The hash is a
+//! 64-bit FNV-1a of the tensor bytes. On a hit the server reads
+//! `<cache>/<hash as %016x>` from its own disk; on a miss the head sends the
+//! bytes, which over a hub link means through the relay.
+//!
+//! The worker holds the same GGUF as the head, since both come from the
+//! catalog with the same sha256. So the node indexes its file once:
+//! FNV-1a of every tensor above the threshold, mapped to its byte range.
+//! The node also sits in the link, between the hub and the loopback server.
+//! It reads the head's command stream. When a `SET_TENSOR_HASH` names a
+//! tensor in the index, it writes that range as the cache file before
+//! passing the command on, so the server hits. The file is removed when the
+//! next command arrives. The head waits for the hash reply before sending
+//! anything else, so by then the server has read the file. No extra copy of
+//! the model stays on disk.
+//!
+//! Framing (llama.cpp b12606, `ggml-rpc.cpp`): every request is
+//! `cmd: u8 | size: u64 LE | body: size bytes`. The hash request body is
+//! `rpc_tensor | offset: u64 | hash: u64`, so the hash is its last 8 bytes.
+//! A wrong size or a type this table does not know only costs a miss: an
+//! entry is used only when its FNV-1a equals the hash the head computed
+//! from the same bytes.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tracing::{debug, info, warn};
+
+/// `HASH_THRESHOLD` in ggml-rpc.cpp: smaller tensors are always sent.
+pub const HASH_THRESHOLD: u64 = 10 * 1024 * 1024;
+/// `RPC_CMD_SET_TENSOR_HASH` in ggml-rpc.cpp (b12606).
+const CMD_SET_TENSOR_HASH: u8 = 7;
+/// A hash request is a few hundred bytes; anything bigger is not one.
+const MAX_HASH_REQ: u64 = 4096;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const INDEX_MAGIC: &[u8; 8] = b"HYVRPCI1";
+
+pub fn fnv1a(mut hash: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// (elements per block, bytes per block) of a ggml type, from ggml.c.
+fn type_traits(t: u32) -> Option<(u64, u64)> {
+    Some(match t {
+        0 => (1, 4),      // F32
+        1 => (1, 2),      // F16
+        2 => (32, 18),    // Q4_0
+        3 => (32, 20),    // Q4_1
+        6 => (32, 22),    // Q5_0
+        7 => (32, 24),    // Q5_1
+        8 => (32, 34),    // Q8_0
+        9 => (32, 36),    // Q8_1
+        10 => (256, 84),  // Q2_K
+        11 => (256, 110), // Q3_K
+        12 => (256, 144), // Q4_K
+        13 => (256, 176), // Q5_K
+        14 => (256, 210), // Q6_K
+        15 => (256, 292), // Q8_K
+        16 => (256, 66),  // IQ2_XXS
+        17 => (256, 74),  // IQ2_XS
+        18 => (256, 98),  // IQ3_XXS
+        19 => (256, 50),  // IQ1_S
+        20 => (32, 18),   // IQ4_NL
+        21 => (256, 110), // IQ3_S
+        22 => (256, 82),  // IQ2_S
+        23 => (256, 136), // IQ4_XS
+        24 => (1, 1),     // I8
+        25 => (1, 2),     // I16
+        26 => (1, 4),     // I32
+        27 => (1, 8),     // I64
+        28 => (1, 8),     // F64
+        29 => (256, 56),  // IQ1_M
+        30 => (1, 2),     // BF16
+        34 => (256, 54),  // TQ1_0
+        35 => (256, 66),  // TQ2_0
+        39 => (32, 17),   // MXFP4
+        _ => return None,
+    })
+}
+
+/// Hash of a tensor's bytes -> its byte range in the GGUF file.
+#[derive(Debug, Default, PartialEq)]
+pub struct TensorIndex {
+    pub ranges: HashMap<u64, (u64, u64)>,
+}
+
+struct Gguf<R> {
+    r: R,
+}
+
+impl<R: Read> Gguf<R> {
+    fn u8(&mut self) -> io::Result<u8> {
+        let mut b = [0u8; 1];
+        self.r.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        self.r.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        let mut b = [0u8; 8];
+        self.r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn skip(&mut self, n: u64) -> io::Result<()> {
+        let got = io::copy(&mut (&mut self.r).take(n), &mut io::sink())?;
+        if got != n {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+    fn string(&mut self) -> io::Result<String> {
+        let n = self.u64()?;
+        if n > 1 << 20 {
+            return Err(bad("string too long"));
+        }
+        let mut b = vec![0u8; n as usize];
+        self.r.read_exact(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+    /// Skip a value of GGUF type `t`; returns it when it is an integer.
+    fn value(&mut self, t: u32) -> io::Result<Option<u64>> {
+        Ok(match t {
+            0 | 1 | 7 => Some(self.u8()? as u64),
+            2 | 3 => {
+                let mut b = [0u8; 2];
+                self.r.read_exact(&mut b)?;
+                Some(u16::from_le_bytes(b) as u64)
+            }
+            4 | 5 => Some(self.u32()? as u64),
+            6 => {
+                self.skip(4)?;
+                None
+            }
+            10 | 11 => Some(self.u64()?),
+            12 => {
+                self.skip(8)?;
+                None
+            }
+            8 => {
+                let n = self.u64()?;
+                self.skip(n)?;
+                None
+            }
+            9 => {
+                let et = self.u32()?;
+                let n = self.u64()?;
+                for _ in 0..n {
+                    self.value(et)?;
+                }
+                None
+            }
+            _ => return Err(bad("unknown GGUF value type")),
+        })
+    }
+}
+
+fn bad(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+/// Byte ranges (absolute file offset, size) of every tensor above `min`.
+pub fn tensor_ranges(path: &Path, min: u64) -> io::Result<Vec<(u64, u64)>> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut g = Gguf { r: BufReader::new(file) };
+    let mut magic = [0u8; 4];
+    g.r.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        return Err(bad("not a GGUF file"));
+    }
+    let version = g.u32()?;
+    if version < 2 {
+        return Err(bad("GGUF v1 is not supported"));
+    }
+    let n_tensors = g.u64()?;
+    let n_kv = g.u64()?;
+    let mut alignment = 32u64;
+    for _ in 0..n_kv {
+        let key = g.string()?;
+        let t = g.u32()?;
+        let v = g.value(t)?;
+        if key == "general.alignment" {
+            alignment = v.filter(|a| *a > 0).ok_or_else(|| bad("bad general.alignment"))?;
+        }
+    }
+    let mut infos = Vec::with_capacity(n_tensors.min(1 << 16) as usize);
+    for _ in 0..n_tensors {
+        let _name = g.string()?;
+        let n_dims = g.u32()?;
+        if n_dims > 8 {
+            return Err(bad("tensor with more than 8 dims"));
+        }
+        let mut elems = 1u64;
+        for _ in 0..n_dims {
+            elems = elems.checked_mul(g.u64()?).ok_or_else(|| bad("tensor too large"))?;
+        }
+        let ty = g.u32()?;
+        let offset = g.u64()?;
+        infos.push((elems, ty, offset));
+    }
+    let pos = g.r.stream_position()?;
+    let data_start = pos.div_ceil(alignment) * alignment;
+    let mut out = Vec::new();
+    for (elems, ty, offset) in infos {
+        let Some((blck, size)) = type_traits(ty) else { continue };
+        if elems % blck != 0 {
+            continue;
+        }
+        let bytes = elems / blck * size;
+        let start = data_start + offset;
+        if bytes > min && start + bytes <= file_len {
+            out.push((start, bytes));
+        }
+    }
+    Ok(out)
+}
+
+impl TensorIndex {
+    /// Hash every tensor above `min` in `path`. Reads the whole file once.
+    pub fn build(path: &Path, min: u64) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let mut buf = vec![0u8; 8 << 20];
+        let mut ranges = HashMap::new();
+        for (start, len) in tensor_ranges(path, min)? {
+            file.seek(SeekFrom::Start(start))?;
+            let mut h = FNV_OFFSET;
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n])?;
+                h = fnv1a(h, &buf[..n]);
+                left -= n as u64;
+            }
+            ranges.insert(h, (start, len));
+        }
+        Ok(Self { ranges })
+    }
+
+    fn encode(&self, file_len: u64, mtime: u64) -> Vec<u8> {
+        let mut v = Vec::with_capacity(32 + self.ranges.len() * 24);
+        v.extend_from_slice(INDEX_MAGIC);
+        v.extend_from_slice(&file_len.to_le_bytes());
+        v.extend_from_slice(&mtime.to_le_bytes());
+        v.extend_from_slice(&(self.ranges.len() as u64).to_le_bytes());
+        for (h, (s, l)) in &self.ranges {
+            v.extend_from_slice(&h.to_le_bytes());
+            v.extend_from_slice(&s.to_le_bytes());
+            v.extend_from_slice(&l.to_le_bytes());
+        }
+        v
+    }
+
+    fn decode(b: &[u8], file_len: u64, mtime: u64) -> Option<Self> {
+        let rd = |i: usize| b.get(i..i + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()));
+        if b.get(..8)? != INDEX_MAGIC || rd(8)? != file_len || rd(16)? != mtime {
+            return None;
+        }
+        let n = rd(24)? as usize;
+        if b.len() != 32 + n * 24 {
+            return None;
+        }
+        let ranges = (0..n).map(|i| 32 + i * 24).map(|o| (rd(o).unwrap(), (rd(o + 8).unwrap(), rd(o + 16).unwrap())));
+        Some(Self { ranges: ranges.collect() })
+    }
+
+    /// The index of `model`, from `<model>.rpcidx` when it matches the
+    /// file's size and mtime, else built and saved there.
+    pub fn load_or_build(model: &Path) -> io::Result<Self> {
+        let meta = std::fs::metadata(model)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let idx_path = model.with_extension("rpcidx");
+        if let Ok(b) = std::fs::read(&idx_path) {
+            if let Some(idx) = Self::decode(&b, meta.len(), mtime) {
+                return Ok(idx);
+            }
+        }
+        let started = std::time::Instant::now();
+        let idx = Self::build(model, HASH_THRESHOLD)?;
+        info!(tensors = idx.ranges.len(), secs = started.elapsed().as_secs(), "RPC tensor index built");
+        let tmp = idx_path.with_extension("rpcidx.part");
+        std::fs::write(&tmp, idx.encode(meta.len(), mtime))?;
+        std::fs::rename(&tmp, &idx_path)?;
+        Ok(idx)
+    }
+}
+
+/// Writes cache files for hits, for one worker generation.
+pub struct Seeder {
+    pub model: PathBuf,
+    pub index: TensorIndex,
+    /// The folder `ggml-rpc-server -c` reads: `$LLAMA_CACHE/rpc`.
+    pub cache_dir: PathBuf,
+}
+
+impl Seeder {
+    fn cache_file(&self, hash: u64) -> PathBuf {
+        self.cache_dir.join(format!("{hash:016x}"))
+    }
+
+    /// Writes the cache file for `hash` when the model holds those bytes
+    /// and the server does not already have the file. The returned path is
+    /// the caller's to remove.
+    fn seed(&self, hash: u64) -> io::Result<Option<PathBuf>> {
+        let Some(&(start, len)) = self.index.ranges.get(&hash) else { return Ok(None) };
+        let dst = self.cache_file(hash);
+        if dst.exists() {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&self.cache_dir)?;
+        let tmp = dst.with_extension("part");
+        let mut src = File::open(&self.model)?;
+        src.seek(SeekFrom::Start(start))?;
+        let mut out = File::create(&tmp)?;
+        let copied = io::copy(&mut src.take(len), &mut out)?;
+        out.flush()?;
+        if copied != len {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        std::fs::rename(&tmp, &dst)?;
+        Ok(Some(dst))
+    }
+}
+
+/// Bytes the seeding path wrote locally instead of receiving them.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SeedStats {
+    pub hits: u64,
+    pub seeded_bytes: u64,
+}
+
+/// Copies the head's command stream from `from` to `to`, seeding the cache
+/// before each `SET_TENSOR_HASH` it can serve. Ends when `from` ends.
+pub async fn forward_commands<R, W>(mut from: R, mut to: W, seeder: Arc<Seeder>) -> io::Result<SeedStats>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut stats = SeedStats::default();
+    let mut pending: Option<PathBuf> = None;
+    let result = async {
+        loop {
+            let mut head = [0u8; 9];
+            match from.read_exact(&mut head[..1]).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            from.read_exact(&mut head[1..]).await?;
+            // The head only sends this command after the reply to the
+            // previous one, so the server is done with the seeded file.
+            if let Some(p) = pending.take() {
+                let _ = std::fs::remove_file(p);
+            }
+            let cmd = head[0];
+            let size = u64::from_le_bytes(head[1..].try_into().unwrap());
+            if cmd == CMD_SET_TENSOR_HASH && (16..=MAX_HASH_REQ).contains(&size) {
+                let mut body = vec![0u8; size as usize];
+                from.read_exact(&mut body).await?;
+                let hash = u64::from_le_bytes(body[body.len() - 8..].try_into().unwrap());
+                let s = seeder.clone();
+                match tokio::task::spawn_blocking(move || s.seed(hash)).await {
+                    Ok(Ok(Some(path))) => {
+                        stats.hits += 1;
+                        stats.seeded_bytes += seeder.index.ranges[&hash].1;
+                        pending = Some(path);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => warn!(error = %e, "Seeding a tensor failed; it comes over the link"),
+                    Err(e) => warn!(error = %e, "Seeding task failed"),
+                }
+                to.write_all(&head).await?;
+                to.write_all(&body).await?;
+            } else {
+                to.write_all(&head).await?;
+                let copied = tokio::io::copy(&mut (&mut from).take(size), &mut to).await?;
+                if copied != size {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            to.flush().await?;
+        }
+    }
+    .await;
+    if let Some(p) = pending.take() {
+        let _ = std::fs::remove_file(p);
+    }
+    let _ = to.shutdown().await;
+    debug!(hits = stats.hits, seeded = stats.seeded_bytes, "RPC command stream ended");
+    result.map(|_| stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    /// A GGUF v3 with one KV (alignment 32) and the given F32 tensors.
+    fn write_gguf(path: &Path, tensors: &[Vec<f32>]) -> Vec<(u64, u64)> {
+        let mut h = Vec::new();
+        h.extend_from_slice(b"GGUF");
+        h.extend_from_slice(&3u32.to_le_bytes());
+        h.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        h.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"general.alignment";
+        h.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        h.extend_from_slice(key);
+        h.extend_from_slice(&4u32.to_le_bytes());
+        h.extend_from_slice(&32u32.to_le_bytes());
+        let mut off = 0u64;
+        let mut offs = Vec::new();
+        for (i, t) in tensors.iter().enumerate() {
+            let name = format!("t{i}");
+            h.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            h.extend_from_slice(name.as_bytes());
+            h.extend_from_slice(&1u32.to_le_bytes());
+            h.extend_from_slice(&(t.len() as u64).to_le_bytes());
+            h.extend_from_slice(&0u32.to_le_bytes());
+            h.extend_from_slice(&off.to_le_bytes());
+            offs.push(off);
+            off += (t.len() as u64 * 4).div_ceil(32) * 32;
+        }
+        let data_start = (h.len() as u64).div_ceil(32) * 32;
+        h.resize(data_start as usize, 0);
+        let mut ranges = Vec::new();
+        for (t, o) in tensors.iter().zip(offs) {
+            h.resize((data_start + o) as usize, 0);
+            for x in t {
+                h.extend_from_slice(&x.to_le_bytes());
+            }
+            ranges.push((data_start + o, t.len() as u64 * 4));
+        }
+        std::fs::write(path, h).unwrap();
+        ranges
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hyverk-seed-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn frame(cmd: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![cmd];
+        v.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn fnv_matches_reference() {
+        assert_eq!(fnv1a(FNV_OFFSET, b""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xaf63dc4c8601ec8c);
+        assert_eq!(fnv1a(FNV_OFFSET, b"foobar"), 0x85944171f73967e8);
+    }
+
+    #[test]
+    fn index_finds_tensor_ranges_and_round_trips() {
+        let d = tmpdir("index");
+        let model = d.join("m.gguf");
+        let a: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+        let b: Vec<f32> = (0..37).map(|i| -(i as f32)).collect();
+        let ranges = write_gguf(&model, &[a.clone(), b]);
+        assert_eq!(tensor_ranges(&model, 0).unwrap(), ranges);
+        // Only tensors above the threshold are indexed.
+        assert_eq!(tensor_ranges(&model, 200).unwrap(), vec![ranges[0]]);
+
+        let idx = TensorIndex::build(&model, 0).unwrap();
+        let bytes: Vec<u8> = a.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(idx.ranges.get(&fnv1a(FNV_OFFSET, &bytes)), Some(&ranges[0]));
+
+        let enc = idx.encode(10, 20);
+        assert_eq!(TensorIndex::decode(&enc, 10, 20), Some(TensorIndex { ranges: idx.ranges.clone() }));
+        assert_eq!(TensorIndex::decode(&enc, 11, 20), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn hash_request_is_seeded_then_removed_and_stream_is_unchanged() {
+        let d = tmpdir("stream");
+        let model = d.join("m.gguf");
+        let a: Vec<f32> = (0..512).map(|i| (i * 3) as f32).collect();
+        write_gguf(&model, &[a.clone()]);
+        let bytes: Vec<u8> = a.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let hash = fnv1a(FNV_OFFSET, &bytes);
+        let cache = d.join("rpc");
+        let seeder = Arc::new(Seeder { model: model.clone(), index: TensorIndex::build(&model, 0).unwrap(), cache_dir: cache.clone() });
+
+        let mut req = vec![0u8; 100]; // rpc_tensor and offset; contents do not matter here
+        req.extend_from_slice(&hash.to_le_bytes());
+        let miss = {
+            let mut r = vec![0u8; 100];
+            r.extend_from_slice(&0x1234u64.to_le_bytes());
+            r
+        };
+        let mut input = frame(14, &[1, 2, 3]); // HELLO
+        input.extend(frame(CMD_SET_TENSOR_HASH, &req));
+        input.extend(frame(6, &vec![9u8; 50_000])); // SET_TENSOR with data
+        input.extend(frame(CMD_SET_TENSOR_HASH, &miss));
+
+        let (mut head, link) = duplex(1 << 20);
+        let (srv_in, mut server) = duplex(1 << 20);
+        let task = tokio::spawn(forward_commands(link, srv_in, seeder));
+
+        head.write_all(&input[..9 + 3 + 9 + req.len()]).await.unwrap();
+        // The server sees HELLO and the hash request, and the file is there.
+        let mut got = vec![0u8; 9 + 3 + 9 + req.len()];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, input[..got.len()]);
+        let file = cache.join(format!("{hash:016x}"));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        head.write_all(&input[got.len()..]).await.unwrap();
+        drop(head);
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, input[got.len()..]);
+        let stats = task.await.unwrap().unwrap();
+        assert_eq!(stats, SeedStats { hits: 1, seeded_bytes: bytes.len() as u64 });
+        assert!(!file.exists(), "seeded file removed once the next command came");
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

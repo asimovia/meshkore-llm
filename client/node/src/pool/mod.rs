@@ -21,6 +21,7 @@ pub mod host;
 pub mod link;
 pub mod local_api;
 pub mod models;
+pub mod seed;
 pub mod session;
 pub mod state;
 
@@ -258,7 +259,16 @@ pub async fn run_pool_node(
         "Pool node starting"
     );
 
-    let catalog = Arc::new(Catalog::builtin());
+    // `HYVERK_CATALOG` replaces the built-in catalog, as on the hub: for a
+    // private pool or a test with a small model. The hub and every member
+    // must use the same file.
+    let catalog = Arc::new(match std::env::var("HYVERK_CATALOG") {
+        Ok(path) if !path.is_empty() => {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("HYVERK_CATALOG {path}: {e}"))?;
+            Catalog::parse(&text).map_err(|e| format!("HYVERK_CATALOG {path}: {e}"))?
+        }
+        _ => Catalog::builtin(),
+    });
     let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?);
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
@@ -273,6 +283,7 @@ pub async fn run_pool_node(
         rpc_port: pool.rpc_port,
         head_port: pool.head_port,
         advertised: Mutex::new("127.0.0.1".into()),
+        seeder: Mutex::new(None),
     };
     sess.run(shutdown.clone()).await;
     let _ = api.await;

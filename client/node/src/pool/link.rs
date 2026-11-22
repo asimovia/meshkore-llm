@@ -142,6 +142,28 @@ pub async fn splice(mut tcp: TcpStream, ws: Ws) {
     }
 }
 
+/// [`splice`] for an RPC link into the local worker, with the head's
+/// commands read on the way in so weights the worker already holds are
+/// served from its own GGUF (see [`super::seed`]).
+pub async fn splice_seeding(tcp: TcpStream, ws: Ws, seeder: Arc<super::seed::Seeder>) {
+    use tokio::io::AsyncWriteExt;
+    let _ = tcp.set_nodelay(true);
+    let (tcp_rd, tcp_wr) = tcp.into_split();
+    let (ws_rd, mut ws_wr) = tokio::io::split(WsIo::new(ws));
+    let inbound = super::seed::forward_commands(ws_rd, tcp_wr, seeder);
+    let outbound = async move {
+        let mut tcp_rd = tcp_rd;
+        let r = tokio::io::copy(&mut tcp_rd, &mut ws_wr).await;
+        let _ = ws_wr.shutdown().await;
+        r
+    };
+    let (inb, out) = tokio::join!(inbound, outbound);
+    match (inb, out) {
+        (Ok(s), Ok(down)) => debug!(hits = s.hits, seeded = s.seeded_bytes, down, "RPC link closed"),
+        (i, o) => debug!(inbound = ?i.err(), outbound = ?o.err(), "RPC link ended"),
+    }
+}
+
 /// Local TCP port whose connections each become a link to one node.
 /// Stops accepting when dropped; open links run until their ends close.
 pub struct Forwarder {

@@ -4,7 +4,7 @@ slug: open-llm-pool
 status: in_progress
 owner: hyverk-lead
 created: 2026-11-20
-updated: 2026-11-21
+updated: 2026-11-22
 modules: [coordinator, pool-hub, client, shared, inference]
 ---
 
@@ -329,6 +329,10 @@ Starting points, to be tested and not yet decided:
 - 2026-11-21. An installed app does not lend until its owner says so; the
   command line keeps `--lend` for agents and servers.
 
+- 2026-11-22. The hub is a tenant of `meshkore-agents-host` rather than
+  its own Fly app: $0 extra at 50 to 100 requests a day. Weights never
+  cross it (POOL13); nodes download from the source or from our R2 mirror.
+
 ## Open decisions
 
 - Credit rules: free quota for new users, exchange rate between tokens served
@@ -350,8 +354,8 @@ Starting points, to be tested and not yet decided:
 | POOL8 | coordinator | Credit ledger and anti-cheat design (deferred to P4) | deferred |
 | POOL9 | pool-hub | Pool over the internet: hub relay links, engines on loopback | done |
 | POOL10 | pool-hub | Public site: live dashboard and Markdown docs for agents | done |
-| POOL11 | pool-hub | Hub on Fly at llm.meshkore.com | todo |
+| POOL11 | pool-hub | Hub on Fly at llm.meshkore.com | done (tenant of agents-host, v37) |
 | POOL12 | client | MCP server in the node for autonomous agents | todo |
-| POOL13 | client | Load worker weights from the local GGUF instead of the relay | todo |
+| POOL13 | client | Load worker weights from the local GGUF instead of the relay; R2 mirror | done (~90% of the share local; small tensors still relayed) |
 | POOL14 | client | Desktop app and installers for macOS and Windows | in_progress |
 | POOL15 | pool-hub | Refuse nodes on another llama.cpp build | todo |
