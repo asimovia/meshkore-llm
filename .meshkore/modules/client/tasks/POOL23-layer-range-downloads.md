@@ -1,7 +1,7 @@
 ---
 id: POOL23
 title: "Workers download only their layer range (after Mesh LLM's layer packages)"
-status: todo
+status: backlog
 priority: medium
 owner: code-agent
 category: client

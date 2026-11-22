@@ -1,13 +1,13 @@
 ---
 id: POOL14
 title: "Desktop app and installers for macOS and Windows"
-status: in_progress
+status: blocked
 priority: high
 owner: code-agent
 category: client
 initiative: open-llm-pool
 created: 2026-11-21
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [pool, desktop, tauri, packaging]
 depends_on: [POOL9]
 blocks: []
