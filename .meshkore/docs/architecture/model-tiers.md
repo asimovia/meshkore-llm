@@ -88,6 +88,11 @@ other.
 
 ## Measured
 
+> 2026-11-22: the "through the relay" runs below were on one machine. The
+> b12606 RPC client negotiates RDMA over Thunderbolt on its own, so bulk
+> traffic may have skipped the relay. Nodes now set `GGML_RPC_NO_RDMA` on
+> hub links (POOL13). Repeat these numbers on two machines.
+
 Phase 1 runs on llama.cpp (`llama-server` head plus `ggml-rpc-server`
 workers) at commit `8e78624`, flash attention on, KV cache at q8_0, 32K
 context per slot, two slots. Generation speed is the llama.cpp `timings`

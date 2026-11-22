@@ -7,6 +7,13 @@
 # does not match both, and a local file is only used when its size matches.
 # Add an entry only after checking size and hash against the published file.
 #
+# `urls` are tried in order:
+# 1. our mirror, R2 bucket `meshkore-data`, at https://data.meshkore.com/models/<file>
+# 2. the same bucket on its anonymous Cloudflare URL (https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev),
+#    for networks that block meshkore.com
+# 3. the upstream registry
+# Upload the file to the bucket before adding the entry.
+#
 # footprint = weights * (100 + overhead_pct) / 100. The overhead covers the
 # KV cache for `context` tokens across `parallel` slots plus compute buffers.
 
@@ -25,7 +32,11 @@ overhead_pct = 15
 name = "qwen3.6-35b-a3b-q4km.gguf"
 bytes = 22134528992
 sha256 = "3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d"
-urls = ["https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d"]
+urls = [
+  "https://data.meshkore.com/models/qwen3.6-35b-a3b-q4km.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-35b-a3b-q4km.gguf",
+  "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d",
+]
 
 [[model]]
 id = "qwen3.6-27b-q8"
@@ -40,6 +51,10 @@ overhead_pct = 15
 
 [[model.files]]
 name = "qwen3.6-27b-q8_0.gguf"
-bytes = 28595762464
-sha256 = "e9e38d42af2771caf6bfb658b8c6819cb75d94750feea3dcb19cabaa92778e24"
-urls = ["https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:e9e38d42af2771caf6bfb658b8c6819cb75d94750feea3dcb19cabaa92778e24"]
+bytes = 29047083200
+sha256 = "da30289e88f0d0209437ba072f76bfbdbe549235c3203f3b88775c5b8e11038f"
+urls = [
+  "https://data.meshkore.com/models/qwen3.6-27b-q8_0.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-27b-q8_0.gguf",
+  "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:da30289e88f0d0209437ba072f76bfbdbe549235c3203f3b88775c5b8e11038f",
+]

@@ -20,6 +20,7 @@ use super::head::{self, HeadCtx};
 use super::host;
 use super::link::{self, Forwarder};
 use super::models::ModelStore;
+use super::seed::{Seeder, TensorIndex};
 use super::Runtime;
 use futures_util::{SinkExt, StreamExt};
 use hyverk_pool::catalog::Catalog;
@@ -61,6 +62,9 @@ pub struct Session {
     pub rpc_port: u16,
     pub head_port: u16,
     pub advertised: std::sync::Mutex<String>,
+    /// Serves worker weights from this node's GGUF, for the generation it
+    /// was built for (POOL13).
+    pub seeder: std::sync::Mutex<Option<(u64, Arc<Seeder>)>>,
 }
 
 struct Running {
@@ -262,9 +266,17 @@ impl Session {
                     Ok(t) => t,
                     Err(e) => return warn!(error = %e, "RPC link: engine not reachable"),
                 };
-                match link::accept(&self.rt, &offer.stream).await {
-                    Ok(ws) => link::splice(tcp, ws).await,
-                    Err(e) => warn!(error = %e, "RPC link accept failed"),
+                let seeder = self
+                    .seeder
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(g, _)| *g == offer.generation)
+                    .map(|(_, s)| s.clone());
+                match (link::accept(&self.rt, &offer.stream).await, seeder) {
+                    (Ok(ws), Some(s)) => link::splice_seeding(tcp, ws, s).await,
+                    (Ok(ws), None) => link::splice(tcp, ws).await,
+                    (Err(e), _) => warn!(error = %e, "RPC link accept failed"),
                 }
             }
             (LinkPurpose::Api, Some("head")) => {
@@ -368,14 +380,39 @@ impl Session {
                 if *mem_limit_bytes > budget {
                     return Err(format!("share {mem_limit_bytes} B exceeds local budget {budget} B"));
                 }
+                // The worker holds the model file too, from the same catalog
+                // entry as the head, so its share loads from local disk
+                // instead of through the relay (POOL13). Over a trusted LAN
+                // (direct) the head sends the bytes itself.
+                let llama_cache = self.rt.state_dir.root().join("llama-cache");
+                if !self.direct {
+                    let model_path = tokio::select! {
+                        _ = cancel.cancelled() => return Ok(None),
+                        r = self.store.ensure(&a.model, |done, total| {
+                            report(EngineState::Downloading { done_bytes: done, total_bytes: total })
+                        }) => r.map_err(|e| e.to_string())?,
+                    };
+                    let path = model_path.clone();
+                    let index = tokio::task::spawn_blocking(move || TensorIndex::load_or_build(&path))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    match index {
+                        Ok(index) => {
+                            let seeder = Seeder { model: model_path, index, cache_dir: llama_cache.join("rpc") };
+                            *self.seeder.lock().unwrap() = Some((a.generation, Arc::new(seeder)));
+                        }
+                        Err(e) => warn!(error = %e, "No tensor index; the share comes over the link"),
+                    }
+                }
                 report(EngineState::Starting);
                 let bind = if self.direct { self.advertised.lock().unwrap().clone() } else { LOOPBACK.into() };
                 let spec = WorkerSpec { bind: bind.clone(), port: self.rpc_port, device };
-                let engine = Engine::spawn(
+                let engine = Engine::spawn_with_env(
                     a.generation,
                     "worker",
                     &bins.rpc,
                     &engine::worker_args(&spec),
+                    &engine_env(self.direct, &[("LLAMA_CACHE", llama_cache.as_os_str())]),
                     &logs.join("engine-worker.log"),
                 )
                 .map_err(|e| e.to_string())?;
@@ -430,11 +467,12 @@ impl Session {
                     context: a.model.context,
                     parallel: a.model.parallel,
                 };
-                let engine = Engine::spawn(
+                let engine = Engine::spawn_with_env(
                     a.generation,
                     "head",
                     &bins.server,
                     &engine::head_args(&spec),
+                    &engine_env(self.direct, &[]),
                     &logs.join("engine-head.log"),
                 )
                 .map_err(|e| e.to_string())?;
@@ -449,6 +487,20 @@ impl Session {
             }
         }
     }
+}
+
+/// Environment for an engine. Over hub links the RPC stream must stay on
+/// the TCP socket the link carries: the b12606 release negotiates RDMA over
+/// Thunderbolt on its own during HELLO, which would move the stream off the
+/// link (and off the tensor seeding) whenever both ends happen to share a
+/// Thunderbolt fabric, and cannot work across the internet anyway. On a
+/// trusted LAN (`direct`) it stays available.
+fn engine_env<'a>(direct: bool, extra: &[(&'a str, &'a std::ffi::OsStr)]) -> Vec<(&'a str, &'a std::ffi::OsStr)> {
+    let mut env = extra.to_vec();
+    if !direct {
+        env.push(("GGML_RPC_NO_RDMA", std::ffi::OsStr::new("1")));
+    }
+    env
 }
 
 async fn report_stats(ctx: Arc<HeadCtx>, events: Events) {
