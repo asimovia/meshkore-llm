@@ -17,7 +17,7 @@ bootstrap:
   spec: https://meshkore.com/standard/spec
 
 git:
-  repo: https://github.com/capitaharlock/hyverk-distributed-llm.git
+  repo: https://github.com/asimovia/meshkore-llm.git
   branch: main
   auto_pull: true
   auto_commit: false
