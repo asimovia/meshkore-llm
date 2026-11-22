@@ -17,6 +17,12 @@
 # Mach-O files.
 set -euo pipefail
 
+# CI passes unset secrets as empty strings. Tauri treats an empty
+# APPLE_SIGNING_IDENTITY as "sign with identity ''" and fails, so drop them.
+for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+  [ -n "${!v:-}" ] || unset "$v"
+done
+
 LLAMA_BUILD="${LLAMA_BUILD:-b12606}"
 TRIPLE=aarch64-apple-darwin
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

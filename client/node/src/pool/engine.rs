@@ -186,9 +186,24 @@ impl Engine {
         args: &[String],
         log_path: &Path,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_env(generation, role, program, args, &[], log_path)
+    }
+
+    /// [`Engine::spawn`] with extra environment variables.
+    pub fn spawn_with_env(
+        generation: u64,
+        role: &'static str,
+        program: &Path,
+        args: &[String],
+        env: &[(&str, &std::ffi::OsStr)],
+        log_path: &Path,
+    ) -> std::io::Result<Self> {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
         let log_err = log.try_clone()?;
         let mut cmd = Command::new(program);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
