@@ -337,8 +337,8 @@ Starting points, to be tested and not yet decided:
 
 - Credit rules: free quota for new users, exchange rate between tokens served
   and tokens spent.
-- Prior art to study before P3: Petals (open swarm of layer servers with
-  failover) and exo (dynamic Apple Silicon clusters).
+- Prior art reviewed 2026-11-22: [prior-art.md](../../docs/architecture/prior-art.md)
+  (Mesh LLM and Parallax are the closest).
 
 ## Tasks
 
@@ -361,3 +361,8 @@ Starting points, to be tested and not yet decided:
 | POOL15 | pool-hub | Refuse nodes on another llama.cpp build | todo |
 | POOL16 | coordinator | Several clusters of the fixed model; split when one can hold two copies | todo |
 | POOL17 | pool-hub | Try-it page, FAQ, CORS for meshkore.com, MeshKore LLM branding | done |
+| POOL18 | inference | Two machines over the internet, path labeled (direct or relay) | todo |
+| POOL19 | coordinator | Fast fail: per-node health, short reconnect timeout | todo |
+| POOL20 | client | Direct node-to-node links (iroh QUIC), hub as fallback relay | todo |
+| POOL21 | coordinator | Latency-budget planner for the number of stages | todo |
+| POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | todo |
