@@ -55,7 +55,63 @@ These decide every trade-off in this initiative, in this order.
 8. **Open source.** Everything needed to run a node, a coordinator or the
    control plane is in this repository.
 
-## Current state
+## Where we stand (2026-11-22)
+
+Live:
+
+- **Hub:** https://llm.meshkore.com, tenant `hyverk-pool-hub` of Fly app
+  `meshkore-agents-host`, release v42.
+- **Site:** dashboard with a clusters table, `/try` demo, FAQ, agent docs
+  and `llms.txt`, linked with https://meshkore.com/llm.
+- **Model mirror:** R2 bucket `meshkore-data` at `data.meshkore.com`,
+  with an `r2.dev` fallback.
+- **Desktop app:** 0.1.1 dmg for macOS arm64, unsigned.
+
+Built and measured on one machine:
+
+- Several clusters of the fixed model `qwen3.6-27b-q8` (POOL16). Four nodes
+  formed two clusters, and when a member of one died the other kept
+  serving.
+- Workers seed weights from their own GGUF (POOL13). About 90% of a
+  worker's share loads locally; tensors under 10 MiB still cross the link.
+- Direct node-to-node iroh QUIC links, with the hub as fallback relay
+  (POOL20). Measured `path=direct` with 0 relay bytes, and 36 tok/s on
+  `/try`.
+- Fast-fail first part (POOL19): 10 s ping, 30 s idle timeout.
+
+Not yet proven:
+
+- No measurement over the internet with two machines. 2 nodes are online
+  but only 1 lends (about 24.7 GB), and the model needs about 33 GB, so no
+  cluster is serving. The second Mac (on a corporate network) must install
+  app 0.1.1 and turn lending on.
+- No credits, no signed installer, no Windows installer.
+
+## Pending, in priority order
+
+1. **POOL18** (blocked on the second Mac lending). Two Macs over the
+   internet. Record tok/s and the path, direct or relay. Report host RSS to
+   the Meshkore session.
+2. **POOL22** (blocked on POOL18). Keep llama.cpp RPC, or move to a stage
+   pipeline.
+3. **POOL19** (active). Per-node health with cooldown.
+4. **POOL14** (blocked on a Developer ID certificate from the operator).
+   Needs:
+   - a signed, notarized dmg;
+   - a Windows installer;
+   - in-app updates.
+5. **POOL21**: latency-budget planner.
+6. **POOL23**: workers download only their layer range.
+7. **End-to-end encrypted request path** from consumer to head, authorized
+   by the hub. Not a task file yet.
+8. **POOL8**: credits, contribute to earn.
+9. **POOL6, POOL12, POOL15.**
+10. **Windows box (RTX 4060)** joins after the two Macs work.
+11. **Rename** the remaining "Hyverk" names. The list is in the
+    [handoff](../../docs/handoff/2026-11-22.md).
+
+## History of the current state (2026-11-21)
+
 
 Pool mode (phase 1) runs next to the legacy path:
 
@@ -305,6 +361,8 @@ Starting points, to be tested and not yet decided:
   decision waits until the pool has real outside users.
 
 ## Decisions
+
+Short records in `context/decisions/`.
 
 - 2026-11-20. Host budget is a per-host setting, 50% of memory by default.
 - 2026-11-20. Weights stay resident while the node is online. Unload on idle
