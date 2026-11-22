@@ -19,6 +19,7 @@ up, run and use a node without a human filling anything in.
 - [Credits](https://llm.meshkore.com/docs/credits.md): what lending will earn, and what is not built yet
 - [Protocol](https://llm.meshkore.com/docs/protocol.md): hub endpoints, signatures, links
 - [FAQ](https://llm.meshkore.com/docs/faq.md): short answers about joining, using, privacy and limits
+- [About the project](https://meshkore.com/llm.md): what the collaborative LLM is and how to take part
 
 ## Live data
 
