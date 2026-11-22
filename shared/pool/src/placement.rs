@@ -51,18 +51,24 @@ impl Plan {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct Policy {
     /// Upper bound on nodes in one plan. Past this the per-token network
     /// cost outweighs the bigger model.
     pub max_members: usize,
+    /// Serve only this model (operator's choice). `None` climbs the ladder:
+    /// the strongest model that fits once.
+    pub fixed_model: Option<String>,
 }
 
-impl Default for Policy {
-    fn default() -> Self {
-        Self { max_members: 8 }
+impl Policy {
+    pub fn new(max_members: usize, fixed_model: Option<String>) -> Self {
+        Self { max_members, fixed_model }
     }
 }
+
+/// Eight members unless set otherwise.
+pub const DEFAULT_MAX_MEMBERS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -75,11 +81,11 @@ pub enum Decision {
 }
 
 /// The best plan for these candidates, ignoring any current plan.
-pub fn best_fit(catalog: &Catalog, candidates: &[Candidate], policy: Policy) -> Option<Plan> {
+pub fn best_fit(catalog: &Catalog, candidates: &[Candidate], policy: &Policy) -> Option<Plan> {
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
 
-    catalog.ranked().iter().find_map(|model| fit_model(model, &sorted, policy))
+    catalog.ranked().iter().find_map(|model| fit_model(model, &sorted, policy.max_members))
 }
 
 /// Decide whether to keep `current` or move to a new plan.
@@ -88,7 +94,7 @@ pub fn decide(
     candidates: &[Candidate],
     current: Option<&Plan>,
     upgrade_allowed: bool,
-    policy: Policy,
+    policy: &Policy,
 ) -> Decision {
     let best = best_fit(catalog, candidates, policy);
 
@@ -114,11 +120,11 @@ pub fn decide(
     }
 }
 
-fn fit_model(model: &ModelSpec, sorted: &[&Candidate], policy: Policy) -> Option<Plan> {
+fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize) -> Option<Plan> {
     let footprint = model.footprint_bytes();
     let mut taken = 0usize;
     let mut total: u128 = 0;
-    for c in sorted.iter().take(policy.max_members) {
+    for c in sorted.iter().take(max_members) {
         taken += 1;
         total += c.budget_bytes as u128;
         if total >= footprint as u128 {
@@ -129,7 +135,14 @@ fn fit_model(model: &ModelSpec, sorted: &[&Candidate], policy: Policy) -> Option
         return None;
     }
 
-    let chosen = &sorted[..taken];
+    Some(plan_for(model, &sorted[..taken]))
+}
+
+/// Shares proportional to budget over `chosen`, whose budgets must cover the
+/// footprint. A member that has the model on disk becomes the head.
+fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Plan {
+    let footprint = model.footprint_bytes();
+    let total: u128 = chosen.iter().map(|c| c.budget_bytes as u128).sum();
     let mut members: Vec<Member> = chosen
         .iter()
         .map(|c| Member {
@@ -147,7 +160,117 @@ fn fit_model(model: &ModelSpec, sorted: &[&Candidate], policy: Policy) -> Option
         members.swap(0, i);
     }
 
-    Some(Plan { model_id: model.id.clone(), members })
+    Plan { model_id: model.id.clone(), members }
+}
+
+/// What to do with the clusters of a pool that serves one model many times.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClusterDecision {
+    /// Indexes into `current` that keep serving. Every other one is released.
+    pub keep: Vec<usize>,
+    /// New clusters to form.
+    pub start: Vec<Plan>,
+}
+
+/// Several clusters of one model (the operator's policy, POOL16):
+///
+/// - The model is `policy.fixed_model`, or the strongest one that fits the
+///   lending nodes once.
+/// - Clusters that are still feasible and run that model stay. Nodes that
+///   are not in a cluster are packed into as many new full copies as fit,
+///   each on as few machines as possible. Machines left over wait as spares
+///   until they can form one more copy.
+/// - Once the pool has been stable (`upgrade_allowed`), a cluster on a
+///   lesser model is replaced. If a fresh packing of all nodes yields more
+///   copies than the current layout plus the new ones, everything is
+///   repacked; that is the rebalance a fragmented pool needs.
+pub fn decide_clusters(
+    catalog: &Catalog,
+    candidates: &[Candidate],
+    current: &[&Plan],
+    upgrade_allowed: bool,
+    policy: &Policy,
+) -> ClusterDecision {
+    let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0).collect();
+    sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+
+    let target = match &policy.fixed_model {
+        Some(id) => catalog.get(id),
+        None => catalog
+            .ranked()
+            .iter()
+            .find(|m| fit_model(m, &sorted, policy.max_members).is_some()),
+    };
+    let Some(target) = target else {
+        return ClusterDecision::default();
+    };
+    let target_rank = target.rank;
+
+    let mut keep = Vec::new();
+    for (i, plan) in current.iter().enumerate() {
+        if !still_feasible(plan, candidates) {
+            continue;
+        }
+        let rank = catalog.get(&plan.model_id).map_or(0, |m| m.rank);
+        let same = plan.model_id == target.id;
+        // A different model is replaced only once the pool is stable, and
+        // only by a stronger target or by the operator's fixed choice.
+        if same || !upgrade_allowed || (policy.fixed_model.is_none() && rank >= target_rank) {
+            keep.push(i);
+        }
+    }
+
+    let used: std::collections::HashSet<&str> =
+        keep.iter().flat_map(|&i| current[i].members.iter().map(|m| m.node_id.as_str())).collect();
+    let free: Vec<&Candidate> = sorted.iter().copied().filter(|c| !used.contains(c.node_id.as_str())).collect();
+    let start = pack(target, free, policy.max_members);
+
+    if upgrade_allowed {
+        let fresh = pack(target, sorted.clone(), policy.max_members);
+        let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
+        if fresh.len() > serving_target + start.len() {
+            return ClusterDecision { keep: vec![], start: fresh };
+        }
+    }
+    ClusterDecision { keep, start }
+}
+
+/// As many full copies of `model` as fit in `free` (sorted largest budget
+/// first), each on few machines: a machine that holds it alone takes it
+/// alone, the smallest such machine first; otherwise the largest machine
+/// starts a copy and the smallest machine that covers what is left closes
+/// it.
+fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize) -> Vec<Plan> {
+    let footprint = model.footprint_bytes();
+    let mut plans = Vec::new();
+    loop {
+        if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= footprint) {
+            let c = free.remove(i);
+            plans.push(plan_for(model, &[c]));
+            continue;
+        }
+        let left: u128 = free.iter().map(|c| c.budget_bytes as u128).sum();
+        if free.is_empty() || left < footprint as u128 {
+            return plans;
+        }
+        let mut chosen = vec![free.remove(0)];
+        let mut need = footprint - chosen[0].budget_bytes;
+        while need > 0 && chosen.len() < max_members && !free.is_empty() {
+            if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= need) {
+                chosen.push(free.remove(i));
+                need = 0;
+            } else {
+                let c = free.remove(0);
+                need -= c.budget_bytes;
+                chosen.push(c);
+            }
+        }
+        if need > 0 {
+            return plans;
+        }
+        chosen.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+        plans.push(plan_for(model, &chosen));
+    }
 }
 
 fn still_feasible(plan: &Plan, candidates: &[Candidate]) -> bool {
@@ -201,7 +324,7 @@ mod tests {
     fn member_with_cached_model_becomes_head() {
         let mut b = node("b", 20);
         b.cached_models = vec!["mid".into()];
-        let plan = best_fit(&catalog(), &[node("a", 30), b], Policy::default()).unwrap();
+        let plan = best_fit(&catalog(), &[node("a", 30), b], &Policy::new(DEFAULT_MAX_MEMBERS, None)).unwrap();
         assert_eq!(plan.head(), "b");
         let b_share = plan.members.iter().find(|m| m.node_id == "b").unwrap().share_bytes;
         assert_eq!(b_share, 16 * GIB);
@@ -209,7 +332,7 @@ mod tests {
 
     #[test]
     fn picks_strongest_model_that_fits() {
-        let plan = best_fit(&catalog(), &[node("a", 23), node("b", 23)], Policy::default()).unwrap();
+        let plan = best_fit(&catalog(), &[node("a", 23), node("b", 23)], &Policy::new(DEFAULT_MAX_MEMBERS, None)).unwrap();
         assert_eq!(plan.model_id, "mid");
         assert_eq!(plan.members.len(), 2);
     }
@@ -218,7 +341,7 @@ mod tests {
     fn uses_fewest_nodes_largest_first() {
         // 40 GiB fits on c + a; b and d stay out of the route.
         let nodes = [node("a", 20), node("b", 4), node("c", 30), node("d", 10)];
-        let plan = best_fit(&catalog(), &nodes, Policy::default()).unwrap();
+        let plan = best_fit(&catalog(), &nodes, &Policy::new(DEFAULT_MAX_MEMBERS, None)).unwrap();
         assert_eq!(plan.model_id, "mid");
         let ids: Vec<&str> = plan.members.iter().map(|m| m.node_id.as_str()).collect();
         assert_eq!(ids, ["c", "a"]);
@@ -228,7 +351,7 @@ mod tests {
     #[test]
     fn shares_are_proportional_sum_to_footprint_and_respect_budgets() {
         let nodes = [node("a", 30), node("b", 20)];
-        let plan = best_fit(&catalog(), &nodes, Policy::default()).unwrap();
+        let plan = best_fit(&catalog(), &nodes, &Policy::new(DEFAULT_MAX_MEMBERS, None)).unwrap();
         let total: u64 = plan.members.iter().map(|m| m.share_bytes).sum();
         assert_eq!(total, 40 * GIB);
         for m in &plan.members {
@@ -241,16 +364,16 @@ mod tests {
     #[test]
     fn nothing_fits_is_idle() {
         assert_eq!(
-            decide(&catalog(), &[node("a", 4)], None, true, Policy::default()),
+            decide(&catalog(), &[node("a", 4)], None, true, &Policy::new(DEFAULT_MAX_MEMBERS, None)),
             Decision::Idle
         );
-        assert_eq!(best_fit(&catalog(), &[], Policy::default()), None);
+        assert_eq!(best_fit(&catalog(), &[], &Policy::new(DEFAULT_MAX_MEMBERS, None)), None);
     }
 
     #[test]
     fn max_members_caps_the_route() {
         let nodes: Vec<Candidate> = (0..10).map(|i| node(&format!("n{i}"), 10)).collect();
-        let plan = best_fit(&catalog(), &nodes, Policy { max_members: 3 }).unwrap();
+        let plan = best_fit(&catalog(), &nodes, &Policy::new(3, None)).unwrap();
         assert_eq!(plan.model_id, "small");
         assert!(plan.members.len() <= 3);
     }
@@ -258,17 +381,17 @@ mod tests {
     #[test]
     fn keeps_current_plan_when_new_nodes_join() {
         let first = [node("a", 23)];
-        let Decision::Switch(plan) = decide(&catalog(), &first, None, true, Policy::default()) else {
+        let Decision::Switch(plan) = decide(&catalog(), &first, None, true, &Policy::new(DEFAULT_MAX_MEMBERS, None)) else {
             panic!("expected a plan");
         };
         assert_eq!(plan.model_id, "small");
 
         // A second node makes "mid" possible, but the pool is not yet stable.
         let grown = [node("a", 23), node("b", 23)];
-        assert_eq!(decide(&catalog(), &grown, Some(&plan), false, Policy::default()), Decision::Keep);
+        assert_eq!(decide(&catalog(), &grown, Some(&plan), false, &Policy::new(DEFAULT_MAX_MEMBERS, None)), Decision::Keep);
 
         // Once stable, upgrade.
-        match decide(&catalog(), &grown, Some(&plan), true, Policy::default()) {
+        match decide(&catalog(), &grown, Some(&plan), true, &Policy::new(DEFAULT_MAX_MEMBERS, None)) {
             Decision::Switch(p) => assert_eq!(p.model_id, "mid"),
             other => panic!("expected upgrade, got {other:?}"),
         }
@@ -277,13 +400,13 @@ mod tests {
     #[test]
     fn member_leaving_forces_replan_even_without_stability() {
         let grown = [node("a", 23), node("b", 23)];
-        let Decision::Switch(plan) = decide(&catalog(), &grown, None, true, Policy::default()) else {
+        let Decision::Switch(plan) = decide(&catalog(), &grown, None, true, &Policy::new(DEFAULT_MAX_MEMBERS, None)) else {
             panic!("expected a plan");
         };
         assert_eq!(plan.model_id, "mid");
 
         let shrunk = [node("a", 23)];
-        match decide(&catalog(), &shrunk, Some(&plan), false, Policy::default()) {
+        match decide(&catalog(), &shrunk, Some(&plan), false, &Policy::new(DEFAULT_MAX_MEMBERS, None)) {
             Decision::Switch(p) => assert_eq!(p.model_id, "small"),
             other => panic!("expected downgrade, got {other:?}"),
         }
@@ -292,13 +415,102 @@ mod tests {
     #[test]
     fn budget_shrinking_below_share_forces_replan() {
         let nodes = [node("a", 23), node("b", 23)];
-        let Decision::Switch(plan) = decide(&catalog(), &nodes, None, true, Policy::default()) else {
+        let Decision::Switch(plan) = decide(&catalog(), &nodes, None, true, &Policy::new(DEFAULT_MAX_MEMBERS, None)) else {
             panic!("expected a plan");
         };
         let lowered = [node("a", 23), node("b", 5)];
         assert!(matches!(
-            decide(&catalog(), &lowered, Some(&plan), false, Policy::default()),
+            decide(&catalog(), &lowered, Some(&plan), false, &Policy::new(DEFAULT_MAX_MEMBERS, None)),
             Decision::Switch(_)
         ));
+    }
+
+    fn fixed(id: &str) -> Policy {
+        Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into()))
+    }
+
+    fn ids(p: &Plan) -> Vec<&str> {
+        p.members.iter().map(|m| m.node_id.as_str()).collect()
+    }
+
+    #[test]
+    fn one_copy_then_spares_then_a_second_copy() {
+        // "mid" needs 40 GiB.
+        let two = [node("a", 23), node("b", 23)];
+        let d = decide_clusters(&catalog(), &two, &[], true, &fixed("mid"));
+        assert_eq!(d.start.len(), 1);
+        let first = d.start[0].clone();
+
+        // A third machine cannot form a second copy: it waits.
+        let three = [node("a", 23), node("b", 23), node("c", 23)];
+        let d = decide_clusters(&catalog(), &three, &[&first], false, &fixed("mid"));
+        assert_eq!(d, ClusterDecision { keep: vec![0], start: vec![] });
+
+        // A fourth one makes the second copy; the first cluster is untouched.
+        let four = [node("a", 23), node("b", 23), node("c", 23), node("d", 23)];
+        let d = decide_clusters(&catalog(), &four, &[&first], false, &fixed("mid"));
+        assert_eq!(d.keep, vec![0]);
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(ids(&d.start[0]), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_machine_that_holds_the_model_alone_serves_alone() {
+        let nodes = [node("big", 45), node("x", 23), node("y", 23)];
+        let d = decide_clusters(&catalog(), &nodes, &[], true, &fixed("mid"));
+        assert_eq!(d.start.len(), 2);
+        assert_eq!(ids(&d.start[0]), ["big"]);
+        assert_eq!(ids(&d.start[1]), ["x", "y"]);
+    }
+
+    #[test]
+    fn closing_node_is_the_smallest_that_covers_the_rest() {
+        // 30 + 12 covers 40; the 20 stays free for later.
+        let nodes = [node("a", 30), node("b", 20), node("c", 12)];
+        let d = decide_clusters(&catalog(), &nodes, &[], true, &fixed("mid"));
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(ids(&d.start[0]), ["a", "c"]);
+    }
+
+    #[test]
+    fn losing_a_member_releases_only_that_cluster() {
+        let four = [node("a", 23), node("b", 23), node("c", 23), node("d", 23)];
+        let d = decide_clusters(&catalog(), &four, &[], true, &fixed("mid"));
+        assert_eq!(d.start.len(), 2);
+        let (p0, p1) = (d.start[0].clone(), d.start[1].clone());
+        let gone = p1.members[0].node_id.clone();
+        let rest: Vec<Candidate> = four.iter().filter(|c| c.node_id != gone).cloned().collect();
+        let d = decide_clusters(&catalog(), &rest, &[&p0, &p1], false, &fixed("mid"));
+        assert_eq!(d, ClusterDecision { keep: vec![0], start: vec![] });
+    }
+
+    #[test]
+    fn fragmented_pool_is_repacked_once_stable() {
+        // A layout that wastes the two big machines in one cluster.
+        let nodes = [node("a", 40), node("b", 40), node("c", 20), node("d", 20)];
+        let wasteful = Plan {
+            model_id: "mid".into(),
+            members: vec![
+                Member { node_id: "a".into(), share_bytes: 20 * GIB },
+                Member { node_id: "b".into(), share_bytes: 20 * GIB },
+            ],
+        };
+        // Not stable yet: keep it, and c + d form the second copy.
+        let d = decide_clusters(&catalog(), &nodes, &[&wasteful], false, &fixed("mid"));
+        assert_eq!(d.keep, vec![0]);
+        assert_eq!(d.start.len(), 1);
+        // Stable with only the wasteful layout: a repack gives three copies.
+        let only_ab = decide_clusters(&catalog(), &nodes[..2], &[&wasteful], true, &fixed("mid"));
+        assert!(only_ab.keep.is_empty());
+        assert_eq!(only_ab.start.len(), 2);
+    }
+
+    #[test]
+    fn ladder_without_a_fixed_model_and_nothing_fits() {
+        let d = decide_clusters(&catalog(), &[node("a", 23)], &[], true, &Policy::new(8, None));
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(d.start[0].model_id, "small");
+        let d = decide_clusters(&catalog(), &[node("a", 4)], &[], true, &fixed("mid"));
+        assert_eq!(d, ClusterDecision::default());
     }
 }

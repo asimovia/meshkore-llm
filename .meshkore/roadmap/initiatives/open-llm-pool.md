@@ -359,10 +359,10 @@ Starting points, to be tested and not yet decided:
 | POOL13 | client | Load worker weights from the local GGUF instead of the relay; R2 mirror | done (~90% of the share local; small tensors still relayed) |
 | POOL14 | client | Desktop app and installers for macOS and Windows | in_progress |
 | POOL15 | pool-hub | Refuse nodes on another llama.cpp build | todo |
-| POOL16 | coordinator | Several clusters of the fixed model; split when one can hold two copies | todo |
+| POOL16 | coordinator | Several clusters of the fixed model; split when one can hold two copies | done |
 | POOL17 | pool-hub | Try-it page, FAQ, CORS for meshkore.com, MeshKore LLM branding | done |
 | POOL18 | inference | Two machines over the internet, path labeled (direct or relay) | todo |
-| POOL19 | coordinator | Fast fail: per-node health, short reconnect timeout | todo |
+| POOL19 | coordinator | Fast fail: per-node health, short reconnect timeout | in_progress (10 s ping, 30 s idle) |
 | POOL20 | client | Direct node-to-node links (iroh QUIC), hub as fallback relay | todo |
 | POOL21 | coordinator | Latency-budget planner for the number of stages | todo |
 | POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | todo |
