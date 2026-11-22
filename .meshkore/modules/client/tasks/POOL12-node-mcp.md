@@ -1,13 +1,13 @@
 ---
 id: POOL12
 title: "MCP server in the node for autonomous agents"
-status: todo
+status: backlog
 priority: medium
 owner: code-agent
 category: client
 initiative: open-llm-pool
 created: 2026-11-21
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [pool, mcp, agents]
 depends_on: [POOL11]
 blocks: []

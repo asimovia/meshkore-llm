@@ -1,13 +1,13 @@
 ---
 id: POOL7
 title: "Qwen3.8-27B catalog entry with verified hashes"
-status: todo
+status: backlog
 priority: medium
 owner: code-agent
 category: shared
 initiative: open-llm-pool
 created: 2026-11-20
-updated: 2026-11-20
+updated: 2026-11-22
 tags: [pool, catalog]
 depends_on: [POOL1]
 blocks: []

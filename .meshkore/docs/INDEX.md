@@ -19,3 +19,4 @@ status: active
 | [../context/overview.md](../context/overview.md) | Invariants loaded into agent briefings |
 | [product/overview.md](product/overview.md) | What Hyverk is |
 | [ops/legacy-rjj.md](ops/legacy-rjj.md) | Encrypted `_rjj` archive note |
+| [handoff/2026-11-22.md](handoff/2026-11-22.md) | Handoff to the MeshKore LLM agent: live state, deploy, open work |

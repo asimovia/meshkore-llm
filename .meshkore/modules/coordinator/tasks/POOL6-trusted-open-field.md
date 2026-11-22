@@ -1,13 +1,13 @@
 ---
 id: POOL6
 title: "`pool` field (`trusted`, `open`) on routes"
-status: todo
+status: backlog
 priority: medium
 owner: code-agent
 category: coordinator
 initiative: open-llm-pool
 created: 2026-11-20
-updated: 2026-11-20
+updated: 2026-11-22
 tags: [pool, privacy]
 depends_on: [POOL2]
 blocks: []

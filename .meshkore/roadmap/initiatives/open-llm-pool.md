@@ -1,8 +1,8 @@
 ---
 title: "Open LLM pool at llm.meshkore.com"
 slug: open-llm-pool
-status: in_progress
-owner: hyverk-lead
+status: active
+owner: meshkore-llm agent
 created: 2026-11-20
 updated: 2026-11-22
 modules: [coordinator, pool-hub, client, shared, inference]
@@ -348,22 +348,22 @@ Starting points, to be tested and not yet decided:
 | POOL2 | coordinator | Pool hub with signed sessions, generations and routes | done |
 | POOL3 | client | Node pool mode: budget, engine supervisor, model store | done |
 | POOL4 | client | Local OpenAI-compatible endpoint on loopback | done |
-| POOL5 | inference | Two Macs over the LAN, then the RTX 4060 | todo |
-| POOL6 | coordinator | `pool` field (`trusted`, `open`) on routes | todo |
-| POOL7 | shared | Qwen3.8-27B catalog entry with verified hashes | todo |
-| POOL8 | coordinator | Credit ledger and anti-cheat design (deferred to P4) | deferred |
+| POOL5 | inference | Two Macs over the LAN, then the RTX 4060 | backlog (LAN variant; superseded for now by POOL18) |
+| POOL6 | coordinator | `pool` field (`trusted`, `open`) on routes | backlog |
+| POOL7 | shared | Qwen3.8-27B catalog entry with verified hashes | backlog (pool is fixed on qwen3.6-27b-q8) |
+| POOL8 | coordinator | Credit ledger and anti-cheat design (deferred to P4) | backlog (credits, P4) |
 | POOL9 | pool-hub | Pool over the internet: hub relay links, engines on loopback | done |
 | POOL10 | pool-hub | Public site: live dashboard and Markdown docs for agents | done |
-| POOL11 | pool-hub | Hub on Fly at llm.meshkore.com | done (tenant of agents-host, v37) |
-| POOL12 | client | MCP server in the node for autonomous agents | todo |
+| POOL11 | pool-hub | Hub on Fly at llm.meshkore.com | done (tenant of agents-host, v42) |
+| POOL12 | client | MCP server in the node for autonomous agents | backlog |
 | POOL13 | client | Load worker weights from the local GGUF instead of the relay; R2 mirror | done (~90% of the share local; small tensors still relayed) |
-| POOL14 | client | Desktop app and installers for macOS and Windows | in_progress |
-| POOL15 | pool-hub | Refuse nodes on another llama.cpp build | todo |
+| POOL14 | client | Desktop app and installers for macOS and Windows | blocked (macOS 0.1.1 dmg unsigned; needs Developer ID cert from the operator; Windows installer not built) |
+| POOL15 | pool-hub | Refuse nodes on another llama.cpp build | backlog |
 | POOL16 | coordinator | Several clusters of the fixed model; split when one can hold two copies | done |
 | POOL17 | pool-hub | Try-it page, FAQ, CORS for meshkore.com, MeshKore LLM branding | done |
-| POOL18 | inference | Two machines over the internet, path labeled (direct or relay) | todo |
-| POOL19 | coordinator | Fast fail: per-node health, short reconnect timeout | in_progress (10 s ping, 30 s idle) |
+| POOL18 | inference | Two machines over the internet, path labeled (direct or relay) | blocked (only one Mac lends; second Mac must lend with app 0.1.1) |
+| POOL19 | coordinator | Fast fail: per-node health, short reconnect timeout | active (10 s ping, 30 s idle; per-node health cooldown left) |
 | POOL20 | client | Direct node-to-node links (iroh QUIC), hub as fallback relay | done (local; WAN to measure) |
-| POOL21 | coordinator | Latency-budget planner for the number of stages | todo |
-| POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | todo |
-| POOL23 | client | Workers download only their layer range (HTTP ranges from R2) | todo |
+| POOL21 | coordinator | Latency-budget planner for the number of stages | backlog |
+| POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | blocked (waits for POOL18 numbers) |
+| POOL23 | client | Workers download only their layer range (HTTP ranges from R2) | backlog |

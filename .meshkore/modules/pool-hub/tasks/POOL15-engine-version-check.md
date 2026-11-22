@@ -1,13 +1,13 @@
 ---
 id: POOL15
 title: "Refuse nodes on another llama.cpp build"
-status: todo
+status: backlog
 priority: high
 owner: code-agent
 category: pool-hub
 initiative: open-llm-pool
 created: 2026-11-21
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [pool, llama.cpp, compatibility]
 depends_on: []
 blocks: []

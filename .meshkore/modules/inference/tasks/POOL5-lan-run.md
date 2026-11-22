@@ -1,13 +1,13 @@
 ---
 id: POOL5
 title: "Two Macs over the LAN, then the RTX 4060"
-status: todo
+status: backlog
 priority: high
 owner: code-agent
 category: inference
 initiative: open-llm-pool
 created: 2026-11-20
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [pool, measurement]
 depends_on: [POOL2, POOL3]
 blocks: []
