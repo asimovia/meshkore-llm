@@ -55,7 +55,9 @@ These decide every trade-off in this initiative, in this order.
 8. **Open source.** Everything needed to run a node, a coordinator or the
    control plane is in this repository.
 
-## Where we stand (2026-11-22)
+## Current state (2026-11-22)
+
+Cold start: read the [handoff](../../docs/handoff/2026-11-22.md) first.
 
 Live:
 
@@ -102,55 +104,17 @@ Not yet proven:
    - in-app updates.
 5. **POOL21**: latency-budget planner.
 6. **POOL23**: workers download only their layer range.
-7. **End-to-end encrypted request path** from consumer to head, authorized
-   by the hub. Not a task file yet.
+7. **POOL24**: end-to-end encrypted request path from consumer to head,
+   authorized by the hub.
 8. **POOL8**: credits, contribute to earn.
 9. **POOL6, POOL12, POOL15.**
 10. **Windows box (RTX 4060)** joins after the two Macs work.
 11. **Rename** the remaining "Hyverk" names. The list is in the
     [handoff](../../docs/handoff/2026-11-22.md).
 
-## History of the current state (2026-11-21)
-
-
-Pool mode (phase 1) runs next to the legacy path:
-
-- `shared/pool` holds the model catalog, the placement rules (strongest
-  model that fits, fewest machines, budget-sized layer shares, hysteresis
-  before upgrades), Ed25519 node identity with signed requests, and the wire
-  protocol (v2).
-- `server/pool-hub` is the pool hub, its own crate and binary
-  (`hyverk-pool-hub`): signed node sessions, generations that start workers
-  first and the head last, a cooldown for nodes that fail, a signed route
-  endpoint, relay links between nodes, public stats with SSE, and the site
-  (dashboard, `llms.txt`, Markdown docs). The coordinator mounts the same
-  routes for local runs.
-- `hyverk-node` with `[node.pool] enabled = true` measures its budget,
-  supervises `llama-server` and `ggml-rpc-server` at low priority, finds or
-  downloads the GGUF with sha256 checks, and serves the OpenAI-compatible
-  endpoint on `127.0.0.1`. Lending can be paused and the budget changed at
-  runtime without a restart. Engines listen on loopback only; traffic
-  between nodes goes through signed hub links, so members can sit on
-  different networks behind NAT (POOL9).
-- Measured on one M5 Pro, Qwen3.6-35B-A3B Q4_K_M split over two nodes: 49
-  to 52 tok/s direct, 40 to 41 tok/s through the relay. These runs share one
-  GPU and have no network latency; a real WAN adds the round trip to the hub
-  on every RPC call of every token, so expect less. See the Measured section
-  of [model tiers](../../docs/architecture/model-tiers.md). Runbook:
-  `scripts/POOL.md`; public docs in `server/pool-hub/site/docs/`.
-
-Legacy path, still in the tree:
-
-- The coordinator and `hyverk-node` split layers of Qwen2.5-Coder-7B (28
-  layers, hard-coded) evenly across nodes. The split ignores memory and speed
-  of each node.
-- Each hidden state hop goes node to coordinator to node, so the coordinator
-  is in the per-token path.
-- The Python stage server (`inference/node_forward.py`) only knows the Qwen2
-  architecture. Every candidate model in the tier table is a different
-  architecture (hybrid attention or mixture of experts).
-- Cluster membership logic (join, drain, generation switch) has unit tests.
-  No measured multi-machine run with a large model exists yet.
+Legacy path, frozen: the old coordinator, the even split of
+Qwen2.5-Coder-7B and the Python stage server are still in the tree, unused
+by the pool.
 
 ## Starting pool
 
@@ -180,7 +144,8 @@ user's program --> 127.0.0.1:17080 (node app on the user's computer)
           llama-server            ggml-rpc-server           ggml-rpc-server
           (loopback)              (loopback)                (loopback)
 
-  every link: node --TLS WebSocket--> hub <--TLS WebSocket-- node
+  RPC links: direct iroh QUIC between nodes (POOL20) when hole punching works;
+  otherwise node --TLS WebSocket--> hub <--TLS WebSocket-- node
 ```
 
 This replaces the 2026-11-20 sketch (Cloudflare Worker control plane plus a
@@ -199,7 +164,8 @@ Fly coordinator, direct node-to-node data plane). Reasons are in Decisions.
   earned anything.
 - **One provider: Fly.** The hub holds a WebSocket per node and the plan in
   memory, relays links, and serves the site, all from one Rust binary on one
-  machine. Cloudflare only keeps the DNS record of meshkore.com.
+  machine (a tenant of `meshkore-agents-host`). Cloudflare keeps the DNS
+  of meshkore.com and, since 2026-11-22, the R2 model mirror.
 - **No accounts.** The node identity key is the only credential, created on
   first run. Docs are Markdown on the site so an agent can join without a
   human filling in anything.
@@ -297,11 +263,10 @@ enough, each with its own replicas. Tools and MCP in the node app.
 | DNS for `llm.meshkore.com` | Cloudflare zone of meshkore.com, DNS only | The zone already lives there |
 | Credit ledger | Not built (P4) | See Trust and credits |
 
-The relay puts the hub in the per-token path, which the 2026-11-20 plan
-wanted to avoid. It is the price of NAT traversal and of never exposing an
-engine. `transport = "direct"` remains for machines on one trusted LAN, and
-an own stage engine with authenticated peer links (P3) can take the hub back
-out of the path.
+Since POOL20 the head reaches each worker over a direct iroh QUIC link
+when the two can see each other, so the hub leaves the per-token path. The
+hub relay stays as the fallback where hole punching fails. Engines still
+listen on loopback only.
 
 ## Security
 
@@ -425,3 +390,4 @@ Short records in `context/decisions/`.
 | POOL21 | coordinator | Latency-budget planner for the number of stages | backlog |
 | POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | blocked (waits for POOL18 numbers) |
 | POOL23 | client | Workers download only their layer range (HTTP ranges from R2) | backlog |
+| POOL24 | client | End-to-end encrypted request path from consumer to head | backlog |
