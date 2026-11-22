@@ -50,6 +50,17 @@ pub fn router() -> Router<AppState> {
         .route("/pool/v1/status", get(status))
         .route("/pool/v1/stats", get(stats))
         .route("/pool/v1/events", get(events))
+        .route("/pool/v1/try", post(crate::demo::try_it))
+}
+
+/// The public counters may be read from the MeshKore site.
+const CORS_ORIGINS: &[&str] = &["https://meshkore.com", "https://www.meshkore.com"];
+
+fn cors(headers: &HeaderMap, resp: &mut Response) {
+    if let Some(origin) = headers.get("origin").filter(|o| CORS_ORIGINS.iter().any(|a| o.as_bytes() == a.as_bytes())) {
+        resp.headers_mut().insert("access-control-allow-origin", origin.clone());
+        resp.headers_mut().insert("vary", "origin".parse().unwrap());
+    }
 }
 
 /// Header that carries the real client address when the hub runs behind a
@@ -75,13 +86,18 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-async fn status(State(s): State<AppState>) -> impl IntoResponse {
-    Json(s.hub.status())
+async fn status(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let mut resp = Json(s.hub.status()).into_response();
+    cors(&headers, &mut resp);
+    resp
 }
 
-async fn stats(State(s): State<AppState>) -> Response {
+async fn stats(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let body = s.feed.borrow().clone();
-    ([("content-type", "application/json"), ("cache-control", "no-store")], body.to_string()).into_response()
+    let mut resp =
+        ([("content-type", "application/json"), ("cache-control", "no-store")], body.to_string()).into_response();
+    cors(&headers, &mut resp);
+    resp
 }
 
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

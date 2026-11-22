@@ -1987,6 +1987,9 @@ version = "0.1.0"
 dependencies = [
  "axum 0.8.8",
  "futures-util",
+ "http-body-util",
+ "hyper 1.9.0",
+ "hyper-util",
  "hyverk-pool",
  "reqwest 0.12.28",
  "serde",

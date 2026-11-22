@@ -236,6 +236,28 @@ impl Drop for LinkGuard {
     }
 }
 
+/// Opener id of the hub's own links (the try-it page). Node ids are hex
+/// public keys, so this can never collide with one.
+pub const DEMO_OPENER: &str = "hub-demo";
+
+/// The cluster that answered a try-it request, summed over its machines.
+#[derive(Debug, Clone, Serialize)]
+pub struct DemoCluster {
+    pub generation: u64,
+    pub head: String,
+    pub model_id: String,
+    pub model_name: String,
+    pub params_total_b: f32,
+    pub params_active_b: f32,
+    pub context: u32,
+    pub machines: usize,
+    pub weights_bytes: u64,
+    pub footprint_bytes: u64,
+    pub lent_bytes: u64,
+    pub ram_bytes: u64,
+    pub accelerators: Vec<&'static str>,
+}
+
 /// Public dashboard payload. Node ids are shortened and no address leaves
 /// the hub.
 #[derive(Debug, Clone, Serialize)]
@@ -555,6 +577,53 @@ impl PoolHub {
         }
         traffic.links_active += 1;
         Ok((stream, LinkGuard { hub: self.clone(), from: from.to_string(), purpose }))
+    }
+
+    /// Open an API link from the hub itself to the current head, for the
+    /// public try-it page. The head serves it like any member's link; the
+    /// opener id is [`DEMO_OPENER`], which is never a node.
+    pub fn open_demo_link(self: &Arc<Self>) -> Result<(String, String, LinkGuard, DemoCluster), LinkError> {
+        let mut inner = self.inner.lock().unwrap();
+        let Inner { nodes, current, traffic, .. } = &mut *inner;
+        let g = current.as_ref().filter(|g| g.serving).ok_or(LinkError::NotServing)?;
+        let head = g.plan.head().to_string();
+        let members: Vec<&NodeEntry> = g.plan.members.iter().filter_map(|m| nodes.get(&m.node_id)).collect();
+        let mut accelerators: Vec<&'static str> = members
+            .iter()
+            .map(|n| match n.hello.host.accelerator {
+                Accelerator::AppleUnified => "apple",
+                Accelerator::Cuda { .. } => "cuda",
+                Accelerator::None => "cpu",
+            })
+            .collect();
+        accelerators.sort_unstable();
+        accelerators.dedup();
+        let cluster = DemoCluster {
+            generation: g.id,
+            head: short(&head).to_string(),
+            model_id: g.model.id.clone(),
+            model_name: g.model.name.clone(),
+            params_total_b: g.model.params_total_b,
+            params_active_b: g.model.params_active_b,
+            context: g.model.context,
+            machines: g.plan.members.len(),
+            weights_bytes: g.model.weights_bytes(),
+            footprint_bytes: g.model.footprint_bytes(),
+            lent_bytes: members.iter().map(|n| n.budget_bytes).sum(),
+            ram_bytes: members.iter().map(|n| n.hello.host.total_ram_bytes).sum(),
+            accelerators,
+        };
+        let stream = identity::random_nonce();
+        let offer = ToNode::Link(LinkOffer {
+            stream: stream.clone(),
+            from: DEMO_OPENER.to_string(),
+            purpose: LinkPurpose::Api,
+            generation: g.id,
+        });
+        nodes.get(&head).ok_or(LinkError::TargetGone)?.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        traffic.links_active += 1;
+        let guard = LinkGuard { hub: self.clone(), from: DEMO_OPENER.to_string(), purpose: LinkPurpose::Api };
+        Ok((stream, head, guard, cluster))
     }
 
     /// Whether `node_id` has a live session.

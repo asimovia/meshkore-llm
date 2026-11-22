@@ -9,6 +9,7 @@
 //! nothing else.
 
 pub mod api;
+pub mod demo;
 pub mod hub;
 pub mod relay;
 pub mod site;

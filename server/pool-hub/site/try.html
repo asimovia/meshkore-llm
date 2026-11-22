@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Try it · MeshKore LLM</title>
+<meta name="description" content="Ask the MeshKore collaborative LLM one question and see which cluster answered, with which model, on how many machines.">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <h1>MeshKore LLM</h1>
+  </div>
+  <nav>
+    <a href="/">Cluster</a>
+    <a href="/try" aria-current="page">Try it</a>
+    <a href="/docs/join.md">Join</a>
+    <a href="/docs/use.md">Use</a>
+    <a href="/docs/faq.md">FAQ</a>
+    <a href="/docs/index.md">Docs</a>
+    <a href="/llms.txt">llms.txt</a>
+  </nav>
+</header>
+
+<main>
+  <section class="try">
+    <p class="label">Demonstration</p>
+    <h2>Ask the pool one question</h2>
+    <p class="muted">A live test of the machines that are lending right now. It is not a service: a few questions per hour, short answers, one at a time.
+      Nothing is stored. To use the model for real, <a href="/docs/join.md">run a node</a> and call it on your own machine.</p>
+    <form id="try-form">
+      <textarea id="prompt" maxlength="2000" rows="4" placeholder="Summarize in two lines why sharing idle GPU memory makes sense." required></textarea>
+      <div class="try-actions">
+        <span id="count" class="muted">0 / 2000</span>
+        <button id="send" type="submit">Ask</button>
+      </div>
+    </form>
+    <p id="try-error" class="error hidden"></p>
+  </section>
+
+  <section class="results hidden" id="results">
+    <article class="answer">
+      <p class="label">Answer</p>
+      <div id="answer"></div>
+    </article>
+    <article class="summary">
+      <p class="label">What just happened</p>
+      <dl id="summary"></dl>
+    </article>
+  </section>
+</main>
+
+<footer>
+  <span class="muted">Answers come from an open-weights model served by volunteers' machines. Do not send private data.</span>
+  <a href="https://github.com/asimovia/meshkore-llm">Source</a>
+</footer>
+<script src="/try.js" defer></script>
+</body>
+</html>
