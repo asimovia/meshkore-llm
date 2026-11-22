@@ -67,6 +67,8 @@ pub struct Session {
     /// Serves worker weights from this node's GGUF, for the generation it
     /// was built for (POOL13).
     pub seeder: std::sync::Mutex<Option<(u64, Arc<Seeder>)>>,
+    /// Direct links to cluster mates (POOL20); `None` means hub links only.
+    pub p2p: Option<Arc<super::p2p::P2p>>,
 }
 
 struct Running {
@@ -148,6 +150,7 @@ impl Session {
             lending: settings.lending && self.binaries.is_some(),
             direct,
             cached_models: self.store.cached_models(&self.catalog),
+            peer: self.p2p.as_ref().and_then(|p| p.addr_json()),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -378,7 +381,7 @@ impl Session {
         };
 
         match &a.role {
-            Role::Worker { mem_limit_bytes } => {
+            Role::Worker { mem_limit_bytes, head_peer } => {
                 if *mem_limit_bytes > budget {
                     return Err(format!("share {mem_limit_bytes} B exceeds local budget {budget} B"));
                 }
@@ -418,6 +421,17 @@ impl Session {
                     &logs.join("engine-worker.log"),
                 )
                 .map_err(|e| e.to_string())?;
+                // Direct links from this generation's head only.
+                if let Some(p2p) = &self.p2p {
+                    let head = head_peer.as_deref().and_then(super::p2p::parse_addr).map(|a| a.id);
+                    let seeder = self.seeder.lock().unwrap().as_ref().filter(|(g, _)| *g == a.generation).map(|(_, s)| s.clone());
+                    p2p.set_gate(head.map(|head| super::p2p::WorkerGate {
+                        generation: a.generation,
+                        head,
+                        rpc_port: self.rpc_port,
+                        seeder,
+                    }));
+                }
                 let addr = format!("{}:{}", url_host(&bind), self.rpc_port);
                 tokio::select! {
                     _ = cancel.cancelled() => { engine.stop().await; Ok(None) }
@@ -427,6 +441,9 @@ impl Session {
                 }
             }
             Role::Head { peers, split_bytes } => {
+                if let Some(p2p) = &self.p2p {
+                    p2p.set_gate(None);
+                }
                 if split_bytes.first().copied().unwrap_or(u64::MAX) > budget {
                     return Err(format!("head share exceeds local budget {budget} B"));
                 }
@@ -444,7 +461,11 @@ impl Session {
                     match &p.direct {
                         Some(addr) if self.direct => rpc.push(addr.clone()),
                         _ => {
-                            let f = Forwarder::bind(self.rt.clone(), p.node_id.clone(), LinkPurpose::Rpc, a.generation)
+                            let direct = self
+                                .p2p
+                                .clone()
+                                .and_then(|p2p| p.peer.as_deref().and_then(super::p2p::parse_addr).map(|addr| (p2p, addr)));
+                            let f = Forwarder::bind(self.rt.clone(), p.node_id.clone(), LinkPurpose::Rpc, a.generation, direct)
                                 .await
                                 .map_err(|e| format!("RPC forwarder: {e}"))?;
                             rpc.push(f.addr.to_string());
