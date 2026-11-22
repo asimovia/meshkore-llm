@@ -363,6 +363,6 @@ Starting points, to be tested and not yet decided:
 | POOL17 | pool-hub | Try-it page, FAQ, CORS for meshkore.com, MeshKore LLM branding | done |
 | POOL18 | inference | Two machines over the internet, path labeled (direct or relay) | todo |
 | POOL19 | coordinator | Fast fail: per-node health, short reconnect timeout | in_progress (10 s ping, 30 s idle) |
-| POOL20 | client | Direct node-to-node links (iroh QUIC), hub as fallback relay | todo |
+| POOL20 | client | Direct node-to-node links (iroh QUIC), hub as fallback relay | done (local; WAN to measure) |
 | POOL21 | coordinator | Latency-budget planner for the number of stages | todo |
 | POOL22 | inference | Decide whether to replace RPC with a stage pipeline, after POOL18 | todo |

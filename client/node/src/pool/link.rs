@@ -172,14 +172,29 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
-    pub async fn bind(rt: Arc<Runtime>, to: String, purpose: LinkPurpose, generation: u64) -> io::Result<Self> {
+    /// With `direct`, each connection first tries a direct link to that
+    /// peer and falls back to the hub link (POOL20).
+    pub async fn bind(
+        rt: Arc<Runtime>,
+        to: String,
+        purpose: LinkPurpose,
+        generation: u64,
+        direct: Option<(Arc<super::p2p::P2p>, iroh::EndpointAddr)>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { break };
-                let (rt, to) = (rt.clone(), to.clone());
+                let (rt, to, direct) = (rt.clone(), to.clone(), direct.clone());
                 tokio::spawn(async move {
+                    let tcp = match direct {
+                        Some((p2p, peer)) => match p2p.carry(tcp, &peer).await {
+                            Ok(()) => return,
+                            Err(tcp) => tcp,
+                        },
+                        None => tcp,
+                    };
                     match dial(&rt, &to, purpose, generation).await {
                         Ok(ws) => splice(tcp, ws).await,
                         Err(e) => debug!(error = %e, purpose = purpose.as_str(), "Link refused"),
