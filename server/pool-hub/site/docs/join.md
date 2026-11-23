@@ -8,8 +8,9 @@ time it runs.
 
 ## The desktop app
 
-Hyverk for macOS (Apple silicon) and Windows (x64) is a menu bar or tray
-app with the node and llama.cpp inside. Install it, open it, and pick
+MeshKore LLM for macOS (Apple silicon) and Windows (x64) is a menu bar or
+tray app with the node and llama.cpp inside. Before 0.1.3 it was called
+Hyverk. Install it, open it, and pick
 "Lend this computer" in its menu. Lending is off until then. The menu also
 sets the share of memory lent (25 to 90%), opens this dashboard, shows the
 node log and switches start at login on or off. Quitting the app stops the
@@ -26,9 +27,22 @@ Downloads:
 - macOS, Apple silicon:
   [meshkore-llm-0.1.2-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.2-macos-arm64.dmg),
   sha256 `e699e2973b8796d16f4a4683a0847640a74b824b1c72ae4c009727eacc7a11e6`.
-  It is not signed yet. Drag the app to Applications, and the first time
-  open it with right click, then Open.
+  It is not signed yet. Drag "MeshKore LLM" to Applications, and the first
+  time open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
+
+Upgrading: open the new copy. From 0.1.3 on, the copy you open stops any
+other running copy of the app (an older "Hyverk" included) and the node
+it started, then starts its own; the login item moves to the new copy.
+An app that is 0.1.2 or older does not do that, so before opening 0.1.3
+the first time, quit the old one from its menu ("Quit Hyverk"), and
+delete the old `Hyverk.app` (it may be in `/Applications` or in
+`~/Applications`).
+
+The app's node log ("Show node log" in the menu) is at
+`~/Library/Logs/com.meshkore.hyverk/node.log` on macOS and
+`%LOCALAPPDATA%\com.meshkore.hyverk\logs\node.log` on Windows. The
+llama.cpp engine logs are in `~/.hyverk/logs/`.
 
 ## Command line
 
@@ -234,9 +248,10 @@ goes through the hub.
 
 ## Troubleshooting
 
-- Logs: the node's stderr (the desktop app keeps it as `node.log`, "Show
-  node log" in its menu), plus `~/.hyverk/logs/engine-head.log` and
-  `engine-worker.log` from llama.cpp.
+- Logs: the node's stderr. The desktop app keeps it as `node.log` in
+  `~/Library/Logs/com.meshkore.hyverk/` on macOS ("Show node log" in its
+  menu). llama.cpp writes `~/.hyverk/logs/engine-head.log` and
+  `engine-worker.log`.
 - `hub speaks protocol N, this node M` in the log: update the node
   (`git pull`, build again) or the app.
 - `rejected: ...`: the hub refused the hello; the reason says why (name

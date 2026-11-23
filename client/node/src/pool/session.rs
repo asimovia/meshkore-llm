@@ -49,6 +49,8 @@ const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// longer.
 const HEAD_START_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A session that lasted this long resets the reconnect backoff.
+const SESSION_HELD: Duration = Duration::from_secs(60);
 const LOOPBACK: &str = "127.0.0.1";
 
 pub struct Session {
@@ -97,9 +99,17 @@ impl Session {
         let me = Arc::new(self);
         let mut backoff = Duration::from_secs(1);
         while !shutdown.is_cancelled() {
-            match me.clone().connect_once(&shutdown).await {
-                Ok(()) => backoff = Duration::from_secs(1),
-                Err(e) => warn!(error = %e, retry_secs = backoff.as_secs(), "Pool session ended"),
+            let started = std::time::Instant::now();
+            let result = me.clone().connect_once(&shutdown).await;
+            // A session that held for a while proves the hub reachable: a
+            // reset after it (a restart of the hub, a proxy cutting the
+            // connection) retries at once instead of waiting out the backoff
+            // that earlier failures built up.
+            if result.is_ok() || started.elapsed() >= SESSION_HELD {
+                backoff = Duration::from_secs(1);
+            }
+            if let Err(e) = result {
+                warn!(error = %e, retry_secs = backoff.as_secs(), held_secs = started.elapsed().as_secs(), "Pool session ended");
             }
             me.rt.view.write().unwrap().connected = false;
             tokio::select! {

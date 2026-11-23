@@ -1,6 +1,6 @@
 name: desktop
 
-# Builds the Hyverk app for macOS (Apple silicon .app and .dmg) and Windows
+# Builds the MeshKore LLM app for macOS (Apple silicon .app and .dmg) and Windows
 # (NSIS setup .exe and .msi). Runs by hand, on a desktop-v* tag, and on
 # pushes to main that touch the app. Builds are unsigned unless the signing
 # secrets below exist in the repository.

@@ -1,4 +1,4 @@
-//! Hyverk menu bar (macOS) and system tray (Windows) app.
+//! MeshKore LLM menu bar (macOS) and system tray (Windows) app.
 //!
 //! It owns one `hyverk-node pool` process, bundled as a sidecar, and talks
 //! to it only through the node's loopback API on 127.0.0.1:17080. When a
@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod status;
+mod takeover;
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -221,7 +222,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, login_on, None::<&str>)?;
     let dashboard = MenuItem::with_id(app, "dashboard", "Open pool dashboard", true, None::<&str>)?;
     let log = MenuItem::with_id(app, "log", "Show node log", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Hyverk", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit MeshKore LLM", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(
         app,
@@ -235,7 +236,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::with_id("hyverk")
         .icon(icon)
         .icon_as_template(cfg!(target_os = "macos"))
-        .tooltip("Hyverk")
+        .tooltip("MeshKore LLM")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(on_menu)
@@ -246,8 +247,25 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    // Before the single-instance lock: another copy holding it would make
+    // this one exit, and the owner opened this one.
+    let stopped = takeover::quit_other_copies();
+    if stopped > 0 {
+        eprintln!("Took over from {stopped} other running cop{}", if stopped == 1 { "y" } else { "ies" });
+    }
+    let stamp = takeover::binary_stamp();
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+        .plugin(tauri_plugin_single_instance::init(move |app, _, _| {
+            // Opened again after the app was replaced in place: restart
+            // into the new build instead of carrying on with the old one.
+            if takeover::binary_changed(stamp) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    stop_node(&app).await;
+                    app.restart();
+                });
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
@@ -255,6 +273,14 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            // The login item names the app and its path: drop the one from
+            // before the rename and point the current one at this copy.
+            let legacy = takeover::remove_legacy_login_item();
+            let auto = app.autolaunch();
+            if legacy || auto.is_enabled().unwrap_or(false) {
+                let _ = auto.disable();
+                let _ = auto.enable();
+            }
             build_tray(app.handle())?;
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -278,7 +304,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("building the Hyverk app")
+        .expect("building the MeshKore LLM app")
         .run(|app, event| {
             // Logout, shutdown or a quit event from the OS: the engines
             // still get their clean stop.

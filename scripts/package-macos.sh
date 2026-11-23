@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Hyverk.app and Hyverk_<version>_aarch64.dmg for Apple silicon.
+# Build "MeshKore LLM.app" and MeshKore-LLM_<version>_aarch64.dmg for Apple silicon.
 #
 #   scripts/package-macos.sh
 #
@@ -84,7 +84,7 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   done
 fi
 
-echo "==> Hyverk.app"
+echo "==> MeshKore LLM.app"
 cd "$TRAY"
 npm ci --no-audit --no-fund
 npx tauri build --target "$TRIPLE" --bundles app
@@ -93,22 +93,23 @@ npx tauri build --target "$TRIPLE" --bundles app
 # machine without a logged-in Finder session or Automation permission.
 echo "==> dmg"
 TRAY_TARGET="$(cargo metadata --format-version 1 --no-deps --manifest-path "$SRC_TAURI/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-APP="$TRAY_TARGET/$TRIPLE/release/bundle/macos/Hyverk.app"
+APP="$TRAY_TARGET/$TRIPLE/release/bundle/macos/MeshKore LLM.app"
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC_TAURI/tauri.conf.json")"
 DIST="$ROOT/dist"
-DMG="$DIST/Hyverk_${VERSION}_aarch64.dmg"
+DMG="$DIST/MeshKore-LLM_${VERSION}_aarch64.dmg"
 STAGE="$(mktemp -d)"
 mkdir -p "$DIST"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
-hdiutil create -quiet -volname Hyverk -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+hdiutil create -quiet -volname "MeshKore LLM" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 rm -rf "$STAGE"
 
 # Endpoint DLP agents that encrypt writes to removable media (Forcepoint,
 # for one) treat disk images as removable and scramble every file in them.
-MNT="$(hdiutil attach -nobrowse -readonly "$DMG" | awk '/\/Volumes\//{print $NF}')"
-if ! file -b "$MNT/Hyverk.app/Contents/MacOS/hyverk" | grep -q Mach-O; then
+MNT="$(mktemp -d)"
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+if ! file -b "$MNT/MeshKore LLM.app/Contents/MacOS/hyverk" | grep -q Mach-O; then
   hdiutil detach -quiet "$MNT"
   echo "The .dmg came out unreadable: something on this machine rewrites files on disk images." >&2
   echo "Build the .dmg on another machine or in CI. The app itself is fine: $APP" >&2
