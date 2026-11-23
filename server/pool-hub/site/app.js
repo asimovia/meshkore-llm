@@ -30,7 +30,7 @@ const fmt = {
   },
 };
 
-const STATE_TEXT = { serving: "serving", forming: "loading", idle: "idle" };
+const STATE_TEXT = { serving: "serving", forming: "loading", idle: "idle", waiting: "waiting for machines" };
 const HW_TEXT = { apple: "Apple GPU", cuda: "NVIDIA GPU", cpu: "CPU" };
 
 function setText(id, text) {
@@ -40,13 +40,17 @@ function setText(id, text) {
 
 function render(s) {
   const t = s.traffic || {};
-  const state = s.state || "idle";
+  const w = s.waiting;
+  const state = w ? "waiting" : s.state || "idle";
 
-  setText("model-name", s.model ? s.model.name : "No model loaded");
+  setText("model-name", s.model ? s.model.name : w ? w.model_name : "No model loaded");
   if (s.model) {
     const m = s.model;
     const active = m.params_active_b && m.params_active_b < m.params_total_b ? `, ${fmt.num(m.params_active_b)}B active` : "";
     setText("model-meta", `${fmt.num(m.params_total_b)}B parameters${active}. ${m.license}. Context ${fmt.compact(m.context)} tokens, ${m.parallel} parallel slots. Generation ${s.generation}.`);
+  } else if (w) {
+    const machines = w.nodes_lending === 1 ? "1 machine" : `${w.nodes_lending} machines`;
+    setText("model-meta", `Waiting for machines. This model needs ${fmt.gib(w.footprint_bytes)} GiB on at least ${w.min_members} machines; ${machines} lend ${fmt.gib(w.lent_bytes)} GiB now.`);
   } else {
     setText("model-meta", "Waiting for enough lent memory to hold a catalog model.");
   }

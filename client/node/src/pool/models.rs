@@ -12,7 +12,14 @@
 //!    single-file models only: llama.cpp finds split parts by file name.
 //!
 //! Downloads resume from a `.part` file with an HTTP range request and hash
-//! the bytes as they arrive.
+//! the bytes as they arrive. A stream that breaks is retried from where it
+//! stopped (a 38 GB download over a home line breaks now and then), and a
+//! download that cannot fit on the disk is refused before it starts.
+//!
+//! Once a model is verified, [`ModelStore::prune`] removes the other model
+//! folders under `<state>/models/`, so the disk holds only what the pool
+//! uses. Files outside that folder (config overrides, Ollama's store) are
+//! never touched.
 
 use hyverk_pool::catalog::{Catalog, ModelFile, ModelSpec};
 use hyverk_pool::GIB;
@@ -52,7 +59,34 @@ pub struct ModelStore {
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const WRITE_BUFFER: usize = 8 * 1024 * 1024;
-const SPACE_MARGIN: u64 = GIB;
+/// Free space kept on top of a download: 2 GiB plus 2% of the file.
+const SPACE_MARGIN: u64 = 2 * GIB;
+/// Attempts per URL while a download keeps breaking mid-stream.
+const ATTEMPTS_PER_URL: u32 = 6;
+
+/// One failed attempt at a URL. `Retry` resumes the same URL; `Next` moves
+/// on to the next source.
+enum Failure {
+    Retry(String),
+    Next(String),
+}
+
+/// What `/status` shows about model storage.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskReport {
+    pub models_dir: String,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// Bytes under each model folder, partial downloads included.
+    pub models: Vec<StoredModel>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredModel {
+    pub id: String,
+    pub bytes: u64,
+    pub partial: bool,
+}
 
 impl ModelStore {
     pub fn new(dir: PathBuf, overrides: HashMap<String, PathBuf>) -> std::io::Result<Self> {
@@ -158,24 +192,39 @@ impl ModelStore {
         let final_path = dir.join(&file.name);
         let part = dir.join(format!("{}.part", file.name));
 
+        // Refuse up front, with a message the owner can act on, instead of
+        // failing every source one by one.
+        let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0).min(file.bytes);
+        check_space(&part, file.bytes - have)?;
+
         let mut last = "no urls in catalog".to_string();
-        for url in &file.urls {
-            match self.fetch(url, file, &part, &mut progress).await {
-                Ok(()) => {
-                    tokio::fs::rename(&part, &final_path).await?;
-                    let meta = std::fs::metadata(&final_path)?;
-                    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-                    self.remember(
-                        final_path.to_string_lossy().to_string(),
-                        VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() },
-                    );
-                    return Ok(final_path);
-                }
-                Err(e) => {
-                    warn!(%url, error = %e, "Model source failed");
-                    last = e;
+        'urls: for url in &file.urls {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match self.fetch(url, file, &part, &mut progress).await {
+                    Ok(()) => break,
+                    Err(Failure::Retry(e)) if attempt < ATTEMPTS_PER_URL => {
+                        let wait = Duration::from_secs(2u64.pow(attempt));
+                        warn!(%url, attempt, error = %e, retry_in_secs = wait.as_secs(), "Download broke; resuming");
+                        tokio::time::sleep(wait).await;
+                    }
+                    Err(Failure::Retry(e)) | Err(Failure::Next(e)) => {
+                        warn!(%url, error = %e, "Model source failed");
+                        last = e;
+                        continue 'urls;
+                    }
                 }
             }
+            tokio::fs::rename(&part, &final_path).await?;
+            let meta = std::fs::metadata(&final_path)?;
+            let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            self.remember(
+                final_path.to_string_lossy().to_string(),
+                VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() },
+            );
+            info!(file = %file.name, "Model file downloaded and verified");
+            return Ok(final_path);
         }
         Err(ModelError::Unavailable { file: file.name.clone(), last })
     }
@@ -188,59 +237,83 @@ impl ModelStore {
         file: &ModelFile,
         part: &Path,
         progress: &mut impl FnMut(u64),
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
+        use Failure::{Next, Retry};
+        let io = |e: std::io::Error| Next(e.to_string());
         let mut have = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
         if have > file.bytes {
             have = 0;
         }
-        check_space(part, file.bytes - have).map_err(|e| e.to_string())?;
+        if have == file.bytes {
+            // A complete part from an earlier run: check it, no request.
+            let digest = hash_file(part).await.map_err(io)?;
+            if digest == file.sha256 {
+                progress(have);
+                return Ok(());
+            }
+            let _ = tokio::fs::remove_file(part).await;
+            have = 0;
+        }
+        check_space(part, file.bytes - have).map_err(|e| Next(e.to_string()))?;
 
         let mut req = self.http.get(url);
         if have > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        let mut resp = req.send().await.map_err(|e| e.to_string())?;
+        let mut resp = req.send().await.map_err(|e| Retry(e.to_string()))?;
         let status = resp.status();
         let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
         if !(status.is_success()) {
-            return Err(format!("HTTP {status}"));
+            let e = format!("HTTP {status}");
+            return Err(if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS { Retry(e) } else { Next(e) });
         }
 
         let mut hasher = Sha256::new();
         let mut out = if resumed && have > 0 {
-            hash_prefix(part, have, &mut hasher).await.map_err(|e| e.to_string())?;
-            tokio::fs::OpenOptions::new().append(true).open(part).await.map_err(|e| e.to_string())?
+            hash_prefix(part, have, &mut hasher).await.map_err(io)?;
+            tokio::fs::OpenOptions::new().append(true).open(part).await.map_err(io)?
         } else {
             have = 0;
-            tokio::fs::File::create(part).await.map_err(|e| e.to_string())?
+            tokio::fs::File::create(part).await.map_err(io)?
         };
         let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, &mut out);
 
         let mut written = have;
         let mut last_report = Instant::now();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => {
+                    // Keep what arrived: the retry resumes after it.
+                    let _ = writer.flush().await;
+                    return Err(Retry(format!("{e} after {written} of {} bytes", file.bytes)));
+                }
+            };
             if written + chunk.len() as u64 > file.bytes {
-                return Err("server sent more bytes than the catalog size".into());
+                drop(writer);
+                let _ = tokio::fs::remove_file(part).await;
+                return Err(Next("server sent more bytes than the catalog size".into()));
             }
             hasher.update(&chunk);
-            writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            writer.write_all(&chunk).await.map_err(io)?;
             written += chunk.len() as u64;
             if last_report.elapsed() >= PROGRESS_EVERY {
                 progress(written);
                 last_report = Instant::now();
             }
         }
-        writer.flush().await.map_err(|e| e.to_string())?;
+        writer.flush().await.map_err(io)?;
         drop(writer);
-        out.sync_all().await.map_err(|e| e.to_string())?;
+        out.sync_all().await.map_err(io)?;
 
         if written != file.bytes {
-            return Err(format!("stream ended at {written} of {} bytes", file.bytes));
+            return Err(Retry(format!("stream ended at {written} of {} bytes", file.bytes)));
         }
         let digest = hex::encode(hasher.finalize());
         if digest != file.sha256 {
             let _ = tokio::fs::remove_file(part).await;
-            return Err("sha256 mismatch; partial file discarded".into());
+            return Err(Next("sha256 mismatch; partial file discarded".into()));
         }
         progress(written);
         Ok(())
@@ -248,6 +321,34 @@ impl ModelStore {
 
     fn model_dir(&self, model: &ModelSpec) -> PathBuf {
         self.dir.join(&model.id)
+    }
+
+    /// Remove every model folder except `keep`'s. Call only once `keep` is
+    /// verified on disk. Returns the folders removed and their bytes.
+    pub fn prune(&self, keep: &str) -> Vec<StoredModel> {
+        let mut removed = Vec::new();
+        for m in stored_models(&self.dir) {
+            if m.id == keep {
+                continue;
+            }
+            let path = self.dir.join(&m.id);
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {
+                    info!(model = %m.id, gib = m.bytes as f64 / GIB as f64, "Removed a model the pool no longer uses");
+                    removed.push(m);
+                }
+                Err(e) => warn!(path = %path.display(), error = %e, "Could not remove an old model"),
+            }
+        }
+        if !removed.is_empty() {
+            let prefix = self.dir.to_string_lossy().to_string();
+            let mut v = self.verified.lock().unwrap();
+            v.retain(|k, _| !removed.iter().any(|m| k.starts_with(&format!("{prefix}/{}/", m.id))));
+            if let Ok(json) = serde_json::to_vec_pretty(&*v) {
+                let _ = std::fs::write(self.dir.join("verified.json"), json);
+            }
+        }
+        removed
     }
 
     fn remember(&self, key: String, entry: VerifiedEntry) {
@@ -285,26 +386,61 @@ async fn hash_prefix(path: &Path, len: u64, hasher: &mut Sha256) -> std::io::Res
     Ok(())
 }
 
-fn check_space(path: &Path, need: u64) -> Result<(), ModelError> {
+/// (available, total) bytes of the disk that holds `dir`.
+fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let dir = path.parent().unwrap_or(path);
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let best = disks
+    disks
         .list()
         .iter()
         .filter(|d| dir.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len());
-    let Some(disk) = best else { return Ok(()) };
-    let need = need + SPACE_MARGIN;
-    if disk.available_space() < need {
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| (d.available_space(), d.total_space()))
+}
+
+fn check_space(path: &Path, need: u64) -> Result<(), ModelError> {
+    let dir = path.parent().unwrap_or(path);
+    let Some((available, _)) = disk_space(dir) else { return Ok(()) };
+    let need = need + SPACE_MARGIN + need / 50;
+    if available < need {
         return Err(ModelError::NoSpace {
             file: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             dir: dir.display().to_string(),
             need_gib: need as f64 / GIB as f64,
-            have_gib: disk.available_space() as f64 / GIB as f64,
+            have_gib: available as f64 / GIB as f64,
         });
     }
     Ok(())
+}
+
+/// Model folders under `dir` and the bytes in each.
+fn stored_models(dir: &Path) -> Vec<StoredModel> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<StoredModel> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| {
+            let files: Vec<_> = std::fs::read_dir(e.path()).into_iter().flatten().filter_map(Result::ok).collect();
+            StoredModel {
+                id: e.file_name().to_string_lossy().to_string(),
+                bytes: files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum(),
+                partial: files.iter().any(|f| f.file_name().to_string_lossy().ends_with(".part")),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Storage state for `/status`.
+pub fn disk_report(dir: &Path) -> DiskReport {
+    let space = disk_space(dir);
+    DiskReport {
+        models_dir: dir.display().to_string(),
+        free_bytes: space.map(|s| s.0),
+        total_bytes: space.map(|s| s.1),
+        models: stored_models(dir),
+    }
 }
 
 #[cfg(test)]
@@ -402,6 +538,99 @@ mod tests {
         let model = spec(&body, vec![bad_url, good_url]);
         let path = store.ensure(&model, |_, _| {}).await.unwrap();
         assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    /// Serves `body`, honouring ranges, but the first response breaks the
+    /// connection after `cut` bytes, as a flaky home line does.
+    async fn serve_breaking(body: Arc<Vec<u8>>, cut: usize) -> String {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Clone)]
+        struct S(Arc<Vec<u8>>, usize, Arc<AtomicBool>);
+        async fn handler(State(S(body, cut, broke)): State<S>, headers: HeaderMap) -> axum::response::Response {
+            let start = headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.trim_end_matches('-').parse::<usize>().ok());
+            let (code, from) = match start {
+                Some(s) => (StatusCode::PARTIAL_CONTENT, s),
+                None => (StatusCode::OK, 0),
+            };
+            if !broke.swap(true, Ordering::SeqCst) {
+                let head = body[from..cut].to_vec();
+                let stream = futures_util::stream::iter(vec![
+                    Ok::<_, std::io::Error>(head),
+                    Err(std::io::Error::other("connection reset")),
+                ]);
+                return (code, axum::body::Body::from_stream(stream)).into_response();
+            }
+            (code, body[from..].to_vec()).into_response()
+        }
+        let app = axum::Router::new()
+            .route("/m", axum::routing::get(handler))
+            .with_state(S(body, cut, Arc::new(AtomicBool::new(false))));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/m")
+    }
+
+    #[tokio::test]
+    async fn broken_stream_resumes_on_the_same_url() {
+        let body: Vec<u8> = (0..400_000u32).map(|i| (i % 97) as u8).collect();
+        // The only source: before 0.1.6 one break here failed the model.
+        let url = serve_breaking(Arc::new(body.clone()), 390_000).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let path = store.ensure(&spec(&body, vec![url]), |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn complete_part_from_an_earlier_run_is_used() {
+        let body = vec![9u8; 10_000];
+        let dir = tempfile::tempdir().unwrap();
+        let mdir = dir.path().join("tiny");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(mdir.join("tiny.gguf.part"), &body).unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        // No URL at all: the finished part is verified and renamed.
+        let path = store.ensure(&spec(&body, vec!["http://127.0.0.1:9/none".into()]), |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_download_that_does_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let mut model = spec(b"x", vec!["http://127.0.0.1:9/none".into()]);
+        model.files[0].bytes = 1 << 60; // an exabyte
+        let err = store.ensure(&model, |_, _| {}).await.unwrap_err();
+        assert!(matches!(err, ModelError::NoSpace { .. }), "{err}");
+        assert!(err.to_string().contains("GiB free"));
+    }
+
+    #[test]
+    fn prune_keeps_only_the_model_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, n) in [("old-27b", 3000usize), ("new-35b", 5000), ("half", 10)] {
+            std::fs::create_dir_all(dir.path().join(id)).unwrap();
+            std::fs::write(dir.path().join(id).join("m.gguf"), vec![0u8; n]).unwrap();
+        }
+        std::fs::write(dir.path().join("half").join("x.gguf.part"), b"p").unwrap();
+        std::fs::write(dir.path().join("loose.gguf"), b"not a model folder").unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+
+        let report = disk_report(dir.path());
+        assert_eq!(report.models.len(), 3);
+        assert!(report.models.iter().any(|m| m.id == "half" && m.partial));
+        assert!(report.free_bytes.is_some());
+
+        let removed: Vec<String> = store.prune("new-35b").into_iter().map(|m| m.id).collect();
+        assert_eq!(removed, vec!["half".to_string(), "old-27b".to_string()]);
+        assert!(dir.path().join("new-35b/m.gguf").is_file());
+        assert!(dir.path().join("loose.gguf").is_file(), "loose files are not ours to remove");
+        assert_eq!(disk_report(dir.path()).models.len(), 1);
     }
 
     #[tokio::test]

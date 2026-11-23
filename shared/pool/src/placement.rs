@@ -4,7 +4,9 @@
 //!
 //! 1. The highest-ranked model whose footprint fits the lending nodes.
 //! 2. As few nodes as possible: every extra node is one more network hop per
-//!    generated token. Nodes are taken largest budget first.
+//!    generated token. Nodes are taken largest budget first. The operator
+//!    can set a floor (`min_members`): the pool serves what one machine
+//!    cannot, so a copy never runs on fewer machines than that.
 //! 3. Each member holds a share proportional to its budget, so no node goes
 //!    over what its owner lends.
 //! 4. A working plan is kept while it stays feasible. Moving to a bigger
@@ -59,11 +61,22 @@ pub struct Policy {
     /// Serve only this model (operator's choice). `None` climbs the ladder:
     /// the strongest model that fits once.
     pub fixed_model: Option<String>,
+    /// Fewest machines in one copy. 0 and 1 both mean no floor.
+    pub min_members: usize,
 }
 
 impl Policy {
     pub fn new(max_members: usize, fixed_model: Option<String>) -> Self {
-        Self { max_members, fixed_model }
+        Self { max_members, fixed_model, min_members: 1 }
+    }
+
+    pub fn with_min_members(mut self, min_members: usize) -> Self {
+        self.min_members = min_members;
+        self
+    }
+
+    pub fn floor(&self) -> usize {
+        self.min_members.max(1)
     }
 }
 
@@ -85,7 +98,7 @@ pub fn best_fit(catalog: &Catalog, candidates: &[Candidate], policy: &Policy) ->
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
 
-    catalog.ranked().iter().find_map(|model| fit_model(model, &sorted, policy.max_members))
+    catalog.ranked().iter().find_map(|model| fit_model(model, &sorted, policy.max_members, policy.floor()))
 }
 
 /// Decide whether to keep `current` or move to a new plan.
@@ -120,18 +133,18 @@ pub fn decide(
     }
 }
 
-fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize) -> Option<Plan> {
+fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize, min_members: usize) -> Option<Plan> {
     let footprint = model.footprint_bytes();
     let mut taken = 0usize;
     let mut total: u128 = 0;
     for c in sorted.iter().take(max_members) {
         taken += 1;
         total += c.budget_bytes as u128;
-        if total >= footprint as u128 {
+        if total >= footprint as u128 && taken >= min_members {
             break;
         }
     }
-    if total < footprint as u128 {
+    if total < footprint as u128 || taken < min_members {
         return None;
     }
 
@@ -199,7 +212,7 @@ pub fn decide_clusters(
         None => catalog
             .ranked()
             .iter()
-            .find(|m| fit_model(m, &sorted, policy.max_members).is_some()),
+            .find(|m| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some()),
     };
     let Some(target) = target else {
         return ClusterDecision::default();
@@ -223,10 +236,10 @@ pub fn decide_clusters(
     let used: std::collections::HashSet<&str> =
         keep.iter().flat_map(|&i| current[i].members.iter().map(|m| m.node_id.as_str())).collect();
     let free: Vec<&Candidate> = sorted.iter().copied().filter(|c| !used.contains(c.node_id.as_str())).collect();
-    let start = pack(target, free, policy.max_members);
+    let start = pack(target, free, policy.max_members, policy.floor());
 
     if upgrade_allowed {
-        let fresh = pack(target, sorted.clone(), policy.max_members);
+        let fresh = pack(target, sorted.clone(), policy.max_members, policy.floor());
         let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
         if fresh.len() > serving_target + start.len() {
             return ClusterDecision { keep: vec![], start: fresh };
@@ -239,33 +252,39 @@ pub fn decide_clusters(
 /// first), each on few machines: a machine that holds it alone takes it
 /// alone, the smallest such machine first; otherwise the largest machine
 /// starts a copy and the smallest machine that covers what is left closes
-/// it.
-fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize) -> Vec<Plan> {
+/// it. With a floor of `min_members`, a copy that is covered early takes
+/// the smallest remaining machines until it has that many.
+fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize, min_members: usize) -> Vec<Plan> {
     let footprint = model.footprint_bytes();
     let mut plans = Vec::new();
     loop {
-        if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= footprint) {
-            let c = free.remove(i);
-            plans.push(plan_for(model, &[c]));
-            continue;
+        if min_members <= 1 {
+            if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= footprint) {
+                let c = free.remove(i);
+                plans.push(plan_for(model, &[c]));
+                continue;
+            }
         }
         let left: u128 = free.iter().map(|c| c.budget_bytes as u128).sum();
-        if free.is_empty() || left < footprint as u128 {
+        if free.len() < min_members || free.is_empty() || left < footprint as u128 {
             return plans;
         }
         let mut chosen = vec![free.remove(0)];
-        let mut need = footprint - chosen[0].budget_bytes;
-        while need > 0 && chosen.len() < max_members && !free.is_empty() {
-            if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= need) {
+        let mut need = footprint.saturating_sub(chosen[0].budget_bytes);
+        while (need > 0 || chosen.len() < min_members) && chosen.len() < max_members && !free.is_empty() {
+            let last_slot = chosen.len() + 1 >= min_members;
+            if need == 0 {
+                chosen.push(free.pop().expect("not empty"));
+            } else if let Some(i) = free.iter().rposition(|c| last_slot && c.budget_bytes >= need) {
                 chosen.push(free.remove(i));
                 need = 0;
             } else {
                 let c = free.remove(0);
-                need -= c.budget_bytes;
+                need = need.saturating_sub(c.budget_bytes);
                 chosen.push(c);
             }
         }
-        if need > 0 {
+        if need > 0 || chosen.len() < min_members {
             return plans;
         }
         chosen.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
@@ -305,6 +324,36 @@ mod tests {
                 urls: vec![],
             }],
         }
+    }
+
+    #[test]
+    fn floor_of_two_machines_splits_a_model_one_could_hold() {
+        // "small" (20 GiB) fits node a alone; with a floor of two it is split.
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
+        let one = [node("a", 25)];
+        assert_eq!(best_fit(&catalog(), &one, &policy), None, "one machine is never a copy");
+        assert!(decide_clusters(&catalog(), &one, &[], true, &policy).start.is_empty());
+
+        let three = [node("a", 25), node("b", 6), node("c", 5)];
+        let plan = best_fit(&catalog(), &three, &policy).unwrap();
+        assert_eq!((plan.model_id.as_str(), plan.members.len()), ("small", 2));
+        let d = decide_clusters(&catalog(), &three, &[], true, &policy);
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(d.start[0].members.len(), 2);
+        // The floor takes the smallest spare machine.
+        assert!(d.start[0].contains("a") && d.start[0].contains("c"));
+
+        // Without the floor the same pool runs it on one machine.
+        let d = decide_clusters(&catalog(), &three, &[], true, &Policy::new(DEFAULT_MAX_MEMBERS, None));
+        assert_eq!(d.start[0].members.len(), 1);
+    }
+
+    #[test]
+    fn floor_needs_enough_machines_even_with_memory() {
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(3);
+        let two = [node("a", 60), node("b", 60)];
+        assert_eq!(best_fit(&catalog(), &two, &policy), None);
+        assert!(decide_clusters(&catalog(), &two, &[], true, &policy).start.is_empty());
     }
 
     fn catalog() -> Catalog {

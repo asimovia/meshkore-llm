@@ -206,6 +206,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "power": *rt.power.borrow(),
         "engine": view,
         "pool": rt.pool_status().await,
+        "disk": super::models::disk_report(&rt.state_dir.models()),
     }))
 }
 

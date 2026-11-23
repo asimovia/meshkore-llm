@@ -76,7 +76,7 @@ section { margin-bottom: 22px; }
   white-space: nowrap;
 }
 .state.serving { color: var(--ok); border-color: var(--ok); }
-.state.loading { color: var(--warn); border-color: var(--warn); }
+.state.loading, .state.waiting { color: var(--warn); border-color: var(--warn); }
 .state.idle, .state.offline { color: var(--bad); border-color: var(--bad); }
 
 .cards {

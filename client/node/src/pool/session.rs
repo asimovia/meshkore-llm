@@ -423,6 +423,7 @@ impl Session {
                             report(EngineState::Downloading { done_bytes: done, total_bytes: total })
                         }) => r.map_err(|e| e.to_string())?,
                     };
+                    self.store.prune(&a.model.id);
                     let path = model_path.clone();
                     let index = tokio::task::spawn_blocking(move || TensorIndex::load_or_build(&path))
                         .await
@@ -479,6 +480,8 @@ impl Session {
                         report(EngineState::Downloading { done_bytes: done, total_bytes: total })
                     }) => r.map_err(|e| e.to_string())?,
                 };
+                // The new model is verified: older ones go (POOL26).
+                self.store.prune(&a.model.id);
                 report(EngineState::Starting);
 
                 let mut forwarders = Vec::new();

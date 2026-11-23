@@ -60,6 +60,14 @@ pub fn summarize(s: Option<&Value>) -> View {
     let pool = match (p["state"].as_str(), model) {
         (Some("serving"), Some(m)) => format!("Pool: {m} on {nodes} node{}", if nodes == 1 { "" } else { "s" }),
         (Some("forming"), _) => "Pool: loading a model".into(),
+        (Some(_), _) if p["waiting"].is_object() => {
+            let w = &p["waiting"];
+            format!(
+                "Pool: waiting for machines, {} of {} lent",
+                gb(w["lent_bytes"].as_u64().unwrap_or(0)),
+                gb(w["footprint_bytes"].as_u64().unwrap_or(0))
+            )
+        }
         (Some(_), _) => format!("Pool: idle, {} offered", gb(p["lent_bytes"].as_u64().unwrap_or(0))),
         (None, _) => "Pool: hub unreachable".into(),
     };
@@ -107,6 +115,10 @@ mod tests {
 
     #[test]
     fn not_lending() {
+        let waiting = json!({ "lending": true, "memory_fraction": 0.9, "pool": { "state": "idle", "lent_bytes": 24_000_000_000u64,
+            "waiting": { "model_id": "m", "model_name": "M", "footprint_bytes": 43_000_000_000u64, "min_members": 2,
+                         "lent_bytes": 24_000_000_000u64, "nodes_lending": 1 } } });
+        assert_eq!(summarize(Some(&waiting)).pool, "Pool: waiting for machines, 24 GB of 43 GB lent");
         let s = json!({ "lending": false, "memory_fraction": 0.25, "pool": { "state": "idle", "lent_bytes": 0 } });
         let v = summarize(Some(&s));
         assert_eq!((v.this_machine.as_str(), v.pool.as_str()), ("Not lending", "Pool: idle, 0 GB offered"));

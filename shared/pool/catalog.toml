@@ -16,53 +16,11 @@
 #
 # footprint = weights * (100 + overhead_pct) / 100. The overhead covers the
 # KV cache for `context` tokens across `parallel` slots plus compute buffers.
+#
+# 2026-11-23 (decision POOL26): the pool serves only models no single 48 GB
+# machine can hold, on at least two machines. The 27B and the 35B-A3B Q4
+# left the catalog; nodes remove their files once the new model is verified.
 
-[[model]]
-id = "qwen3.6-35b-a3b-q4km"
-name = "Qwen3.6 35B-A3B (Q4_K_M)"
-rank = 10
-license = "Apache-2.0"
-params_total_b = 35.0
-params_active_b = 3.0
-context = 32768
-parallel = 2
-overhead_pct = 15
-
-[[model.files]]
-name = "qwen3.6-35b-a3b-q4km.gguf"
-bytes = 22134528992
-sha256 = "3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d"
-urls = [
-  "https://data.meshkore.com/models/qwen3.6-35b-a3b-q4km.gguf",
-  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-35b-a3b-q4km.gguf",
-  "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:3dc2f4617794d0d13589c5cc95fb8e332a71c3eb9edaab781fbd74a2cf5a536d",
-]
-
-[[model]]
-id = "qwen3.6-27b-q8"
-name = "Qwen3.6 27B (Q8_0)"
-rank = 20
-license = "Apache-2.0"
-params_total_b = 27.0
-params_active_b = 27.0
-context = 32768
-parallel = 2
-overhead_pct = 15
-
-[[model.files]]
-name = "qwen3.6-27b-q8_0.gguf"
-bytes = 29047083200
-sha256 = "da30289e88f0d0209437ba072f76bfbdbe549235c3203f3b88775c5b8e11038f"
-urls = [
-  "https://data.meshkore.com/models/qwen3.6-27b-q8_0.gguf",
-  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-27b-q8_0.gguf",
-  "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:da30289e88f0d0209437ba072f76bfbdbe549235c3203f3b88775c5b8e11038f",
-]
-
-# Ranked above the 27B because it needs two 48 GB machines and decodes far
-# faster per token (3B active), which is what a split over the internet
-# needs. Its answer quality against the 27B dense is not measured yet.
-# Mirror upload pending: only the upstream URL for now.
 [[model]]
 id = "qwen3.6-35b-a3b-q8"
 name = "Qwen3.6 35B-A3B (Q8_0)"

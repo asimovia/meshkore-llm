@@ -31,6 +31,7 @@
     <h2>Ask the pool one question</h2>
     <p class="muted">A live test of the machines that are lending right now. It is not a service: a few questions per hour, short answers, one at a time.
       Nothing is stored. To use the model for real, <a href="/docs/join.md">run a node</a> and call it on your own machine.</p>
+    <p class="muted">The model is Qwen3.6 35B-A3B, split over at least two machines: none of them could hold it alone. While fewer machines lend, the pool waits and this page cannot answer.</p>
     <form id="try-form">
       <textarea id="prompt" maxlength="2000" rows="4" placeholder="Summarize in two lines why sharing idle GPU memory makes sense." required></textarea>
       <div class="try-actions">

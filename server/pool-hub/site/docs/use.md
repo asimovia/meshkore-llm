@@ -80,8 +80,9 @@ pass on Qwen models, add
 ```
 
 `forming` means a model is loading, often for a few minutes after the
-machines change. `idle` means not enough memory is being lent to hold any
-catalog model.
+machines change. `idle` means not enough memory is being lent yet: the
+`waiting` object in `/pool/v1/status` names the model, the memory it
+needs and the fewest machines it runs on.
 
 ## What the head machine sees
 

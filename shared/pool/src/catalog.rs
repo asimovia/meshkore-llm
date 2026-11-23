@@ -142,14 +142,17 @@ mod tests {
         let mut sorted = ranks.clone();
         sorted.sort_by(|a, b| b.cmp(a));
         assert_eq!(ranks, sorted);
-        assert!(c.get("qwen3.6-27b-q8").is_some());
+        // The pool's minimum since 2026-11-23: what one machine cannot hold.
+        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q8"));
     }
 
     #[test]
     fn footprint_adds_overhead() {
         let c = Catalog::builtin();
-        let m = c.get("qwen3.6-27b-q8").unwrap();
+        let m = c.get("qwen3.6-35b-a3b-q8").unwrap();
         assert_eq!(m.footprint_bytes(), m.weights_bytes() * 115 / 100);
+        // More than one 48 GB Mac lends at 90% (35 GiB), less than two do.
+        assert!(m.footprint_bytes() > 35 * crate::GIB && m.footprint_bytes() < 58 * crate::GIB);
     }
 
     #[test]

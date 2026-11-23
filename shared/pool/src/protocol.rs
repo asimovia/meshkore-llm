@@ -230,6 +230,22 @@ pub struct PoolStatus {
     /// first of them (the strongest serving one).
     #[serde(default)]
     pub clusters: usize,
+    /// Set while no copy runs: which model the pool waits to form and what
+    /// it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
+}
+
+/// What the pool needs before it can serve its model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub model_id: String,
+    pub model_name: String,
+    pub footprint_bytes: u64,
+    /// Fewest machines in one copy.
+    pub min_members: usize,
+    pub lent_bytes: u64,
+    pub nodes_lending: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

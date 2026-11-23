@@ -26,7 +26,7 @@ use hyverk_pool::identity::{self, MAX_SKEW_SECS};
 use hyverk_pool::placement::{self, Candidate, Plan, Policy, DEFAULT_MAX_MEMBERS};
 use hyverk_pool::protocol::{
     Assignment, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, PoolState, PoolStatus, Role, Route,
-    RpcPeer, ToCoordinator, ToNode, PAUSE_LOW_POWER, PAUSE_ON_BATTERY, PROTOCOL_VERSION,
+    RpcPeer, ToCoordinator, ToNode, Waiting, PAUSE_LOW_POWER, PAUSE_ON_BATTERY, PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -91,10 +91,13 @@ impl PoolConfig {
             upgrade_after: secs("HYVERK_POOL_UPGRADE_SECS", base.upgrade_after),
             failure_cooldown: secs("HYVERK_POOL_COOLDOWN_SECS", base.failure_cooldown),
             stall_timeout: secs("HYVERK_POOL_STALL_SECS", base.stall_timeout),
+            // Two machines at least by default: the pool serves what one
+            // machine cannot (decision 2026-11-23, POOL26).
             policy: Policy::new(
                 var("HYVERK_POOL_MAX_MEMBERS").unwrap_or(base.policy.max_members),
                 std::env::var("HYVERK_POOL_MODEL").ok().filter(|m| !m.is_empty()),
-            ),
+            )
+            .with_min_members(var("HYVERK_POOL_MIN_MEMBERS").unwrap_or(2)),
             max_nodes: var("HYVERK_POOL_MAX_NODES").unwrap_or(base.max_nodes),
             max_nodes_per_ip: var("HYVERK_POOL_MAX_NODES_PER_IP").unwrap_or(base.max_nodes_per_ip),
             max_api_links_per_node: var("HYVERK_POOL_MAX_API_LINKS").unwrap_or(base.max_api_links_per_node),
@@ -282,6 +285,8 @@ pub struct PoolStats {
     pub traffic: TrafficInfo,
     /// One entry per cluster, strongest model first.
     pub clusters: Vec<ClusterInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
     pub history: Vec<Sample>,
     pub hub: HubInfo,
 }
@@ -689,7 +694,30 @@ impl PoolHub {
             nodes_lending: lending.len(),
             lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
             clusters: inner.clusters.len(),
+            waiting: self.waiting(&inner),
         }
+    }
+
+    /// The model the pool would form and what is lent toward it, while no
+    /// copy is running.
+    fn waiting(&self, inner: &Inner) -> Option<Waiting> {
+        if !inner.clusters.is_empty() {
+            return None;
+        }
+        let p = &self.cfg.policy;
+        let model = match &p.fixed_model {
+            Some(id) => self.catalog.get(id),
+            None => self.catalog.ranked().last(),
+        }?;
+        let lending: Vec<&NodeEntry> = inner.nodes.values().filter(|n| n.lending).collect();
+        Some(Waiting {
+            model_id: model.id.clone(),
+            model_name: model.name.clone(),
+            footprint_bytes: model.footprint_bytes(),
+            min_members: p.floor(),
+            lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+            nodes_lending: lending.len(),
+        })
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -787,6 +815,7 @@ impl PoolHub {
                 relay_bytes: self.relay_bytes.load(Ordering::Relaxed),
             },
             clusters,
+            waiting: self.waiting(&inner),
             history: t.history.iter().copied().collect(),
             hub: HubInfo {
                 version: env!("CARGO_PKG_VERSION"),
@@ -1401,6 +1430,30 @@ mod tests {
         let msgs = a.drain();
         assert!(msgs.iter().any(|m| matches!(m, ToNode::Release { .. })));
         assert!(assignment(&msgs).is_some());
+    }
+
+    #[test]
+    fn floor_of_two_waits_instead_of_serving_on_one_machine() {
+        let cfg = PoolConfig {
+            upgrade_after: Duration::ZERO,
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2),
+            ..PoolConfig::default()
+        };
+        let hub = hub_with(cfg);
+        let mut a = join(&hub, "a", 23);
+        assert!(assignment(&a.drain()).is_none(), "one machine alone never serves");
+        let s = hub.status();
+        assert_eq!(s.state, PoolState::Idle);
+        let w = s.waiting.expect("says what it waits for");
+        assert_eq!((w.min_members, w.nodes_lending), (2, 1));
+        assert!(hub.stats().waiting.is_some());
+
+        let mut b = join(&hub, "b", 23);
+        // The worker is assigned first; the head follows once it is up.
+        let (ma, mb) = (a.drain(), b.drain());
+        assert!(assignment(&ma).is_some() || assignment(&mb).is_some(), "the second machine completes a copy");
+        assert_eq!((hub.status().state, hub.status().members), (PoolState::Forming, 2));
+        assert!(hub.status().waiting.is_none());
     }
 
     #[test]

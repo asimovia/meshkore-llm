@@ -29,8 +29,8 @@ power". Before 0.1.5 the battery pause covered Low Power Mode as well.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.5-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.5-macos-arm64.dmg),
-  sha256 `15737e3e45ae6dcac980e6e38adc57caecf3e2d02f3988ca080467fa1f5ff05b`.
+  [meshkore-llm-0.1.6-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.6-macos-arm64.dmg),
+  sha256 `3783405ed4aa9e0c86043550b6d3c775ea92515cb4a3fe5040ce547917698e20`.
   It is not signed yet. Drag "MeshKore LLM" to Applications, and the first
   time open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
@@ -67,7 +67,9 @@ off.
 Tools: `curl`, `tar`, Rust from <https://rustup.rs> and `protoc`
 (`brew install protobuf`, `apt install protobuf-compiler`) to build the
 node.
-Disk: about 25 GB for the model the pool serves now, more for larger ones.
+Disk: about 40 GB free for the model the pool serves now (38 GB file plus a
+margin). The node checks before it downloads and refuses with a clear
+message when the disk is short.
 
 ### 1. Get llama.cpp
 
@@ -161,6 +163,19 @@ end before any text. When the node is picked as a member, it may first
 download the model file (sha256 checked; a GGUF already in Ollama's store
 is reused) and then load its share. The dashboard shows `downloading`,
 `starting`, then `ready`.
+
+The node looks after its disk:
+
+- Before a download it checks free space against the file plus 2 GB and
+  2%, and stops with "need N GiB free" if it does not fit.
+- A download that breaks resumes where it stopped, up to six tries per
+  source, and the file is used only once its sha256 matches.
+- Once the new model is verified, model folders the pool no longer uses
+  (an older model, an abandoned partial download) are removed from
+  `~/.hyverk/models/`. Files elsewhere, such as Ollama's store, are never
+  touched.
+- `/status` has a `disk` object: free and total bytes, and each model
+  folder with its size.
 
 ### 5. Change what is lent
 
