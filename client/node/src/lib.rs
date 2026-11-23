@@ -1,3 +1,10 @@
+/// Version of this build: the desktop app's version when the packaging
+/// script sets `HYVERK_VERSION`, else the crate's own.
+pub const VERSION: &str = match option_env!("HYVERK_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod coordinator_client;
 pub mod inference_worker;
 pub mod layer_worker;

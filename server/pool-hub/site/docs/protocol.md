@@ -18,6 +18,21 @@ Version 2. Reference implementation: `shared/pool/src/protocol.rs` (types),
 Public endpoints show the first 12 characters of node ids and no IP
 addresses.
 
+`lent_bytes` in the status is memory **offered**: the sum of the
+`budget_bytes` of the nodes that are lending (or, once a model is planned,
+of the cluster's members). It counts from the moment a node lends, while
+its model is still downloading; it is not traffic served. `state` says what
+the pool does with it: `forming` while the members download and load,
+`serving` once the head answers.
+
+A node has two ids. The **node id** is the public half of its identity key, in hex
+(`identity.key`): the hub knows a node by it, it signs the hello and the
+links, and it is the id on the dashboard. The **p2p id** belongs to a
+separate key (`p2p.key`) used only for direct links: it names the node's
+iroh endpoint, appears as `Direct links ready id=…` in the log and in the
+address lookup it publishes, and reaches other members only inside the
+opaque `peer` address the hub passes on.
+
 ## Signed requests
 
 Four headers:

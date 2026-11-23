@@ -289,6 +289,7 @@ pub async fn run_pool_node(
     });
 
     info!(
+        version = crate::VERSION,
         node = %&node_id[..12],
         accelerator = ?rt.host.accelerator,
         device = device.as_ref().map_or("none", |d| d.name.as_str()),
@@ -333,10 +334,14 @@ pub async fn run_pool_node(
         head_port: pool.head_port,
         advertised: Mutex::new("127.0.0.1".into()),
         seeder: Mutex::new(None),
-        p2p,
+        p2p: p2p.clone(),
     };
     sess.run(shutdown.clone()).await;
     let _ = api.await;
+    // Tell peers and the relay goodbye instead of dropping the endpoint.
+    if let Some(p2p) = p2p {
+        p2p.endpoint.close().await;
+    }
     Ok(())
 }
 

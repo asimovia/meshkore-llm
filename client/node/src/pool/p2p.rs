@@ -89,7 +89,12 @@ impl P2p {
                 return None;
             }
         };
-        let endpoint = match Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await {
+        let endpoint = match Endpoint::builder(presets::N0)
+            // The relay and address lookup are HTTPS. Trust what the OS
+            // trusts, so a network whose TLS goes through a company CA in
+            // the system keychain still reaches them.
+            .ca_tls_config(iroh::tls::CaTlsConfig::system())
+            .secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await {
             Ok(e) => e,
             Err(e) => {
                 warn!(error = %e, "Could not bind the p2p endpoint; direct links off");

@@ -195,7 +195,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "node_id": rt.node_id,
         "name": rt.name,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "host": rt.host,
         "lending": settings.lending,
         "memory_fraction": settings.memory_fraction,

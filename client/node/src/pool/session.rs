@@ -153,7 +153,7 @@ impl Session {
             node_id: self.rt.node_id.clone(),
             sig: self.rt.key.sign_hello(&nonce),
             name: self.rt.name.clone(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::VERSION.into(),
             os: std::env::consts::OS.into(),
             host: self.rt.host,
             budget_bytes: self.rt.budget_bytes(),

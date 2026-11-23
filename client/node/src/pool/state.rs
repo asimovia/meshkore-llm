@@ -67,11 +67,31 @@ impl StateDir {
     }
 
     /// Saved settings, or `defaults` on first run or unreadable file.
+    /// The owner's settings, saved on every change. Missing file: the
+    /// defaults. A file that cannot be read is logged, never silently reset.
     pub fn load_settings(&self, defaults: Settings) -> Settings {
-        std::fs::read(self.settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(defaults)
+        let path = self.settings_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!(path = %path.display(), "No saved settings yet; using the defaults");
+                return defaults;
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "Cannot read the saved settings; using the defaults");
+                return defaults;
+            }
+        };
+        match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(s) => {
+                tracing::info!(path = %path.display(), lending = s.lending, memory_fraction = s.memory_fraction, "Settings loaded");
+                s
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "Saved settings are not valid; using the defaults");
+                defaults
+            }
+        }
     }
 
     pub fn save_settings(&self, s: &Settings) -> std::io::Result<()> {

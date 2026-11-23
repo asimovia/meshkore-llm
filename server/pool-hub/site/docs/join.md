@@ -173,7 +173,11 @@ curl -s http://127.0.0.1:17080/control/settings \
 ```
 
 Settings persist in `~/.hyverk/pool_settings.json` and win over the config
-and flags from then on. Pausing frees the memory at once; the pool replans
+and flags from then on. The node owns this file; the desktop app keeps no
+copy of its own and only shows and changes it through this API. At start
+the node logs `Settings loaded` with the path and the values it read, or
+says why it fell back to the defaults (no file yet, or a file it cannot
+read). Pausing frees the memory at once; the pool replans
 without this machine. `POST /control/shutdown` stops the engines and the
 node. `GET /status` shows `paused` (`on_battery`, `low_power` or null) and
 the `power` source the node reads.
