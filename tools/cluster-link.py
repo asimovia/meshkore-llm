@@ -244,7 +244,7 @@ def main():
     ap.add_argument("--to", help="for send: one handle instead of everyone")
     ap.add_argument("--timeout", type=int, default=600, help="for wait, seconds")
     ap.add_argument("--cafile", default=os.environ.get("SSL_CERT_FILE"), help="extra CA bundle for TLS")
-    a = ap.parse_args()
+    a = ap.parse_intermixed_args()
     if a.cmd == "listen":
         listen(a.dir, a.cafile)
     elif a.cmd == "send":
