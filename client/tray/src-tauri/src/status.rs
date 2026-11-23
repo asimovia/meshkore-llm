@@ -8,6 +8,7 @@ pub struct View {
     pub pool: String,
     pub lending: bool,
     pub pause_on_battery: bool,
+    pub pause_on_low_power: bool,
     pub share_pct: Option<u8>,
 }
 
@@ -22,6 +23,7 @@ pub fn summarize(s: Option<&Value>) -> View {
             pool: "Pool: connecting".into(),
             lending: false,
             pause_on_battery: true,
+            pause_on_low_power: false,
             share_pct: None,
         };
     };
@@ -30,6 +32,8 @@ pub fn summarize(s: Option<&Value>) -> View {
     let engine = &s["engine"]["state"];
     // Nodes before POOL25 send no such field; their default was no pause.
     let pause_on_battery = s["pause_on_battery"].as_bool().unwrap_or(false);
+    // Nodes before 0.1.5 paused in Low Power Mode with the battery flag.
+    let pause_on_low_power = s["pause_on_low_power"].as_bool().unwrap_or(pause_on_battery);
     let this_machine = if !lending {
         "Not lending".to_string()
     } else if s["paused"].as_str() == Some("on_battery") {
@@ -61,7 +65,7 @@ pub fn summarize(s: Option<&Value>) -> View {
     };
 
     let share_pct = s["memory_fraction"].as_f64().map(|f| (f * 100.0).round() as u8);
-    View { this_machine, pool, lending, pause_on_battery, share_pct }
+    View { this_machine, pool, lending, pause_on_battery, pause_on_low_power, share_pct }
 }
 
 #[cfg(test)]
@@ -121,5 +125,8 @@ mod tests {
         assert!(v.lending && v.pause_on_battery, "the owner's choices stay checked");
         let low = json!({ "lending": true, "pause_on_battery": true, "paused": "low_power", "pool": null });
         assert_eq!(summarize(Some(&low)).this_machine, "Paused: Low Power Mode");
+        assert!(summarize(Some(&low)).pause_on_low_power, "an older node paused with the battery flag");
+        let opted_out = json!({ "lending": true, "pause_on_battery": true, "pause_on_low_power": false, "pool": null });
+        assert!(!summarize(Some(&opted_out)).pause_on_low_power);
     }
 }

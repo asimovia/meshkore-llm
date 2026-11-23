@@ -201,6 +201,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "memory_fraction": settings.memory_fraction,
         "budget_bytes": rt.budget_if_lending(),
         "pause_on_battery": settings.pause_on_battery,
+        "pause_on_low_power": settings.pause_on_low_power,
         "paused": rt.paused(),
         "power": *rt.power.borrow(),
         "engine": view,
@@ -221,15 +222,17 @@ struct SettingsChange {
     lending: Option<bool>,
     memory_fraction: Option<f32>,
     pause_on_battery: Option<bool>,
+    pause_on_low_power: Option<bool>,
 }
 
 async fn update_settings(State(rt): State<Arc<Runtime>>, Json(change): Json<SettingsChange>) -> Response {
-    match rt.update_settings(change.lending, change.memory_fraction, change.pause_on_battery) {
+    match rt.update_settings(change.lending, change.memory_fraction, change.pause_on_battery, change.pause_on_low_power) {
         Ok(s) => Json(serde_json::json!({
             "lending": s.lending,
             "memory_fraction": s.memory_fraction,
             "budget_bytes": rt.budget_if_lending(),
             "pause_on_battery": s.pause_on_battery,
+            "pause_on_low_power": s.pause_on_low_power,
             "paused": rt.paused(),
         }))
         .into_response(),

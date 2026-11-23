@@ -27,8 +27,10 @@ Options:
   --api-port PORT    Local API port (default 17080)
   --lend             Lend on first start (otherwise off until switched on)
   --pause-on-battery on|off
-                     Stop lending while on battery or in a power-saving mode
-                     (default on; the choice is saved)
+                     Stop lending while on battery (default on; saved)
+  --pause-on-low-power on|off
+                     Also stop in Low Power Mode or battery saver
+                     (default off; saved)
   -h, --help         Show this help
 
 A <state-dir>/pool.toml, when present, is read first; flags override it.
@@ -43,6 +45,7 @@ pub struct PoolArgs {
     pub api_port: Option<u16>,
     pub lend: bool,
     pub pause_on_battery: Option<bool>,
+    pub pause_on_low_power: Option<bool>,
     pub help: bool,
 }
 
@@ -67,6 +70,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, S
                     "on" | "true" | "yes" | "1" => true,
                     "off" | "false" | "no" | "0" => false,
                     _ => return Err("--pause-on-battery takes on or off".into()),
+                })
+            }
+            "--pause-on-low-power" => {
+                out.pause_on_low_power = Some(match value()?.as_str() {
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    _ => return Err("--pause-on-low-power takes on or off".into()),
                 })
             }
             "-h" | "--help" => out.help = true,
@@ -116,6 +126,9 @@ pub fn node_config(args: &PoolArgs, env_hub: Option<String>, env_state: Option<S
     if let Some(p) = args.api_port {
         node.pool.local_api_port = p;
     }
+    if args.pause_on_low_power.is_some() {
+        node.pool.pause_on_low_power = args.pause_on_low_power;
+    }
     if args.pause_on_battery.is_some() {
         node.pool.pause_on_battery = args.pause_on_battery;
     }
@@ -153,6 +166,8 @@ mod tests {
         assert_eq!(parse_args(args(&[])).unwrap().pause_on_battery, None);
         assert_eq!(parse_args(args(&["--pause-on-battery", "off"])).unwrap().pause_on_battery, Some(false));
         assert_eq!(parse_args(args(&["--pause-on-battery=on"])).unwrap().pause_on_battery, Some(true));
+        assert_eq!(parse_args(args(&["--pause-on-low-power", "on"])).unwrap().pause_on_low_power, Some(true));
+        assert!(parse_args(args(&["--pause-on-low-power", "maybe"])).is_err());
         assert!(parse_args(args(&["--pause-on-battery", "maybe"])).is_err());
     }
 

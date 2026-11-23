@@ -27,10 +27,12 @@ can pause lending at any time without stopping the node.
 
 ## Will it drain my laptop battery?
 
-No. By default the node stops lending while the computer runs on battery
-or in Low Power Mode, frees the memory, and lends again 30 seconds after
-it is plugged back in. You can turn that off in the app menu ("Pause on
-battery") if you want to lend on battery anyway.
+No. By default the node stops lending while the computer runs on battery,
+frees the memory, and lends again 30 seconds after it is plugged back in.
+You can turn that off in the app menu ("Pause on battery") if you want to
+lend on battery anyway. Low Power Mode alone does not pause it, since a
+plugged-in computer is not draining its battery; tick "Pause in Low Power
+Mode" in the menu if you want that too.
 
 ## How do I use the model?
 

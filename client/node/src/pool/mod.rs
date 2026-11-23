@@ -116,6 +116,7 @@ impl Runtime {
         lending: Option<bool>,
         fraction: Option<f32>,
         pause_on_battery: Option<bool>,
+        pause_on_low_power: Option<bool>,
     ) -> std::io::Result<Settings> {
         let mut next = *self.settings.borrow();
         if let Some(l) = lending {
@@ -123,6 +124,9 @@ impl Runtime {
         }
         if let Some(p) = pause_on_battery {
             next.pause_on_battery = p;
+        }
+        if let Some(p) = pause_on_low_power {
+            next.pause_on_low_power = p;
         }
         if let Some(f) = fraction {
             next.memory_fraction = budget::clamp_fraction(f);
@@ -213,11 +217,15 @@ impl Runtime {
     }
 }
 
-/// Lending pauses only when the owner wants it on, asked for the pause, and
-/// the power source gives a reason.
+/// Lending pauses only when the owner wants it on and asked for the pause
+/// that the power source now calls for: battery, or Low Power Mode.
 pub fn paused(s: &Settings, p: &power::PowerState) -> Option<&'static str> {
-    if s.lending && s.pause_on_battery {
-        p.pause_reason()
+    if !s.lending {
+        None
+    } else if s.pause_on_battery && p.on_battery {
+        Some(hyverk_pool::protocol::PAUSE_ON_BATTERY)
+    } else if s.pause_on_low_power && p.low_power {
+        Some(hyverk_pool::protocol::PAUSE_LOW_POWER)
     } else {
         None
     }
@@ -243,9 +251,18 @@ pub async fn run_pool_node(
         lending: pool.lend,
         memory_fraction: budget::clamp_fraction(pool.memory_fraction),
         pause_on_battery: true,
+        pause_on_low_power: false,
     });
+    let mut changed = false;
     if let Some(p) = pool.pause_on_battery.filter(|p| *p != settings.pause_on_battery) {
         settings.pause_on_battery = p;
+        changed = true;
+    }
+    if let Some(p) = pool.pause_on_low_power.filter(|p| *p != settings.pause_on_low_power) {
+        settings.pause_on_low_power = p;
+        changed = true;
+    }
+    if changed {
         state_dir.save_settings(&settings)?;
     }
     engine::reap_stale(&state_dir.logs());
@@ -296,6 +313,7 @@ pub async fn run_pool_node(
         ram_gib = rt.host.total_ram_bytes / hyverk_pool::GIB,
         lending = settings.lending,
         pause_on_battery = settings.pause_on_battery,
+        pause_on_low_power = settings.pause_on_low_power,
         paused = rt.paused().unwrap_or("no"),
         budget_gib = rt.budget_if_lending() as f64 / hyverk_pool::GIB as f64,
         transport = ?pool.transport,
@@ -354,10 +372,20 @@ mod tests {
     fn power_pauses_only_lending_the_owner_wants_paused() {
         let batt = PowerState { on_battery: true, low_power: false };
         let ac = PowerState::default();
-        let s = |lending, pause_on_battery| Settings { lending, memory_fraction: 0.5, pause_on_battery };
-        assert_eq!(paused(&s(true, true), &batt), Some("on_battery"));
-        assert_eq!(paused(&s(true, true), &ac), None);
-        assert_eq!(paused(&s(true, false), &batt), None, "the owner turned the pause off");
-        assert_eq!(paused(&s(false, true), &batt), None, "not lending, nothing to pause");
+        let low = PowerState { on_battery: false, low_power: true };
+        let both = PowerState { on_battery: true, low_power: true };
+        let s = |lending, pause_on_battery, pause_on_low_power| Settings {
+            lending,
+            memory_fraction: 0.5,
+            pause_on_battery,
+            pause_on_low_power,
+        };
+        assert_eq!(paused(&s(true, true, false), &batt), Some("on_battery"));
+        assert_eq!(paused(&s(true, true, false), &ac), None);
+        assert_eq!(paused(&s(true, false, false), &batt), None, "the owner turned the pause off");
+        assert_eq!(paused(&s(false, true, true), &batt), None, "not lending, nothing to pause");
+        assert_eq!(paused(&s(true, true, false), &low), None, "Low Power Mode on mains keeps lending by default");
+        assert_eq!(paused(&s(true, true, true), &low), Some("low_power"), "unless the owner asked");
+        assert_eq!(paused(&s(true, false, true), &both), Some("low_power"), "battery allowed, low power not");
     }
 }

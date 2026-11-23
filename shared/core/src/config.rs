@@ -77,6 +77,10 @@ pub struct NodePoolConfig {
     /// Stop lending on battery or in a power-saving mode. Unset keeps the
     /// saved setting, which starts on; set, it overrides it at start.
     pub pause_on_battery: Option<bool>,
+    /// Also pause in Low Power Mode / battery saver. `None` keeps the saved
+    /// choice (off by default).
+    #[serde(default)]
+    pub pause_on_low_power: Option<bool>,
     /// Local OpenAI-compatible endpoint, bound to 127.0.0.1 only.
     pub local_api_port: u16,
     /// Directory with `llama-server` and `ggml-rpc-server`. Defaults to PATH.
@@ -114,6 +118,7 @@ impl Default for NodePoolConfig {
             lend: true,
             memory_fraction: 0.5,
             pause_on_battery: None,
+            pause_on_low_power: None,
             local_api_port: 17080,
             engine_dir: None,
             transport: PoolTransport::Relay,

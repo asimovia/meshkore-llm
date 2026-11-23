@@ -16,11 +16,15 @@ sets the share of memory lent (25 to 90%), opens this dashboard, shows the
 node log and switches start at login on or off. Quitting the app stops the
 engines and frees the memory.
 
-"Pause on battery" is on by default: while the computer runs on battery or
-in Low Power Mode (battery saver on Windows), the node stops lending and
-frees the memory, and the dashboard shows it as "paused: on battery". It
-lends again by itself 30 seconds after the power is back. Untick it to
-lend on battery too.
+"Pause on battery" is on by default: while the computer runs on battery,
+the node stops lending and frees the memory, and the dashboard shows it
+as "paused: on battery". It lends again by itself 30 seconds after the
+power is back. Untick it to lend on battery too.
+
+"Pause in Low Power Mode" ("Pause in battery saver" on Windows) is off by
+default, so a computer plugged in with Low Power Mode on keeps lending.
+Tick it to pause in that mode too; the dashboard then shows "paused: low
+power". Before 0.1.5 the battery pause covered Low Power Mode as well.
 
 Downloads:
 
@@ -108,9 +112,10 @@ lends half of its memory. `hyverk-node pool --help` lists the options
 (`--hub`, `--name`, `--state-dir`, `--api-port`, `--pause-on-battery`).
 Without `--lend` the node starts with lending off.
 
-On a laptop the node pauses lending while on battery or in a power-saving
-mode, and resumes 30 seconds after mains power is back.
-`--pause-on-battery off` keeps it lending on battery; the choice is saved.
+On a laptop the node pauses lending while on battery, and resumes 30
+seconds after mains power is back. `--pause-on-battery off` keeps it
+lending on battery; `--pause-on-low-power on` also pauses it in Low Power
+Mode or battery saver (off by default). Both choices are saved.
 
 For settings that the flags do not cover, write `~/.hyverk/pool.toml`; the
 `pool` command reads it first and flags override it:
@@ -121,7 +126,8 @@ name = "my-mac"                    # label on the dashboard, 1 to 48 characters
 
 [node.pool]
 memory_fraction = 0.5              # share of memory lent, 0.1 to 0.9
-pause_on_battery = true            # stop lending on battery or Low Power Mode
+pause_on_battery = true            # stop lending on battery
+pause_on_low_power = false         # also stop in Low Power Mode / battery saver
 engine_dir = "~/.hyverk/engines"
 ```
 
@@ -169,7 +175,7 @@ curl -s http://127.0.0.1:17080/control/settings \
 
 curl -s http://127.0.0.1:17080/control/settings \
   -H 'content-type: application/json' \
-  -d '{"pause_on_battery": false}'
+  -d '{"pause_on_battery": false, "pause_on_low_power": true}'
 ```
 
 Settings persist in `~/.hyverk/pool_settings.json` and win over the config
