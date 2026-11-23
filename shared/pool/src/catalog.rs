@@ -76,7 +76,29 @@ pub struct Catalog {
     models: Vec<ModelSpec>,
 }
 
+/// Our mirror: every catalog file is served from here first.
+pub const MIRROR: &str = "https://data.meshkore.com/models/";
+/// The same bucket on its anonymous Cloudflare URL, for networks that block
+/// meshkore.com.
+pub const MIRROR_FALLBACK: &str = "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/";
+
 impl Catalog {
+    /// Decision 2026-11-22 (R2 model mirror): every file of every model is
+    /// served from our domain first, then our r2.dev URL, and only then
+    /// upstream. Returns what breaks that rule.
+    pub fn check_sources(&self) -> Result<(), String> {
+        let mut bad = Vec::new();
+        for m in self.ranked() {
+            for f in &m.files {
+                let want = [format!("{MIRROR}{}", f.name), format!("{MIRROR_FALLBACK}{}", f.name)];
+                if f.urls.len() < 3 || f.urls[..2] != want {
+                    bad.push(format!("{} / {}: sources must start with {} then {}", m.id, f.name, want[0], want[1]));
+                }
+            }
+        }
+        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+    }
+
     pub fn builtin() -> Self {
         Self::parse(BUILTIN).expect("built-in catalog.toml is valid")
     }
@@ -144,6 +166,28 @@ mod tests {
         assert_eq!(ranks, sorted);
         // The pool's minimum since 2026-11-23: what one machine cannot hold.
         assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q8"));
+    }
+
+    #[test]
+    fn builtin_is_served_from_our_mirror_first() {
+        Catalog::builtin().check_sources().unwrap();
+    }
+
+    #[test]
+    fn upstream_first_fails_the_mirror_check() {
+        // Negative control: the 35B entry as it shipped in 0.1.5 and 0.1.6,
+        // upstream only, must be rejected.
+        let mut c = Catalog::builtin();
+        for m in c.models.iter_mut() {
+            for f in m.files.iter_mut() {
+                f.urls.retain(|u| !u.starts_with(MIRROR) && !u.starts_with(MIRROR_FALLBACK));
+            }
+        }
+        assert!(c.check_sources().unwrap_err().contains("data.meshkore.com"));
+        // Mirror present but not first is rejected too.
+        let mut c = Catalog::builtin();
+        c.models[0].files[0].urls.rotate_left(1);
+        assert!(c.check_sources().is_err());
     }
 
     #[test]

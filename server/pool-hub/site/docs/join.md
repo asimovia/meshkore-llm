@@ -29,8 +29,8 @@ power". Before 0.1.5 the battery pause covered Low Power Mode as well.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.6-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.6-macos-arm64.dmg),
-  sha256 `3783405ed4aa9e0c86043550b6d3c775ea92515cb4a3fe5040ce547917698e20`.
+  [meshkore-llm-0.1.7-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.7-macos-arm64.dmg),
+  sha256 `b8f5b3f6abcd14a18f288ae7e53b802d33354e4d769ace91e3f5c8d32d7a9f76`.
   It is not signed yet. Drag "MeshKore LLM" to Applications, and the first
   time open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
@@ -168,6 +168,10 @@ The node looks after its disk:
 
 - Before a download it checks free space against the file plus 2 GB and
   2%, and stops with "need N GiB free" if it does not fit.
+- Sources go in a fixed order, whatever the catalog lists: our mirror at
+  data.meshkore.com, then the same bucket's r2.dev URL (for networks that
+  block meshkore.com), and the upstream registry last. The node log names
+  the source that served the file.
 - A download that breaks resumes where it stopped, up to six tries per
   source, and the file is used only once its sha256 matches.
 - Once the new model is verified, model folders the pool no longer uses

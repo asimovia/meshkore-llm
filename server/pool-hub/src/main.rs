@@ -31,6 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let catalog = hyverk_pool_hub::load_catalog()?;
     info!(models = ?catalog.ranked().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), "Catalog loaded");
+    if let Err(e) = catalog.check_sources() {
+        tracing::error!(%e, "Catalog breaks the mirror-first rule; nodes may not reach the model");
+    }
 
     let shutdown = CancellationToken::new();
     let state = hyverk_pool_hub::start(catalog, PoolConfig::from_env(), shutdown.clone());

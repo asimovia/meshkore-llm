@@ -198,7 +198,7 @@ impl ModelStore {
         check_space(&part, file.bytes - have)?;
 
         let mut last = "no urls in catalog".to_string();
-        'urls: for url in &file.urls {
+        'urls: for url in &source_order(&file.urls) {
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -223,7 +223,7 @@ impl ModelStore {
                 final_path.to_string_lossy().to_string(),
                 VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() },
             );
-            info!(file = %file.name, "Model file downloaded and verified");
+            info!(file = %file.name, source = %source_label(url), %url, "Model file downloaded and verified");
             return Ok(final_path);
         }
         Err(ModelError::Unavailable { file: file.name.clone(), last })
@@ -384,6 +384,33 @@ async fn hash_prefix(path: &Path, len: u64, hasher: &mut Sha256) -> std::io::Res
         left -= n as u64;
     }
     Ok(())
+}
+
+/// Decision 2026-11-22: our domain first, then our r2.dev URL, upstream
+/// last, whatever order the catalog lists them in. Stable within a class.
+pub fn source_order(urls: &[String]) -> Vec<String> {
+    let mut v = urls.to_vec();
+    v.sort_by_key(|u| source_rank(u));
+    v
+}
+
+fn source_rank(url: &str) -> u8 {
+    let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("");
+    if host == "data.meshkore.com" {
+        0
+    } else if host.ends_with(".r2.dev") {
+        1
+    } else {
+        2
+    }
+}
+
+fn source_label(url: &str) -> &'static str {
+    match source_rank(url) {
+        0 => "mirror",
+        1 => "mirror-r2dev",
+        _ => "upstream",
+    }
 }
 
 /// (available, total) bytes of the disk that holds `dir`.
@@ -608,6 +635,19 @@ mod tests {
         let err = store.ensure(&model, |_, _| {}).await.unwrap_err();
         assert!(matches!(err, ModelError::NoSpace { .. }), "{err}");
         assert!(err.to_string().contains("GiB free"));
+    }
+
+    #[test]
+    fn sources_are_tried_mirror_first_whatever_the_catalog_says() {
+        let up = "https://registry.ollama.ai/v2/library/x/blobs/sha256:ab".to_string();
+        let r2 = "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/x.gguf".to_string();
+        let ours = "https://data.meshkore.com/models/x.gguf".to_string();
+        let lookalike = "https://data.meshkore.com.evil.test/models/x.gguf".to_string();
+        let order = source_order(&[up.clone(), lookalike.clone(), r2.clone(), ours.clone()]);
+        assert_eq!(order, vec![ours.clone(), r2.clone(), up.clone(), lookalike.clone()]);
+        assert_eq!((source_label(&ours), source_label(&r2), source_label(&up)), ("mirror", "mirror-r2dev", "upstream"));
+        // Negative control: catalog order alone would have tried upstream first.
+        assert_ne!(vec![up, lookalike, r2, ours], order);
     }
 
     #[test]

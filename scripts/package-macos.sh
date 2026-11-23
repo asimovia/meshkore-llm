@@ -32,6 +32,27 @@ CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/hyverk"
 
 [ "$(uname -m)" = arm64 ] || { echo "Apple silicon only: the engines are the macos-arm64 llama.cpp build" >&2; exit 1; }
 
+echo "==> catalog sources (decision 2026-11-22: our mirror first)"
+cargo test -q --locked -p hyverk-pool --lib --manifest-path "$ROOT/Cargo.toml" catalog::tests::builtin_is_served_from_our_mirror_first \
+  || { echo "REFUSING TO PACKAGE: a catalog file is not served from data.meshkore.com first" >&2; exit 1; }
+# Every model the cluster can use is in the bucket, at its catalog size.
+python3 - "$ROOT/shared/pool/catalog.toml" <<'PY' || { echo "REFUSING TO PACKAGE: a catalog model is missing from the mirror" >&2; exit 1; }
+import sys, tomllib, urllib.request
+bad = []
+for m in tomllib.load(open(sys.argv[1], "rb"))["model"]:
+    for f in m["files"]:
+        url = f["urls"][0]
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD", headers={"User-Agent": "meshkore-llm-package/1"}), timeout=30) as r:
+                size = int(r.headers.get("content-length", -1))
+        except Exception as e:
+            size = f"error {e}"
+        if size != f["bytes"]:
+            bad.append(f"{url}: {size}, catalog says {f['bytes']}")
+print("\n".join(bad) or "mirror has every catalog file")
+sys.exit(1 if bad else 0)
+PY
+
 echo "==> hyverk-node"
 HYVERK_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/client/tray/src-tauri/tauri.conf.json")" \
   cargo build --release --locked -p hyverk-node --manifest-path "$ROOT/Cargo.toml"
