@@ -25,8 +25,8 @@ lend on battery too.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.3-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.3-macos-arm64.dmg),
-  sha256 `c18b7711a91e825621a4d8cf402096ae5f252bb7f4b59622b251f29f947b3d1d`.
+  [meshkore-llm-0.1.4-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.4-macos-arm64.dmg),
+  sha256 `87623aaea0e70862bb2c84155d3eafb981c4b3a5503b658dff5ca2cbd5d2507b`.
   It is not signed yet. Drag "MeshKore LLM" to Applications, and the first
   time open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
