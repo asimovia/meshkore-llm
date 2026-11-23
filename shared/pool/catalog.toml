@@ -58,3 +58,26 @@ urls = [
   "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-27b-q8_0.gguf",
   "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:da30289e88f0d0209437ba072f76bfbdbe549235c3203f3b88775c5b8e11038f",
 ]
+
+# Ranked above the 27B because it needs two 48 GB machines and decodes far
+# faster per token (3B active), which is what a split over the internet
+# needs. Its answer quality against the 27B dense is not measured yet.
+# Mirror upload pending: only the upstream URL for now.
+[[model]]
+id = "qwen3.6-35b-a3b-q8"
+name = "Qwen3.6 35B-A3B (Q8_0)"
+rank = 30
+license = "Apache-2.0"
+params_total_b = 35.0
+params_active_b = 3.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+
+[[model.files]]
+name = "qwen3.6-35b-a3b-q8_0.gguf"
+bytes = 37802149152
+sha256 = "dbc0f60fd67100ade99979268e58d1fa8a2452cb6e632dc23e01d03436526f15"
+urls = [
+  "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:dbc0f60fd67100ade99979268e58d1fa8a2452cb6e632dc23e01d03436526f15",
+]

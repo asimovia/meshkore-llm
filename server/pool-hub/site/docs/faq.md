@@ -5,7 +5,9 @@
 MeshKore LLM is a collaborative pool. Machines lend part of their memory,
 and together they serve one open-weights model that none of them could hold
 alone. The hub at llm.meshkore.com plans the split and carries the traffic
-between machines. Today it serves Qwen3.6 27B (Q8_0).
+between machines. It serves the strongest model the lending machines can hold: Qwen3.6
+27B (Q8_0) on one 48 GB Mac, Qwen3.6 35B-A3B (Q8_0) split over two. The
+live model is on the dashboard.
 
 ## How do I join?
 
