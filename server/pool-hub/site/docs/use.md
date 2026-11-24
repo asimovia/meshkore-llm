@@ -2,8 +2,25 @@
 
 Requests go through your own node: a running `hyverk-node` (see
 [Join](join.md)) serves an OpenAI-compatible API on `127.0.0.1:17080`.
-Only running nodes can send requests; there is no public completion
-endpoint and no API key to manage. Lending is not required to use it.
+Lending is not required to use it.
+
+Approved services without a node call the hub instead, with a key we
+issue (no anonymous access):
+
+```text
+POST https://llm.meshkore.com/v1/chat/completions
+Authorization: Bearer <key>
+GET  https://llm.meshkore.com/v1/models
+```
+
+- Same OpenAI-compatible body as the node; `"stream": true` works.
+- While no cluster serves, the answer is 503 `pool_unavailable` with
+  `Retry-After`; nothing is queued while the pool is down.
+- Requests wait in one queue (64 at most) and go out as engine slots free.
+  An accepted request is answered unless the caller hangs up; if its
+  cluster fails before answering, another one takes it. A stream broken
+  in the middle ends with an `error` event.
+- Answers name the model by its catalog id (`qwen3.6-35b-a3b-q6`).
 
 ## Endpoints
 

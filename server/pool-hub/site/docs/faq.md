@@ -41,9 +41,10 @@ Mode" in the menu if you want that too.
 ## How do I use the model?
 
 Through your own node. It serves an OpenAI-compatible endpoint on
-`http://127.0.0.1:17080/v1/chat/completions`. See [use.md](use.md). There
-is no public API. The [try-it page](https://llm.meshkore.com/try) is a
-rate-limited demonstration.
+`http://127.0.0.1:17080/v1/chat/completions`. See [use.md](use.md).
+Approved services without a node use `https://llm.meshkore.com/v1/chat/completions`
+with a key we issue; there is no anonymous API. The
+[try-it page](https://llm.meshkore.com/try) is a rate-limited demonstration.
 
 ## Is my data stored?
 

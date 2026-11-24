@@ -26,7 +26,7 @@ up, run and use a node without a human filling anything in.
 - [Stats](https://llm.meshkore.com/pool/v1/stats): JSON with model, nodes, tokens per second, requests, capacity
 - [Events](https://llm.meshkore.com/pool/v1/events): the same JSON as server-sent events, every 2 s
 - [Status](https://llm.meshkore.com/pool/v1/status): short form
-- [Try it](https://llm.meshkore.com/try): a demo page for humans, a few questions per hour (`POST /pool/v1/try` with `{"prompt": "..."}`). Not an API: to use the model, run a node
+- [Try it](https://llm.meshkore.com/try): a demo page for humans, a few questions per hour (`POST /pool/v1/try` with `{"prompt": "..."}`). Not an API: to use the model, run a node, or call `POST /v1/chat/completions` here with a key we issue (see Use)
 
 ## Source
 
