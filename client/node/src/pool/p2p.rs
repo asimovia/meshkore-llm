@@ -155,7 +155,12 @@ impl P2p {
     /// Carry one local TCP connection from the head's engine to the worker
     /// at `addr`. `Err(tcp)` gives the socket back when no direct stream
     /// could be opened, so the caller can use a hub link instead.
-    pub async fn carry(&self, tcp: TcpStream, addr: &EndpointAddr) -> Result<(), TcpStream> {
+    pub async fn carry(
+        &self,
+        tcp: TcpStream,
+        addr: &EndpointAddr,
+        meter: Option<Arc<super::link::LinkMeter>>,
+    ) -> Result<(), TcpStream> {
         let conn = match self.connection(addr).await {
             Ok(c) => c,
             Err(e) => {
@@ -173,13 +178,29 @@ impl P2p {
         };
         let _ = tcp.set_nodelay(true);
         let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
+        if let Some(m) = &meter {
+            let (path, rtt) = path_of(&conn);
+            *m.path.lock().unwrap() = path;
+            m.rtt_ms.store(rtt.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (m_up, m_down) = (meter.clone(), meter);
         let up = async {
-            let r = tokio::io::copy(&mut tcp_rd, &mut send).await;
+            let r = super::link::copy_noting(&mut tcp_rd, &mut send, || {
+                if let Some(m) = &m_up {
+                    m.sent();
+                }
+            })
+            .await;
             let _ = send.finish();
             r
         };
         let down = async {
-            let r = tokio::io::copy(&mut recv, &mut tcp_wr).await;
+            let r = super::link::copy_noting(&mut recv, &mut tcp_wr, || {
+                if let Some(m) = &m_down {
+                    m.received();
+                }
+            })
+            .await;
             let _ = tcp_wr.shutdown().await;
             r
         };

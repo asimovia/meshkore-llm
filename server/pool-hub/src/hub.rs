@@ -363,9 +363,23 @@ pub struct NodeInfo {
     /// Part of `share_bytes` in system RAM, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_ram_bytes: Option<u64>,
+    /// The head's RPC link to this worker, measured on the real stream
+    /// (POOL21): path, round trip, and how long the head waits on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkInfo>,
     pub engine: Option<&'static str>,
     pub online_secs: u64,
     pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkInfo {
+    pub path: String,
+    pub rtt_ms: u64,
+    pub waits: u64,
+    pub wait_ms: u64,
+    /// Average wait per round trip: network both ways plus the worker's compute.
+    pub ms_per_wait: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -885,6 +899,16 @@ impl PoolHub {
                     role: member.map(|(_, i)| if i == 0 { "head" } else { "worker" }),
                     share_bytes: member.map(|(g, i)| g.plan.members[i].share_bytes),
                     share_ram_bytes: member.map(|(g, i)| g.plan.members[i].ram_bytes).filter(|b| *b > 0),
+                    link: member.and_then(|(g, _)| {
+                        let l = g.stats.as_ref()?.links.iter().find(|l| &l.node_id == id)?;
+                        Some(LinkInfo {
+                            path: l.path.clone(),
+                            rtt_ms: l.rtt_ms,
+                            waits: l.waits,
+                            wait_ms: l.wait_ms,
+                            ms_per_wait: if l.waits > 0 { l.wait_ms as f64 / l.waits as f64 } else { 0.0 },
+                        })
+                    }),
                     engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
                     online_secs: now.duration_since(n.joined).as_secs(),
                     version: n.hello.version.clone(),
@@ -1618,6 +1642,28 @@ mod tests {
         }
     }
 
+    /// POOL21: the head's link measurements show up on the worker's row.
+    #[test]
+    fn head_link_measurements_reach_the_worker_row() {
+        let hub = hub(Duration::ZERO);
+        let (head, worker, gen) = serving_pair(&hub);
+        let link = hyverk_pool::protocol::LinkStats {
+            node_id: worker.id(),
+            path: "direct".into(),
+            rtt_ms: 9,
+            waits: 100,
+            wait_ms: 2500,
+        };
+        hub.on_message(&head.id(), ToCoordinator::Stats(HeadStats { generation: gen, links: vec![link], ..Default::default() }));
+        let stats = hub.stats();
+        let row = stats.nodes.iter().find(|n| worker.id().starts_with(&n.id)).unwrap();
+        let l = row.link.as_ref().expect("worker row carries the link");
+        assert_eq!((l.path.as_str(), l.rtt_ms, l.ms_per_wait), ("direct", 9, 25.0));
+        // Negative control: the head's own row has no link.
+        let head_row = stats.nodes.iter().find(|n| head.id().starts_with(&n.id)).unwrap();
+        assert!(head_row.link.is_none());
+    }
+
     /// A node in the pool invites another engine's endpoint onto our relay
     /// for a while. Negative controls: a stranger cannot invite, a bad id is
     /// refused, an expired invite no longer passes, and an uninvited id never did.
@@ -1761,6 +1807,7 @@ mod tests {
             prompt_tokens_total: 10,
             predicted_tokens_total: tok,
             predicted_tps: 25.0,
+            links: vec![],
         };
         hub.on_message(&head.id(), ToCoordinator::Stats(s(1, 100)));
         hub.on_message(&worker.id(), ToCoordinator::Stats(s(999, 999_999)));

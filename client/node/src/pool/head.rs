@@ -35,6 +35,8 @@ pub struct HeadCtx {
     /// f64 bits of the last nonzero generation speed. llama.cpp resets its
     /// gauge between scrapes, so an idle engine would otherwise report 0.
     last_tps: AtomicU64,
+    /// RPC links to this head's workers, by worker node id (POOL21).
+    pub links: Vec<(String, Arc<super::link::LinkMeter>)>,
 }
 
 impl HeadCtx {
@@ -46,6 +48,7 @@ impl HeadCtx {
             requests_total: AtomicU64::new(0),
             active: AtomicU32::new(0),
             last_tps: AtomicU64::new(0),
+            links: Vec::new(),
         }
     }
 }
@@ -199,6 +202,7 @@ pub async fn stats(ctx: &HeadCtx) -> HeadStats {
         }
     }
     s.predicted_tps = f64::from_bits(ctx.last_tps.load(Ordering::Relaxed));
+    s.links = ctx.links.iter().map(|(id, m)| m.snapshot(id)).collect();
     s
 }
 

@@ -569,6 +569,7 @@ impl Session {
                     return Err(format!("split has {} entries for {devices} devices", split_bytes.len()));
                 }
                 let mut forwarders = Vec::new();
+                let mut meters = Vec::with_capacity(peers.len());
                 let mut rpc = Vec::with_capacity(peers.len());
                 for p in peers {
                     match &p.direct {
@@ -578,9 +579,18 @@ impl Session {
                                 .p2p
                                 .clone()
                                 .and_then(|p2p| p.peer.as_deref().and_then(super::p2p::parse_addr).map(|addr| (p2p, addr)));
-                            let f = Forwarder::bind(self.rt.clone(), p.node_id.clone(), LinkPurpose::Rpc, a.generation, direct)
-                                .await
-                                .map_err(|e| format!("RPC forwarder: {e}"))?;
+                            let meter = super::link::LinkMeter::new();
+                            meters.push((p.node_id.clone(), meter.clone()));
+                            let f = Forwarder::bind_metered(
+                                self.rt.clone(),
+                                p.node_id.clone(),
+                                LinkPurpose::Rpc,
+                                a.generation,
+                                direct,
+                                Some(meter),
+                            )
+                            .await
+                            .map_err(|e| format!("RPC forwarder: {e}"))?;
                             rpc.push(f.addr.to_string());
                             forwarders.push(f);
                         }
@@ -617,7 +627,9 @@ impl Session {
                 tokio::select! {
                     _ = cancel.cancelled() => { engine.stop().await; Ok(None) }
                     r = engine::wait_healthy(&engine, &base, HEAD_START_TIMEOUT) => r.map(|_| {
-                        let ctx = Arc::new(HeadCtx::new(a.generation, base, key));
+                        let mut ctx = HeadCtx::new(a.generation, base, key);
+                        ctx.links = meters;
+                        let ctx = Arc::new(ctx);
                         Some(Up { engine, head: Some(ctx), _forwarders: forwarders })
                     }),
                 }

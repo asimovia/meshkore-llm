@@ -245,6 +245,26 @@ pub struct HeadStats {
     pub predicted_tokens_total: u64,
     /// Average single-stream generation speed reported by the engine.
     pub predicted_tps: f64,
+    /// The head's RPC links to its workers, measured on the real stream
+    /// (POOL21). Older heads send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkStats>,
+}
+
+/// One head-to-worker RPC link, cumulative for the generation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkStats {
+    pub node_id: String,
+    /// `direct` (iroh, IP path), `relay` (iroh through our relay) or `hub`
+    /// (WebSocket link through the hub).
+    pub path: String,
+    /// Round trip the transport reports; 0 when unknown (hub links).
+    pub rtt_ms: u64,
+    /// Times the head sent commands and then waited for an answer.
+    pub waits: u64,
+    /// Total time the head spent waiting on this worker, in milliseconds:
+    /// network both ways plus the worker's compute.
+    pub wait_ms: u64,
 }
 
 /// `POST /pool/v1/route` response: where the owner's request goes.

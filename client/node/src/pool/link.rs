@@ -164,6 +164,98 @@ pub async fn splice_seeding(tcp: TcpStream, ws: Ws, seeder: Arc<super::seed::See
     }
 }
 
+/// What one head-to-worker RPC link costs, measured on the real stream
+/// (POOL21): a wait starts when the head sends after an answer and ends at
+/// the first answer byte. Network both ways plus the worker's compute.
+#[derive(Default)]
+pub struct LinkMeter {
+    pub path: std::sync::Mutex<&'static str>,
+    pub rtt_ms: std::sync::atomic::AtomicU64,
+    pub waits: std::sync::atomic::AtomicU64,
+    pub wait_us: std::sync::atomic::AtomicU64,
+    pending: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl LinkMeter {
+    pub fn new() -> Arc<Self> {
+        let m = Self::default();
+        *m.path.lock().unwrap() = "none";
+        Arc::new(m)
+    }
+
+    /// The head wrote to the worker.
+    pub fn sent(&self) {
+        let mut p = self.pending.lock().unwrap();
+        if p.is_none() {
+            *p = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Bytes came back from the worker.
+    pub fn received(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(t) = self.pending.lock().unwrap().take() {
+            self.waits.fetch_add(1, Relaxed);
+            self.wait_us.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self, node_id: &str) -> hyverk_pool::protocol::LinkStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        hyverk_pool::protocol::LinkStats {
+            node_id: node_id.to_string(),
+            path: self.path.lock().unwrap().to_string(),
+            rtt_ms: self.rtt_ms.load(Relaxed),
+            waits: self.waits.load(Relaxed),
+            wait_ms: self.wait_us.load(Relaxed) / 1000,
+        }
+    }
+}
+
+/// `tokio::io::copy` that calls `on_chunk` after each chunk it moves.
+pub async fn copy_noting<R, W>(rd: &mut R, wr: &mut W, on_chunk: impl Fn()) -> io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; COPY_BUF];
+    let mut total = 0u64;
+    loop {
+        let n = rd.read(&mut buf).await?;
+        if n == 0 {
+            wr.flush().await?;
+            return Ok(total);
+        }
+        wr.write_all(&buf[..n]).await?;
+        wr.flush().await?;
+        on_chunk();
+        total += n as u64;
+    }
+}
+
+/// [`splice`] for the head's side of an RPC link, measured by `meter`.
+pub async fn splice_metered(tcp: TcpStream, ws: Ws, meter: Arc<LinkMeter>) {
+    use tokio::io::AsyncWriteExt;
+    let _ = tcp.set_nodelay(true);
+    *meter.path.lock().unwrap() = "hub";
+    let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
+    let (mut ws_rd, mut ws_wr) = tokio::io::split(WsIo::new(ws));
+    let (m_up, m_down) = (meter.clone(), meter);
+    let up = async move {
+        let r = copy_noting(&mut tcp_rd, &mut ws_wr, || m_up.sent()).await;
+        let _ = ws_wr.shutdown().await;
+        r
+    };
+    let down = async move {
+        let r = copy_noting(&mut ws_rd, &mut tcp_wr, || m_down.received()).await;
+        let _ = tcp_wr.shutdown().await;
+        r
+    };
+    let (u, d) = tokio::join!(up, down);
+    debug!(up = ?u.ok(), down = ?d.ok(), "Metered RPC link closed");
+}
+
 /// Local TCP port whose connections each become a link to one node.
 /// Stops accepting when dropped; open links run until their ends close.
 pub struct Forwarder {
@@ -181,22 +273,38 @@ impl Forwarder {
         generation: u64,
         direct: Option<(Arc<super::p2p::P2p>, iroh::EndpointAddr)>,
     ) -> io::Result<Self> {
+        Self::bind_metered(rt, to, purpose, generation, direct, None).await
+    }
+
+    /// [`Forwarder::bind`] whose connections report to `meter` (RPC links
+    /// of a head, POOL21).
+    pub async fn bind_metered(
+        rt: Arc<Runtime>,
+        to: String,
+        purpose: LinkPurpose,
+        generation: u64,
+        direct: Option<(Arc<super::p2p::P2p>, iroh::EndpointAddr)>,
+        meter: Option<Arc<LinkMeter>>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { break };
-                let (rt, to, direct) = (rt.clone(), to.clone(), direct.clone());
+                let (rt, to, direct, meter) = (rt.clone(), to.clone(), direct.clone(), meter.clone());
                 tokio::spawn(async move {
                     let tcp = match direct {
-                        Some((p2p, peer)) => match p2p.carry(tcp, &peer).await {
+                        Some((p2p, peer)) => match p2p.carry(tcp, &peer, meter.clone()).await {
                             Ok(()) => return,
                             Err(tcp) => tcp,
                         },
                         None => tcp,
                     };
                     match dial(&rt, &to, purpose, generation).await {
-                        Ok(ws) => splice(tcp, ws).await,
+                        Ok(ws) => match meter {
+                            Some(m) => splice_metered(tcp, ws, m).await,
+                            None => splice(tcp, ws).await,
+                        },
                         Err(e) => debug!(error = %e, purpose = purpose.as_str(), "Link refused"),
                     }
                 });
@@ -289,5 +397,44 @@ mod tests {
         // Reading lets the server answer the client's close frame.
         while let Some(Ok(_)) = server.next().await {}
         tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn meter_counts_one_wait_per_round_trip() {
+        let m = LinkMeter::new();
+        m.sent();
+        m.sent(); // more commands before the answer: still one wait
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        m.received();
+        m.received(); // more answer bytes: no new wait
+        let s = m.snapshot("w");
+        assert_eq!(s.waits, 1);
+        assert!(s.wait_ms >= 25, "{}", s.wait_ms);
+        // Negative control: an answer with nothing sent is not a wait.
+        let idle = LinkMeter::new();
+        idle.received();
+        assert_eq!(idle.snapshot("w").waits, 0);
+    }
+
+    #[tokio::test]
+    async fn copy_noting_moves_everything_and_notes_chunks() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let notes = std::sync::atomic::AtomicU64::new(0);
+        let writer = async move {
+            use tokio::io::AsyncWriteExt;
+            a.write_all(&[7u8; 1000]).await.unwrap();
+        };
+        let mut out = Vec::new();
+        let (_, n) = tokio::join!(writer, copy_noting(&mut b, &mut out, || {
+            notes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        assert_eq!(n.unwrap(), 1000);
+        assert_eq!(out, vec![7u8; 1000]);
+        assert!(notes.load(std::sync::atomic::Ordering::Relaxed) >= 1);
     }
 }
