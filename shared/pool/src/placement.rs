@@ -304,7 +304,12 @@ fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize,
     let mut plans = Vec::new();
     loop {
         if min_members <= 1 {
-            if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= footprint) {
+            // A machine whose GPU holds the model alone; RAM only if none.
+            let alone = free
+                .iter()
+                .rposition(|c| c.accel_bytes >= footprint)
+                .or_else(|| free.iter().rposition(|c| c.budget_bytes >= footprint));
+            if let Some(i) = alone {
                 let c = free.remove(i);
                 if let Some(p) = plan_for(model, &[c]) {
                     plans.push(p);
@@ -323,7 +328,13 @@ fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize,
             let last_slot = chosen.len() + 1 >= min_members;
             if need == 0 {
                 chosen.push(free.pop().expect("not empty"));
-            } else if let Some(i) = free.iter().rposition(|c| last_slot && c.budget_bytes >= need) {
+            } else if let Some(i) = free
+                .iter()
+                .rposition(|c| last_slot && c.accel_bytes >= need)
+                .or_else(|| free.iter().rposition(|c| last_slot && c.budget_bytes >= need))
+            {
+                // The smallest machine whose GPU covers the rest; one that
+                // needs its RAM for it only when no GPU does (POOL28).
                 chosen.push(free.remove(i));
                 need = 0;
             } else {
@@ -455,6 +466,22 @@ mod tests {
         let plan = best_fit(&catalog(), &roomy, &fixed("mid").with_min_members(2)).unwrap();
         assert!(plan.members.iter().all(|m| m.ram_bytes == 0));
         assert_within_budgets(&plan, &roomy, 40 * GIB);
+    }
+
+    #[test]
+    fn closing_machine_covers_the_rest_with_its_gpu_when_one_can() {
+        // Two Macs of 23 and a PC of 7 GPU + 12 RAM. The PC is smaller and
+        // covers the 17 left after the first Mac only with its RAM; the
+        // second Mac covers it with its GPU, so it closes the copy.
+        let nodes = [node("m1", 23), node("m2", 23), pc("pc", 7, 12)];
+        let d = decide_clusters(&catalog(), &nodes, &[], true, &fixed("mid").with_min_members(2));
+        assert_eq!(d.start.len(), 1);
+        assert!(d.start[0].contains("m1") && d.start[0].contains("m2"), "{:?}", d.start[0]);
+        assert!(d.start[0].members.iter().all(|m| m.ram_bytes == 0));
+        // Negative control: without the second Mac, the PC's RAM closes it.
+        let d = decide_clusters(&catalog(), &[node("m1", 23), pc("pc", 7, 19)], &[], true, &fixed("mid").with_min_members(2));
+        assert_eq!(d.start.len(), 1);
+        assert!(d.start[0].members.iter().any(|m| m.ram_bytes > 0));
     }
 
     #[test]
