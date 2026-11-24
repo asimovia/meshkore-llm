@@ -289,6 +289,20 @@ pub fn decide_clusters(
         if fresh.len() > serving_target + start.len() {
             return ClusterDecision { keep: vec![], start: fresh };
         }
+        // Same number of copies, but the current layout runs layers on a
+        // CPU that a fresh one keeps on GPUs: move, the pool is stable.
+        let ram_of = |plans: &mut dyn Iterator<Item = &Plan>| -> u64 {
+            plans.flat_map(|p| p.members.iter()).map(|m| m.ram_bytes).sum()
+        };
+        let now_ram = ram_of(&mut keep.iter().map(|&i| current[i]).chain(start.iter()));
+        if !fresh.is_empty()
+            && fresh.len() == keep.len() + start.len()
+            && keep.iter().all(|&i| current[i].model_id == target.id)
+            && now_ram > 0
+            && ram_of(&mut fresh.iter()) == 0
+        {
+            return ClusterDecision { keep: vec![], start: fresh };
+        }
     }
     ClusterDecision { keep, start }
 }
@@ -482,6 +496,28 @@ mod tests {
         let d = decide_clusters(&catalog(), &[node("m1", 23), pc("pc", 7, 19)], &[], true, &fixed("mid").with_min_members(2));
         assert_eq!(d.start.len(), 1);
         assert!(d.start[0].members.iter().any(|m| m.ram_bytes > 0));
+    }
+
+    #[test]
+    fn a_stable_pool_moves_cpu_layers_back_to_gpus() {
+        // The Mac + PC copy formed while the second Mac was away; it runs
+        // 3 GiB on the PC's CPU.
+        let first = [node("m1", 30), pc("pc", 7, 12)];
+        let with_ram = best_fit(&catalog(), &first, &fixed("mid").with_min_members(2)).unwrap();
+        assert!(with_ram.members.iter().any(|m| m.ram_bytes > 0));
+        let all = [node("m1", 30), node("m2", 23), pc("pc", 7, 12)];
+        let policy = fixed("mid").with_min_members(2);
+        // Not stable yet: keep it.
+        assert_eq!(decide_clusters(&catalog(), &all, &[&with_ram], false, &policy).keep, vec![0]);
+        // Stable: the two Macs hold it on GPUs alone.
+        let d = decide_clusters(&catalog(), &all, &[&with_ram], true, &policy);
+        assert!(d.keep.is_empty());
+        assert_eq!(d.start.len(), 1);
+        assert!(d.start[0].members.iter().all(|m| m.ram_bytes == 0));
+        // Negative control: when no GPU-only layout exists, nothing moves.
+        let d = decide_clusters(&catalog(), &first, &[&with_ram], true, &policy);
+        assert_eq!(d.keep, vec![0]);
+        assert!(d.start.is_empty());
     }
 
     #[test]

@@ -566,10 +566,25 @@ impl PoolHub {
                     warn!(node = %short(node_id), generation, %detail, "Engine failed");
                 }
                 let head_ready = node_id == g.plan.head() && state == EngineState::Ready;
+                // A worker whose engine starts again under a head that is
+                // already connected to it: the head's RPC session points at
+                // the dead server and aborts on the next request. Reform the
+                // copy now instead of waiting for that.
+                let restarted = g.head_sent
+                    && node_id != g.plan.head()
+                    && g.states.get(node_id) == Some(&EngineState::Ready)
+                    && matches!(state, EngineState::Starting | EngineState::Downloading { .. });
                 g.states.insert(node_id.to_string(), state);
                 if head_ready && !g.serving {
                     g.serving = true;
                     info!(generation, model = %g.model.id, members = g.plan.members.len(), "Pool serving");
+                }
+                if restarted {
+                    warn!(node = %short(node_id), generation, "Worker engine restarted under its head; reforming the copy");
+                    if let Some(i) = inner.clusters.iter().position(|g| g.id == generation) {
+                        let g = inner.clusters.remove(i);
+                        release(&mut inner, g);
+                    }
                 }
                 if failed {
                     let pause = if blocked { self.cfg.blocked_cooldown } else { self.cfg.failure_cooldown };
@@ -1551,6 +1566,25 @@ mod tests {
             assert_eq!(peers.len(), 1);
             assert_eq!(peers[0].devices, 2);
             assert_eq!(split_bytes, vec![30 * GIB, 7 * GIB, 3 * GIB]);
+        }
+    }
+
+    /// A worker's node crashed and came back: its engine starts again while
+    /// the head still holds the old RPC session. The copy is reformed.
+    /// Negative control: a worker that comes back with its engine still
+    /// ready (POOL27 grace) keeps the copy.
+    #[test]
+    fn a_worker_engine_restart_reforms_the_copy() {
+        for (state, reformed) in [(EngineState::Starting, true), (EngineState::Ready, false)] {
+            let hub = hub(Duration::ZERO);
+            let (_head, worker, gen) = serving_pair(&hub);
+            assert_eq!(hub.status().generation, Some(gen));
+            hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: state.clone() });
+            let now = hub.status().generation;
+            assert_eq!(now != Some(gen), reformed, "{state:?}");
+            if reformed {
+                assert!(now.is_some(), "a new copy forms right away");
+            }
         }
     }
 
