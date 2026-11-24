@@ -167,6 +167,9 @@ pub struct PoolHub {
     replay: Mutex<HashMap<String, u64>>,
     started: Instant,
     pub relay_bytes: AtomicU64,
+    /// Woken whenever a front-door slot frees or the clusters change
+    /// (POOL29), so queued requests look again.
+    pub front_notify: tokio::sync::Notify,
 }
 
 struct NodeEntry {
@@ -244,6 +247,8 @@ struct Inner {
     traffic: Traffic,
     /// Endpoint ids a connected node invited onto our relay, until when.
     relay_guests: HashMap<String, Instant>,
+    /// Front-door requests running, per generation (POOL29).
+    front_active: HashMap<u64, u32>,
 }
 
 struct Bucket {
@@ -290,6 +295,28 @@ impl Drop for LinkGuard {
 /// Opener id of the hub's own links (the try-it page). Node ids are hex
 /// public keys, so this can never collide with one.
 pub const DEMO_OPENER: &str = "hub-demo";
+/// Opener id of the front door's links (POOL29).
+pub const FRONT_OPENER: &str = "hub-front";
+
+/// One front-door request holding a slot on a cluster. Dropping it frees
+/// the slot and wakes the queue.
+pub struct FrontSlot {
+    hub: Arc<PoolHub>,
+    pub generation: u64,
+    pub head: String,
+}
+
+impl Drop for FrontSlot {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.hub.inner.lock().unwrap();
+            if let Some(n) = inner.front_active.get_mut(&self.generation) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        self.hub.front_notify.notify_waiters();
+    }
+}
 
 /// The cluster that answered a try-it request, summed over its machines.
 #[derive(Debug, Clone, Serialize)]
@@ -436,11 +463,13 @@ impl PoolHub {
                 pool_changed_at: now,
                 benched_until: HashMap::new(),
                 relay_guests: HashMap::new(),
+                front_active: HashMap::new(),
                 traffic: Traffic::default(),
             }),
             replay: Mutex::new(HashMap::new()),
             started: now,
             relay_bytes: AtomicU64::new(0),
+            front_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -744,6 +773,56 @@ impl PoolHub {
     /// Open an API link from the hub itself to the current head, for the
     /// public try-it page. The head serves it like any member's link; the
     /// opener id is [`DEMO_OPENER`], which is never a node.
+    /// Whether any cluster answers requests now.
+    pub fn is_serving(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.clusters.iter().any(|g| g.serving && inner.nodes.contains_key(g.plan.head()))
+    }
+
+    /// Whether a cluster serves or is forming: requests already accepted
+    /// keep waiting through a reform; new ones are refused only when this
+    /// is false and nothing serves.
+    pub fn has_clusters(&self) -> bool {
+        !self.inner.lock().unwrap().clusters.is_empty()
+    }
+
+    /// A free front-door slot on a serving cluster (POOL29): the strongest
+    /// model, then the cluster with the most free slots. A cluster takes as
+    /// many front-door requests at once as its engine has slots.
+    pub fn reserve_front_slot(self: &Arc<Self>) -> Option<FrontSlot> {
+        let mut inner = self.inner.lock().unwrap();
+        let Inner { nodes, clusters, front_active, .. } = &mut *inner;
+        let g = clusters
+            .iter()
+            .filter(|g| g.serving && nodes.contains_key(g.plan.head()))
+            .filter(|g| front_active.get(&g.id).copied().unwrap_or(0) < g.model.parallel.max(1))
+            .max_by(|a, b| {
+                let free = |g: &Generation| g.model.parallel.max(1) - front_active.get(&g.id).copied().unwrap_or(0);
+                a.model.rank.cmp(&b.model.rank).then(free(a).cmp(&free(b))).then(b.id.cmp(&a.id))
+            })?;
+        let (generation, head) = (g.id, g.plan.head().to_string());
+        *front_active.entry(generation).or_insert(0) += 1;
+        Some(FrontSlot { hub: self.clone(), generation, head })
+    }
+
+    /// Open an API link from the hub to the head of `generation`.
+    pub fn open_front_link(self: &Arc<Self>, generation: u64) -> Result<(String, String, LinkGuard), LinkError> {
+        let mut inner = self.inner.lock().unwrap();
+        let Inner { nodes, clusters, traffic, .. } = &mut *inner;
+        let g = clusters.iter().find(|g| g.id == generation && g.serving).ok_or(LinkError::NotServing)?;
+        let head = g.plan.head().to_string();
+        let stream = identity::random_nonce();
+        let offer = ToNode::Link(LinkOffer {
+            stream: stream.clone(),
+            from: FRONT_OPENER.to_string(),
+            purpose: LinkPurpose::Api,
+            generation,
+        });
+        nodes.get(&head).ok_or(LinkError::TargetGone)?.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        traffic.links_active += 1;
+        Ok((stream, head, LinkGuard { hub: self.clone(), from: FRONT_OPENER.to_string(), purpose: LinkPurpose::Api }))
+    }
+
     pub fn open_demo_link(self: &Arc<Self>) -> Result<(String, String, LinkGuard, DemoCluster), LinkError> {
         let mut inner = self.inner.lock().unwrap();
         let Inner { nodes, clusters, traffic, .. } = &mut *inner;
@@ -1047,6 +1126,9 @@ impl PoolHub {
         for g in inner.clusters.iter_mut() {
             maybe_send_head(&inner.nodes, g);
         }
+        let live: std::collections::HashSet<u64> = inner.clusters.iter().map(|g| g.id).collect();
+        inner.front_active.retain(|g, n| live.contains(g) || *n > 0);
+        self.front_notify.notify_waiters();
     }
 
     fn start_generation(&self, inner: &mut Inner, plan: Plan, now: Instant) {
@@ -1640,6 +1722,39 @@ mod tests {
                 assert!(now.is_some(), "a new copy forms right away");
             }
         }
+    }
+
+    /// POOL29: a cluster takes as many front-door requests as its engine has
+    /// slots; a freed slot is taken by the oldest waiting request; nothing
+    /// is reserved while no cluster serves.
+    #[tokio::test]
+    async fn front_door_slots_follow_engine_slots_in_fifo_order() {
+        use crate::front::{wait_turn, Queue};
+        let hub = hub(Duration::ZERO);
+        assert!(!hub.is_serving());
+        assert!(hub.reserve_front_slot().is_none(), "nothing serves: no slot");
+        let (_h, _w, gen) = serving_pair(&hub);
+        assert!(hub.is_serving());
+        // The test model has 2 slots.
+        let a = hub.reserve_front_slot().unwrap();
+        let b = hub.reserve_front_slot().unwrap();
+        assert_eq!((a.generation, b.generation), (gen, gen));
+        assert!(hub.reserve_front_slot().is_none(), "full cluster");
+
+        let q = Queue::default();
+        let t1 = q.join().unwrap();
+        let t2 = q.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hub2 = hub.clone();
+        let second = async { wait_turn(&hub2, &q, &t2, deadline).await };
+        let first = async { wait_turn(&hub, &q, &t1, deadline).await };
+        drop(a); // one slot frees: the first ticket must get it
+        let (s1, s2) = tokio::join!(first, async {
+            tokio::time::timeout(Duration::from_millis(800), second).await
+        });
+        assert!(s1.is_some(), "oldest request gets the freed slot");
+        assert!(s2.is_err(), "the second waits while the cluster is full");
+        drop(b);
     }
 
     /// POOL21: the head's link measurements show up on the worker's row.

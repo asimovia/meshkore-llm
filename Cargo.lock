@@ -2511,6 +2511,7 @@ version = "0.1.0"
 dependencies = [
  "axum 0.8.8",
  "futures-util",
+ "hex",
  "http-body-util",
  "hyper 1.9.0",
  "hyper-util",
@@ -2518,6 +2519,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.24.0",

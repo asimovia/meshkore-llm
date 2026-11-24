@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod demo;
+pub mod front;
 pub mod hub;
 pub mod relay;
 pub mod site;

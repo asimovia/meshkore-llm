@@ -173,13 +173,13 @@ async fn ask(socket: WebSocket, body: String) -> Result<serde_json::Value, Strin
 }
 
 /// An axum WebSocket as a byte stream: each binary frame is a chunk.
-struct AxumWsIo {
+pub struct AxumWsIo {
     ws: WebSocket,
     rd: Bytes,
 }
 
 impl AxumWsIo {
-    fn new(ws: WebSocket) -> Self {
+    pub fn new(ws: WebSocket) -> Self {
         Self { ws, rd: Bytes::new() }
     }
 }

@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 hyverk-pool = { path = "../../shared/pool" }
+sha2 = "0.10"
+hex = "0.4"
 axum = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7"
