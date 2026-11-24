@@ -102,6 +102,37 @@ The hub (`server/pool-hub`) also serves a live dashboard and Markdown docs
 written for agents (`site/llms.txt`, `site/docs/`). Runbook:
 `scripts/POOL.md`.
 
+#### Benchmark: the pool as a text classifier (2026-11-24)
+
+Use case: decide whether a public forum post is worth answering. Each post
+goes with a ~6,400-character relevance rubric (about 1,960 input tokens in
+all); the model returns JSON with a 0-10 score, the reason and the matching
+topic. Score 9 or more makes the post a candidate. Thirty real posts with
+known scores, one at a time, streamed, temperature 0, thinking off, against
+a large hosted reasoning model as reference; a second strong model judged
+the disagreements.
+
+Pool: Qwen3.6 35B-A3B Q6_K on two 48 GB Apple Silicon Macs (an RTX 4060 PC
+lending as standby).
+
+| | Baseline | Node 0.1.11 | Hosted reference |
+|---|---|---|---|
+| Valid JSON at first try | 30/30 | 30/30 | 30/30 |
+| Output speed (median) | 2.1 tok/s | 9.0 tok/s (8.2-12.1) | — |
+| First token (median) | 26 s | 7 s | — |
+| Time per post (median / max) | 70 / 460 s | 16.5 / 21 s | 10 / 19 s |
+| Dropped or cut streams | 6 / 2 | 0 / 0 | — |
+
+- Quality was the same in every version: score within ±1 of the reference
+  in 22-24 of 30, same candidate decision in 24/30, same topic in 15/15.
+  The pool is a little stricter (bias -0.4 to -0.5) and uses ~82 output
+  tokens per answer. In the 8 strong disagreements the judge sided with
+  the pool in 6, with the reference in 1, one tie.
+- The speed-up came from the head keeping its weights resident
+  (`--load-mode none`) and a host freed from memory pressure.
+- Open: first token still ~7 s although ~1,700 of the ~1,960 input tokens
+  hit the prompt cache; thinking-on requests were cut mid-stream.
+
 ## MeshKore Standard
 
 This repo adopts the [MeshKore Standard](https://meshkore.com/standard) for agentic collaboration:
