@@ -175,6 +175,13 @@ pub fn head_args(h: &HeadSpec) -> Vec<String> {
         "-ctv".into(),
         KV_CACHE_TYPE.into(),
         "--jinja".into(),
+        // Weights in engine buffers, not a file mapping (b12606 spells
+        // --no-mmap as `--load-mode none`): under memory
+        // pressure macOS evicts mapped pages and the head reads them back
+        // from disk on every token (node-mac2, 2026-11-24: 2.4 GB/s of
+        // page-ins, 733 ms per token). The budget already sized this share.
+        "--load-mode".into(),
+        "none".into(),
         "--metrics".into(),
         "--no-webui".into(),
     ]);
@@ -456,6 +463,7 @@ mod tests {
         assert_eq!(value_after(&args, "--rpc"), Some("10.0.0.10:50052,10.0.0.11:50052"));
         assert_eq!(value_after(&args, "-ts"), Some("1024,2048,3072"));
         assert_eq!(value_after(&args, "--fit"), Some("off"));
+        assert_eq!(value_after(&args, "--load-mode"), Some("none"), "head weights must not be a file mapping");
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert!(pos("--rpc") < pos("-dev"), "RPC devices exist only after --rpc is parsed");
     }
