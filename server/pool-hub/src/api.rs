@@ -37,6 +37,15 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Nodes ping every 10 s; three missed pings means the node is gone even if
 /// TCP has not noticed yet, and only that node's cluster is replanned.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `HYVERK_POOL_IDLE_SECS` overrides [`IDLE_TIMEOUT`]: some company proxies
+/// hold a busy machine's small frames for longer than three pings.
+fn idle_timeout() -> Duration {
+    static T: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("HYVERK_POOL_IDLE_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(IDLE_TIMEOUT)
+    })
+}
 /// Control messages are small; anything larger is not a pool message.
 const MAX_CONTROL_FRAME: usize = 64 * 1024;
 /// Nodes send link frames of at most 256 KiB; the margin covers older nodes.
@@ -47,6 +56,7 @@ pub fn router() -> Router<AppState> {
         .route(WS_PATH, get(ws_upgrade))
         .route(LINK_PATH, get(link))
         .route(ROUTE_PATH, post(route))
+        .route("/pool/v1/relay-access", post(relay_access))
         .route("/pool/v1/status", get(status))
         .route("/pool/v1/stats", get(stats))
         .route("/pool/v1/events", get(events))
@@ -125,6 +135,17 @@ fn authenticate(s: &AppState, headers: &HeaderMap, method: &str, path: &str, bod
         return Err(error(StatusCode::UNAUTHORIZED, "nonce already used"));
     }
     Ok(signed.node)
+}
+
+/// Access check for our iroh relay (iroh-relay `access.http`): `true` only
+/// for an endpoint id of a node in the pool now.
+async fn relay_access(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let id = headers.get("x-iroh-endpoint-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if s.hub.relay_allowed(id) {
+        (StatusCode::OK, "true").into_response()
+    } else {
+        (StatusCode::FORBIDDEN, "false").into_response()
+    }
 }
 
 async fn route(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -249,7 +270,7 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
     });
 
     loop {
-        let msg = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
+        let msg = match tokio::time::timeout(idle_timeout(), stream.next()).await {
             Ok(Some(Ok(m))) => m,
             Ok(_) => break,
             Err(_) => {

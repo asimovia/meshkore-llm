@@ -330,7 +330,7 @@ pub async fn run_pool_node(
         }
         _ => Catalog::builtin(),
     });
-    let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?);
+    let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?.own_sources_only(pool.own_sources_only));
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
     {
@@ -339,7 +339,7 @@ pub async fn run_pool_node(
     }
     // Direct links are off on a trusted LAN (direct RPC) and when the
     // endpoint cannot bind; hub links always work.
-    let p2p = if pool.transport == PoolTransport::Direct { None } else { p2p::P2p::start(rt.state_dir.root()).await };
+    let p2p = if pool.transport == PoolTransport::Direct { None } else { p2p::P2p::start(rt.state_dir.root(), &config.coordinator_url).await };
     let sess = session::Session {
         rt: rt.clone(),
         catalog,

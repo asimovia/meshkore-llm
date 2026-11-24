@@ -29,8 +29,8 @@ power". Before 0.1.5 the battery pause covered Low Power Mode as well.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.7-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.7-macos-arm64.dmg),
-  sha256 `b8f5b3f6abcd14a18f288ae7e53b802d33354e4d769ace91e3f5c8d32d7a9f76`.
+  [meshkore-llm-0.1.8-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.8-macos-arm64.dmg),
+  sha256 `8c8d80bd09490c7f06743274c21904c6942e7dffb93be9893b5315ce6856a60e`.
   It is not signed yet. Drag "MeshKore LLM" to Applications, and the first
   time open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
@@ -174,6 +174,17 @@ The node looks after its disk:
   the source that served the file.
 - A download that breaks resumes where it stopped, up to six tries per
   source, and the file is used only once its sha256 matches.
+- A source the network refuses (a proxy's 403 or 407, an HTML page where
+  the file should be, a certificate from a company proxy) is asked once
+  and never retried. The hub then leaves that machine out for six hours.
+- On a network that allows only our domain, add this to
+  `~/.hyverk/pool.toml` and restart the app; the node then downloads from
+  data.meshkore.com and nothing else:
+
+  ```toml
+  [node.pool]
+  own_sources_only = true
+  ```
 - Once the new model is verified, model folders the pool no longer uses
   (an older model, an abandoned partial download) are removed from
   `~/.hyverk/models/`. Files elsewhere, such as Ollama's store, are never

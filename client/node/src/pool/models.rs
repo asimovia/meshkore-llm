@@ -38,6 +38,10 @@ pub enum ModelError {
     Io(#[from] std::io::Error),
     #[error("{file}: no source left to try ({last})")]
     Unavailable { file: String, last: String },
+    /// Every source this node may use was refused by the network (a proxy
+    /// or firewall). The hub benches such a node for long (POOL27).
+    #[error("{file}: model source blocked by this network ({last})")]
+    Blocked { file: String, last: String },
     #[error("{file}: need {need_gib:.1} GiB free on {dir}, have {have_gib:.1} GiB")]
     NoSpace { file: String, dir: String, need_gib: f64, have_gib: f64 },
 }
@@ -55,6 +59,9 @@ pub struct ModelStore {
     ollama_blobs: Option<PathBuf>,
     http: reqwest::Client,
     verified: Mutex<HashMap<String, VerifiedEntry>>,
+    /// Download only from our own domain (`own_sources_only` in pool.toml),
+    /// for machines on networks that allow nothing else.
+    own_sources_only: bool,
 }
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
@@ -69,6 +76,9 @@ const ATTEMPTS_PER_URL: u32 = 6;
 enum Failure {
     Retry(String),
     Next(String),
+    /// A proxy or firewall refused it. Never retried: on managed networks
+    /// every refused request can raise a security alert for the owner.
+    Blocked(String),
 }
 
 /// What `/status` shows about model storage.
@@ -103,7 +113,12 @@ impl ModelStore {
             .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(std::io::Error::other)?;
-        Ok(Self { dir, overrides, ollama_blobs, http, verified: Mutex::new(verified) })
+        Ok(Self { dir, overrides, ollama_blobs, http, verified: Mutex::new(verified), own_sources_only: false })
+    }
+
+    pub fn own_sources_only(mut self, on: bool) -> Self {
+        self.own_sources_only = on;
+        self
     }
 
     /// Catalog models whose files are all present with the right size. Cheap:
@@ -197,8 +212,13 @@ impl ModelStore {
         let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0).min(file.bytes);
         check_space(&part, file.bytes - have)?;
 
-        let mut last = "no urls in catalog".to_string();
-        'urls: for url in &source_order(&file.urls) {
+        let mut last = "no urls in catalog this node may use".to_string();
+        let mut blocked = false;
+        let urls: Vec<String> = source_order(&file.urls)
+            .into_iter()
+            .filter(|u| !self.own_sources_only || source_rank(u) == 0)
+            .collect();
+        'urls: for url in &urls {
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -209,8 +229,15 @@ impl ModelStore {
                         warn!(%url, attempt, error = %e, retry_in_secs = wait.as_secs(), "Download broke; resuming");
                         tokio::time::sleep(wait).await;
                     }
+                    Err(Failure::Blocked(e)) => {
+                        warn!(%url, error = %e, "Model source blocked by the network; not retrying it");
+                        blocked = true;
+                        last = e;
+                        continue 'urls;
+                    }
                     Err(Failure::Retry(e)) | Err(Failure::Next(e)) => {
                         warn!(%url, error = %e, "Model source failed");
+                        blocked = false;
                         last = e;
                         continue 'urls;
                     }
@@ -225,6 +252,9 @@ impl ModelStore {
             );
             info!(file = %file.name, source = %source_label(url), %url, "Model file downloaded and verified");
             return Ok(final_path);
+        }
+        if blocked {
+            return Err(ModelError::Blocked { file: file.name.clone(), last });
         }
         Err(ModelError::Unavailable { file: file.name.clone(), last })
     }
@@ -260,9 +290,16 @@ impl ModelStore {
         if have > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        let mut resp = req.send().await.map_err(|e| Retry(e.to_string()))?;
+        let mut resp = req.send().await.map_err(|e| {
+            let text = error_chain(&e);
+            if is_tls_interception(&text) { Failure::Blocked(text) } else { Retry(text) }
+        })?;
         let status = resp.status();
         let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let header = |h| resp.headers().get(h).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        if let Some(why) = network_refusal(status.as_u16(), &header(reqwest::header::CONTENT_TYPE), &header(reqwest::header::SERVER)) {
+            return Err(Failure::Blocked(why));
+        }
         if !(status.is_success()) {
             let e = format!("HTTP {status}");
             return Err(if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS { Retry(e) } else { Next(e) });
@@ -388,6 +425,41 @@ async fn hash_prefix(path: &Path, len: u64, hasher: &mut Sha256) -> std::io::Res
 
 /// Decision 2026-11-22: our domain first, then our r2.dev URL, upstream
 /// last, whatever order the catalog lists them in. Stable within a class.
+/// Whether a response is a network's refusal rather than the source's
+/// answer: a proxy asking for credentials, a forbidden or legally blocked
+/// page, or an HTML page where a model file or a plain error was expected.
+/// Cloudflare's own error pages (our mirror) are HTML too and stay retryable.
+fn network_refusal(status: u16, content_type: &str, server: &str) -> Option<String> {
+    let html = content_type.starts_with("text/html");
+    match status {
+        407 => Some("HTTP 407: the network proxy wants credentials".into()),
+        403 | 451 => Some(format!("HTTP {status}: refused by the network or the source")),
+        200..=299 if html => Some(format!("HTTP {status} with an HTML page instead of the model file")),
+        500..=599 if html && !server.contains("cloudflare") => {
+            Some(format!("HTTP {status} with an HTML page from {}", if server.is_empty() { "an unnamed server" } else { server }))
+        }
+        _ => None,
+    }
+}
+
+/// A TLS failure that means someone else's certificate: a company proxy
+/// that inspects traffic with its own CA, which the node does not trust.
+fn is_tls_interception(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("certificate") || e.contains("unknownissuer") || e.contains("unknown issuer")
+}
+
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut src = e.source();
+    while let Some(c) = src {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        src = c.source();
+    }
+    s
+}
+
 pub fn source_order(urls: &[String]) -> Vec<String> {
     let mut v = urls.to_vec();
     v.sort_by_key(|u| source_rank(u));
@@ -635,6 +707,61 @@ mod tests {
         let err = store.ensure(&model, |_, _| {}).await.unwrap_err();
         assert!(matches!(err, ModelError::NoSpace { .. }), "{err}");
         assert!(err.to_string().contains("GiB free"));
+    }
+
+    /// A proxy's "access denied" page, counting every request it gets.
+    async fn serve_blocked(hits: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        async fn handler(State(hits): State<Arc<std::sync::atomic::AtomicUsize>>) -> axum::response::Response {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (StatusCode::FORBIDDEN, [("content-type", "text/html")], "<html>Access Denied</html>").into_response()
+        }
+        let app = axum::Router::new().route("/m", axum::routing::get(handler)).with_state(hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/m")
+    }
+
+    /// POOL27: on a managed network every refused request can raise an
+    /// alert for the owner, so a block is asked once and never retried.
+    #[tokio::test]
+    async fn a_network_block_is_asked_once() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let url = serve_blocked(hits.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let err = store.ensure(&spec(b"model", vec![url]), |_, _| {}).await.unwrap_err();
+        assert!(matches!(err, ModelError::Blocked { .. }), "{err}");
+        assert!(err.to_string().contains("blocked by this network"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn what_counts_as_a_network_block() {
+        assert!(network_refusal(407, "", "").is_some());
+        assert!(network_refusal(403, "application/xml", "cloudflare").is_some());
+        assert!(network_refusal(200, "text/html; charset=utf-8", "").is_some(), "a login page is not a model");
+        assert!(network_refusal(503, "text/html", "bluecoat").is_some());
+        // Negative controls: real answers from real sources stay retryable.
+        assert!(network_refusal(503, "text/html", "cloudflare").is_none(), "our mirror's own error page");
+        assert!(network_refusal(503, "text/plain", "").is_none());
+        assert!(network_refusal(206, "application/octet-stream", "cloudflare").is_none());
+        assert!(network_refusal(404, "application/xml", "cloudflare").is_none());
+        assert!(is_tls_interception("invalid peer certificate: UnknownIssuer"));
+        assert!(!is_tls_interception("connection reset by peer"));
+    }
+
+    #[tokio::test]
+    async fn own_sources_only_never_leaves_our_domain() {
+        let body = vec![7u8; 50_000];
+        let other = serve(Arc::new(body.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let strict = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap().own_sources_only(true);
+        let err = strict.ensure(&spec(&body, vec![other.clone()]), |_, _| {}).await.unwrap_err();
+        assert!(err.to_string().contains("no urls in catalog"), "{err}");
+        // Negative control: the same source is used without the setting.
+        let open = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        assert!(open.ensure(&spec(&body, vec![other]), |_, _| {}).await.is_ok());
     }
 
     #[test]

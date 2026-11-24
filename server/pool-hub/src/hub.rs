@@ -41,6 +41,10 @@ use tracing::{info, warn};
 const HISTORY_LEN: usize = 120;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
+/// What a node's engine failure says when its network refused the model
+/// source (the node's `ModelError::Blocked`).
+pub const BLOCKED_MARK: &str = "blocked by this network";
+
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
     /// How long the lending set must stay unchanged before moving to a
@@ -48,6 +52,8 @@ pub struct PoolConfig {
     pub upgrade_after: Duration,
     /// How long a node that failed is left out of placement.
     pub failure_cooldown: Duration,
+    /// How long a node whose network blocked the model source is left out.
+    pub blocked_cooldown: Duration,
     /// A forming generation with no engine progress for this long is
     /// abandoned and its silent members benched.
     pub stall_timeout: Duration,
@@ -62,6 +68,10 @@ pub struct PoolConfig {
     /// Link opens per node: sustained rate and burst.
     pub link_rate_per_sec: f64,
     pub link_burst: f64,
+    /// Pass node p2p addresses on so heads dial workers over iroh. Off, every
+    /// RPC byte goes through this hub's own link relay and the pool depends
+    /// on no third-party relay or address lookup (POOL27).
+    pub p2p_links: bool,
 }
 
 impl Default for PoolConfig {
@@ -69,6 +79,7 @@ impl Default for PoolConfig {
         Self {
             upgrade_after: Duration::from_secs(600),
             failure_cooldown: Duration::from_secs(300),
+            blocked_cooldown: Duration::from_secs(6 * 3600),
             stall_timeout: Duration::from_secs(900),
             policy: Policy::new(DEFAULT_MAX_MEMBERS, None),
             max_nodes: 5000,
@@ -76,6 +87,7 @@ impl Default for PoolConfig {
             max_api_links_per_node: 4,
             link_rate_per_sec: 2.0,
             link_burst: 40.0,
+            p2p_links: true,
         }
     }
 }
@@ -90,6 +102,7 @@ impl PoolConfig {
         Self {
             upgrade_after: secs("HYVERK_POOL_UPGRADE_SECS", base.upgrade_after),
             failure_cooldown: secs("HYVERK_POOL_COOLDOWN_SECS", base.failure_cooldown),
+            blocked_cooldown: secs("HYVERK_POOL_BLOCKED_COOLDOWN_SECS", base.blocked_cooldown),
             stall_timeout: secs("HYVERK_POOL_STALL_SECS", base.stall_timeout),
             // Two machines at least by default: the pool serves what one
             // machine cannot (decision 2026-11-23, POOL26).
@@ -103,6 +116,7 @@ impl PoolConfig {
             max_api_links_per_node: var("HYVERK_POOL_MAX_API_LINKS").unwrap_or(base.max_api_links_per_node),
             link_rate_per_sec: base.link_rate_per_sec,
             link_burst: base.link_burst,
+            p2p_links: std::env::var("HYVERK_POOL_P2P").map(|v| v != "off").unwrap_or(base.p2p_links),
         }
     }
 }
@@ -160,6 +174,9 @@ struct NodeEntry {
     api_links: u32,
     links: Bucket,
     tx: UnboundedSender<ToNode>,
+    /// The node's iroh endpoint id, hex, from its hello: who may use our
+    /// relay (POOL27).
+    p2p_id: Option<String>,
 }
 
 struct Generation {
@@ -407,6 +424,15 @@ impl PoolHub {
         }
         identity::verify_hello(&hello.node_id, nonce, &hello.sig).map_err(|e| e.to_string())?;
         validate_hello(&hello)?;
+        let mut hello = hello;
+        let p2p_id = hello
+            .peer
+            .as_deref()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_ascii_lowercase));
+        if !self.cfg.p2p_links {
+            hello.peer = None;
+        }
 
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
@@ -436,6 +462,7 @@ impl PoolHub {
             api_links: 0,
             links: Bucket::full(self.cfg.link_burst, now),
             tx,
+            p2p_id,
         };
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
         if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
@@ -491,6 +518,10 @@ impl PoolHub {
                 }
                 g.last_progress = now;
                 let failed = matches!(state, EngineState::Failed { .. } | EngineState::Stopped);
+                // A network that refuses our model source will refuse it again
+                // in five minutes, and on managed networks each refusal can
+                // alert the owner: leave that node out for long (POOL27).
+                let blocked = matches!(&state, EngineState::Failed { detail } if detail.contains(BLOCKED_MARK));
                 if let EngineState::Failed { detail } = &state {
                     warn!(node = %short(node_id), generation, %detail, "Engine failed");
                 }
@@ -501,7 +532,8 @@ impl PoolHub {
                     info!(generation, model = %g.model.id, members = g.plan.members.len(), "Pool serving");
                 }
                 if failed {
-                    inner.benched_until.insert(node_id.to_string(), now + self.cfg.failure_cooldown);
+                    let pause = if blocked { self.cfg.blocked_cooldown } else { self.cfg.failure_cooldown };
+                    inner.benched_until.insert(node_id.to_string(), now + pause);
                 }
                 self.reconcile(&mut inner, now);
             }
@@ -678,6 +710,14 @@ impl PoolHub {
     /// Whether `node_id` has a live session.
     pub fn is_online(&self, node_id: &str) -> bool {
         self.inner.lock().unwrap().nodes.contains_key(node_id)
+    }
+
+    /// Whether the iroh endpoint `id` (hex) belongs to a node connected now.
+    /// Our relay asks this for every endpoint that connects (POOL27), so it
+    /// carries pool traffic and nothing else.
+    pub fn relay_allowed(&self, id: &str) -> bool {
+        let id = id.trim().to_ascii_lowercase();
+        !id.is_empty() && self.inner.lock().unwrap().nodes.values().any(|n| n.p2p_id.as_deref() == Some(id.as_str()))
     }
 
     pub fn status(&self) -> PoolStatus {
@@ -1276,6 +1316,71 @@ mod tests {
         assert_eq!(assignment(&a.drain()).unwrap().model.id, "small");
         let _b = join(&hub, "b", 23);
         assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+    }
+
+    /// POOL27: our relay serves pool members only, and only while connected.
+    #[test]
+    fn relay_serves_connected_members_only() {
+        let hub = hub_with(PoolConfig { p2p_links: false, ..PoolConfig::default() });
+        let key = NodeKey::generate();
+        let (tx, _rx) = unbounded_channel();
+        let mut h = hello(&key, "nonce-1", "x", 23);
+        let id = "ab".repeat(32);
+        h.peer = Some(format!("{{\"id\":\"{id}\",\"addrs\":[]}}"));
+        let session = hub.admit("nonce-1", h, None, tx).unwrap();
+        assert!(hub.relay_allowed(&id), "even with p2p addresses withheld");
+        assert!(hub.relay_allowed(&id.to_uppercase()));
+        // Negative controls: a stranger, an empty header, a node that left.
+        assert!(!hub.relay_allowed(&"cd".repeat(32)));
+        assert!(!hub.relay_allowed(""));
+        hub.disconnect(&key.node_id(), session);
+        assert!(!hub.relay_allowed(&id));
+    }
+
+    /// POOL27: a node whose network refused the model source is left out for
+    /// hours, not five minutes. Negative control: any other failure with the
+    /// same short cooldown lets it straight back in.
+    #[test]
+    fn a_blocked_source_benches_the_node_for_long() {
+        for (detail, back) in [("x.gguf: model source blocked by this network (HTTP 403)", false), ("engine crashed", true)] {
+            let hub = hub_with(PoolConfig {
+                upgrade_after: Duration::ZERO,
+                failure_cooldown: Duration::ZERO,
+                blocked_cooldown: Duration::from_secs(3600),
+                ..PoolConfig::default()
+            });
+            let mut x = join(&hub, "x", 23);
+            let mut y = join(&hub, "y", 23);
+            let gen = hub.status().generation.unwrap();
+            let worker = if in_gen(&x.drain(), gen).is_some() { x.id() } else { y.drain(); y.id() };
+            hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: detail.into() } });
+            // The failed node is back in the next plan only after a short pause.
+            assert_eq!(hub.status().members == 2, back, "{detail}");
+        }
+    }
+
+    /// POOL27: with p2p links off the hub hands out no iroh address, so
+    /// RPC goes through its own relay. Negative control: on, it does.
+    #[test]
+    fn p2p_off_keeps_rpc_on_the_hub_relay() {
+        for p2p_links in [true, false] {
+            let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, p2p_links, ..PoolConfig::default() });
+            let mut nodes: Vec<FakeNode> = ["x", "y"]
+                .iter()
+                .map(|n| {
+                    let key = NodeKey::generate();
+                    let (tx, rx) = unbounded_channel();
+                    let mut h = hello(&key, "nonce-1", n, 23);
+                    h.peer = Some(format!("{{\"id\":\"{n}\"}}"));
+                    let session = hub.admit("nonce-1", h, None, tx).unwrap();
+                    FakeNode { key, rx, session }
+                })
+                .collect();
+            let gen = hub.status().generation.unwrap();
+            let worker = nodes.iter_mut().find_map(|n| in_gen(&n.drain(), gen).cloned()).expect("a worker");
+            let Role::Worker { head_peer, .. } = worker.role else { panic!("expected worker") };
+            assert_eq!(head_peer.is_some(), p2p_links);
+        }
     }
 
     #[test]

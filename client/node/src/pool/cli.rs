@@ -192,12 +192,13 @@ mod tests {
 
         std::fs::write(
             dir.path().join("pool.toml"),
-            "[node]\nname = \"from-file\"\ncoordinator_url = \"http://file:1\"\n[node.pool]\nmemory_fraction = 0.8\n",
+            "[node]\nname = \"from-file\"\ncoordinator_url = \"http://file:1\"\n[node.pool]\nmemory_fraction = 0.8\nown_sources_only = true\n",
         )
         .unwrap();
         let c = node_config(&base, None, None).unwrap();
         assert_eq!((c.name.as_str(), c.coordinator_url.as_str()), ("from-file", "http://file:1"));
         assert_eq!(c.pool.memory_fraction, 0.8);
+        assert!(c.pool.own_sources_only, "a managed machine opts out of fallbacks in pool.toml");
         assert_eq!(node_config(&base, Some("http://env:2".into()), None).unwrap().coordinator_url, "http://env:2");
 
         let flags = PoolArgs { hub: Some("http://flag:3".into()), name: Some("flag".into()), ..base };

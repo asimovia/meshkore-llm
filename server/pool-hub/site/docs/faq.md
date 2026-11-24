@@ -74,6 +74,10 @@ never fewer than two. The plan:
 No. Every connection goes out from your machine to the hub over TLS. Nodes
 behind NAT, on different networks, work as they are.
 
+The model traffic between the machines of a cluster also goes through the
+hub, our own server, unless two machines can reach each other directly. No
+third-party relay or lookup service is involved.
+
 ## What do I get for lending?
 
 Nothing is earned or charged yet. Credits will be proportional to the

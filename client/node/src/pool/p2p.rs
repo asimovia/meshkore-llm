@@ -16,8 +16,9 @@
 //!   connection goes through the hub link as before, so nothing breaks
 //!   where hole punching fails.
 //!
-//! When neither side can punch through, iroh falls back to its own relay;
-//! traffic stays end-to-end encrypted by QUIC. The link log says which path
+//! The relay is ours, on the hub's host, and there is no address lookup
+//! (POOL27): nothing goes to a third party. Traffic stays end-to-end
+//! encrypted by QUIC; the relay only forwards it. The link log says which path
 //! was used and its round trip, so a measurement always names its path
 //! (POOL18).
 
@@ -33,8 +34,8 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 pub const ALPN: &[u8] = b"meshkore-llm/rpc/1";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Longest address string accepted from the hub.
 pub const MAX_ADDR_LEN: usize = 2048;
 
@@ -71,6 +72,15 @@ fn load_key(path: &Path) -> std::io::Result<SecretKey> {
     Ok(key)
 }
 
+/// The relay lives on the hub's host (`<hub>/relay`). An `http://` hub, a
+/// local test, gets no relay.
+pub fn relay_mode(hub_url: &str) -> iroh::RelayMode {
+    match hub_url.trim_end_matches('/').parse::<iroh::RelayUrl>() {
+        Ok(url) if hub_url.starts_with("https://") => iroh::RelayMode::Custom(iroh::RelayMap::from(url)),
+        _ => iroh::RelayMode::Disabled,
+    }
+}
+
 pub fn parse_addr(s: &str) -> Option<EndpointAddr> {
     if s.len() > MAX_ADDR_LEN {
         return None;
@@ -81,7 +91,7 @@ pub fn parse_addr(s: &str) -> Option<EndpointAddr> {
 impl P2p {
     /// Bind the endpoint. `None` when the machine cannot (no network); the
     /// node then uses hub links only.
-    pub async fn start(state_dir: &Path) -> Option<Arc<Self>> {
+    pub async fn start(state_dir: &Path, hub_url: &str) -> Option<Arc<Self>> {
         let key = match load_key(&state_dir.join("p2p.key")) {
             Ok(k) => k,
             Err(e) => {
@@ -89,10 +99,16 @@ impl P2p {
                 return None;
             }
         };
-        let endpoint = match Endpoint::builder(presets::N0)
-            // The relay and address lookup are HTTPS. Trust what the OS
-            // trusts, so a network whose TLS goes through a company CA in
-            // the system keychain still reaches them.
+        // Our relay, on the hub's own host, and no address lookup (POOL27):
+        // the hub passes addresses, so nothing leaves for a third party. The
+        // QUIC connection rides out a reset relay socket, which company
+        // proxies do every few minutes.
+        let relay = relay_mode(hub_url);
+        let endpoint = match Endpoint::builder(presets::Minimal)
+            .relay_mode(relay)
+            .clear_address_lookup()
+            // The relay is HTTPS. Trust what the OS trusts, so a network whose
+            // TLS goes through a company CA in the system keychain reaches it.
             .ca_tls_config(iroh::tls::CaTlsConfig::system())
             .secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await {
             Ok(e) => e,
@@ -101,8 +117,8 @@ impl P2p {
                 return None;
             }
         };
-        // The home relay makes the address reachable behind NAT; without it
-        // the address still carries the local candidates.
+        // The relay makes the address reachable behind NAT; without it the
+        // address still carries the local candidates.
         let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
         let p2p = Arc::new(Self { endpoint, gate: Mutex::new(None), conns: Mutex::new(HashMap::new()) });
         tokio::spawn(accept_loop(p2p.clone()));
@@ -235,4 +251,21 @@ async fn serve_stream(tcp: TcpStream, mut send: iroh::endpoint::SendStream, recv
     };
     let (i, o) = tokio::join!(inbound, outbound);
     debug!(hits = ?i.ok(), down = ?o.ok(), "Direct RPC stream served");
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    /// POOL27: the only relay is the hub's own host; number 0's never.
+    #[test]
+    fn the_relay_is_the_hubs_host() {
+        let iroh::RelayMode::Custom(map) = relay_mode("https://llm.meshkore.com") else { panic!("expected our relay") };
+        let urls: Vec<String> = map.urls::<Vec<_>>().into_iter().map(|u| u.to_string()).collect();
+        assert_eq!(urls, vec!["https://llm.meshkore.com/".to_string()]);
+        // Negative controls: a plain-http test hub gets no relay at all, and
+        // neither case falls back to the default (number 0) relays.
+        assert!(matches!(relay_mode("http://127.0.0.1:8090"), iroh::RelayMode::Disabled));
+        assert!(!matches!(relay_mode("https://llm.meshkore.com"), iroh::RelayMode::Default));
+    }
 }
