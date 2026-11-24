@@ -604,6 +604,7 @@ impl Session {
                 engine::write_key_file(&key_file, &key).map_err(|e| e.to_string())?;
                 let spec = HeadSpec {
                     model_path,
+                    model_id: a.model.id.clone(),
                     bind: LOOPBACK.into(),
                     port: self.head_port,
                     api_key_file: key_file,

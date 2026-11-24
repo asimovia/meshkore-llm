@@ -116,6 +116,9 @@ pub fn worker_args(w: &WorkerSpec) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadSpec {
     pub model_path: PathBuf,
+    /// Catalog id the engine reports as `model`, instead of the file path
+    /// (which names the host's user).
+    pub model_id: String,
     pub bind: String,
     pub port: u16,
     pub api_key_file: PathBuf,
@@ -150,6 +153,8 @@ pub fn head_args(h: &HeadSpec) -> Vec<String> {
     args.extend([
         "-m".into(),
         h.model_path.to_string_lossy().into(),
+        "--alias".into(),
+        h.model_id.clone(),
         "--host".into(),
         h.bind.clone(),
         "--port".into(),
@@ -430,6 +435,7 @@ mod tests {
     fn head(peers: usize) -> HeadSpec {
         HeadSpec {
             model_path: PathBuf::from("/m/model.gguf"),
+            model_id: "qwen-test".into(),
             bind: "10.0.0.2".into(),
             port: 18200,
             api_key_file: PathBuf::from("/s/head.key"),
@@ -454,6 +460,7 @@ mod tests {
         assert!(!args.contains(&"-ts".to_string()));
         assert_eq!(value_after(&args, "-c"), Some("65536"));
         assert!(!args.iter().any(|a| a.contains("secret")), "key must not be in argv");
+        assert_eq!(value_after(&args, "--alias"), Some("qwen-test"), "clients see the catalog id, not the path");
     }
 
     #[test]
