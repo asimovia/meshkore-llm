@@ -29,8 +29,8 @@ power". Before 0.1.5 the battery pause covered Low Power Mode as well.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.8-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.8-macos-arm64.dmg),
-  sha256 `8c8d80bd09490c7f06743274c21904c6942e7dffb93be9893b5315ce6856a60e`.
+  [meshkore-llm-0.1.9-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.9-macos-arm64.dmg),
+  sha256 `ec361ee2a134a6f85b3b656c79d4693b894454410bb6a5f2c3d8564495b47be2`.
   It is not signed yet. Drag "MeshKore LLM" to Applications, and the first
   time open it with right click, then Open.
 - Windows: coming soon. Use the command line below meanwhile.
@@ -67,7 +67,7 @@ off.
 Tools: `curl`, `tar`, Rust from <https://rustup.rs> and `protoc`
 (`brew install protobuf`, `apt install protobuf-compiler`) to build the
 node.
-Disk: about 40 GB free for the model the pool serves now (38 GB file plus a
+Disk: about 32 GB free for the model the pool serves now (29 GB file plus a
 margin). The node checks before it downloads and refuses with a clear
 message when the disk is short.
 

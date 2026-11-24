@@ -5,9 +5,10 @@
 MeshKore LLM is a collaborative pool. Machines lend part of their memory,
 and together they serve one open-weights model that none of them could hold
 alone. The hub at llm.meshkore.com plans the split and carries the traffic
-between machines. It serves Qwen3.6 35B-A3B (Q8_0), about 43 GB with its
-cache: more than a 48 GB Mac can lend, so every copy runs on at least two
-machines, ideally three. The pool never falls back to a smaller model that
+between machines. It serves Qwen3.6 35B-A3B (Q6_K), about 34 GB with its
+cache, and every copy runs on at least two machines, ideally three, so no
+machine lends more than it can spare without swapping. The Q8_0 of the same
+model comes back once three or four machines stay online. The pool never falls back to a smaller model that
 you could run alone.
 
 ## How do I join?
@@ -54,7 +55,7 @@ the open pool. See [security.md](security.md).
 
 ## Why is the pool waiting?
 
-The model needs about 43 GB lent by at least two machines. Until that much
+The model needs about 34 GB lent by at least two machines. Until that much
 is lent, nothing is served, and the dashboard says "waiting for machines"
 with what is missing. Each new machine brings the pool closer.
 

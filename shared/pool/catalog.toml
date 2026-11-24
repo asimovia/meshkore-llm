@@ -41,3 +41,28 @@ urls = [
   "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-35b-a3b-q8_0.gguf",
   "https://registry.ollama.ai/v2/library/qwen3.6/blobs/sha256:dbc0f60fd67100ade99979268e58d1fa8a2452cb6e632dc23e01d03436526f15",
 ]
+
+# 2026-11-24 (decision 2026-11-24-pool-floor-q6): two everyday 48 GB laptops
+# swapped under the Q8 (1.5-5 tok/s). The Q6_K of the same model is the floor
+# while only two machines are guaranteed online; the hub pins it until three
+# or four stay on.
+[[model]]
+id = "qwen3.6-35b-a3b-q6"
+name = "Qwen3.6 35B-A3B (Q6_K)"
+rank = 25
+license = "Apache-2.0"
+params_total_b = 35.0
+params_active_b = 3.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+
+[[model.files]]
+name = "qwen3.6-35b-a3b-ud-q6_k.gguf"
+bytes = 29308320736
+sha256 = "4fe53b148b46f9b88830e2a3055c5b15c3a4d1e3ddc9a1384a108d8b9d59f043"
+urls = [
+  "https://data.meshkore.com/models/qwen3.6-35b-a3b-ud-q6_k.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.6-35b-a3b-ud-q6_k.gguf",
+  "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K.gguf",
+]

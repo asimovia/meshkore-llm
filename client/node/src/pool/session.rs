@@ -71,10 +71,27 @@ pub struct Session {
     pub seeder: std::sync::Mutex<Option<(u64, Arc<Seeder>)>>,
     /// Direct links to cluster mates (POOL20); `None` means hub links only.
     pub p2p: Option<Arc<super::p2p::P2p>>,
+    /// What outlives one hub session (POOL27).
+    pub keep: std::sync::Mutex<Keep>,
 }
+
+/// An engine kept through a dropped hub session, and the event channel its
+/// task reports on. Company proxies reset long sockets every few minutes;
+/// the hub keeps the cluster for [`KEEP_ENGINE_FOR`] and hands the same
+/// assignment back on reconnect, so the engine is not restarted.
+#[derive(Default)]
+pub struct Keep {
+    running: Option<Running>,
+    events: Option<(Events, tokio::sync::mpsc::UnboundedReceiver<Outbound>)>,
+}
+
+/// How long an engine keeps running without a hub session. The hub waits
+/// 90 s by default; this is a little longer so the hub decides.
+const KEEP_ENGINE_FOR: Duration = Duration::from_secs(120);
 
 struct Running {
     generation: u64,
+    assignment: Assignment,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
 }
@@ -172,10 +189,12 @@ impl Session {
         info!(hub = %self.rt.coordinator, direct = self.direct, lending, paused = self.rt.paused().unwrap_or("no"), "Joined pool");
         self.rt.view.write().unwrap().connected = true;
 
-        let (ev_tx, mut ev_rx) = unbounded_channel::<Outbound>();
+        // One event channel for the node's life, so an engine kept through a
+        // dropped session still reports on the next one.
+        let (ev_tx, mut ev_rx) = self.keep.lock().unwrap().events.take().unwrap_or_else(unbounded_channel::<Outbound>);
+        let mut running: Option<Running> = self.keep.lock().unwrap().running.take();
         let mut settings_rx = self.rt.settings.subscribe();
         let mut power_rx = self.rt.power.subscribe();
-        let mut running: Option<Running> = None;
         let mut retiring: Vec<JoinHandle<()>> = Vec::new();
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
@@ -244,6 +263,16 @@ impl Session {
                     let Ok(msg) = serde_json::from_str::<ToNode>(&text) else { continue };
                     match msg {
                         ToNode::Assign(a) => {
+                            // The hub handing back what this node already runs,
+                            // after a reconnect: keep the engine, report its state.
+                            if running.as_ref().is_some_and(|r| r.assignment == a) {
+                                let state = self.rt.view.read().unwrap().state.clone();
+                                info!(generation = a.generation, "Assignment kept through the reconnect");
+                                if let Some(state) = state {
+                                    let _ = ev_tx.send(Outbound::Engine(a.generation, state));
+                                }
+                                continue;
+                            }
                             if let Some(r) = running.take() {
                                 r.cancel.cancel();
                                 retiring.push(r.handle);
@@ -268,14 +297,47 @@ impl Session {
             }
         };
 
-        if let Some(r) = running.take() {
-            r.cancel.cancel();
-            retiring.push(r.handle);
-        }
+        let kept = match running.take() {
+            // The session dropped but the node keeps running: hold the engine
+            // for the hub to hand it back, and stop it if it does not.
+            Some(r) if result.is_err() && !shutdown.is_cancelled() => {
+                let generation = r.generation;
+                self.keep.lock().unwrap().running = Some(r);
+                let me = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(KEEP_ENGINE_FOR).await;
+                    let stale = {
+                        let mut k = me.keep.lock().unwrap();
+                        match &k.running {
+                            Some(r) if r.generation == generation => k.running.take(),
+                            _ => None,
+                        }
+                    };
+                    if let Some(r) = stale {
+                        info!(generation, "No hub session came back for this engine; stopping it");
+                        r.cancel.cancel();
+                        let _ = r.handle.await;
+                        *me.rt.view.write().unwrap() = super::EngineView::default();
+                    }
+                });
+                true
+            }
+            Some(r) => {
+                r.cancel.cancel();
+                retiring.push(r.handle);
+                false
+            }
+            None => false,
+        };
+        self.keep.lock().unwrap().events = Some((ev_tx, ev_rx));
         for h in retiring {
             let _ = h.await;
         }
-        *self.rt.view.write().unwrap() = super::EngineView::default();
+        if kept {
+            self.rt.view.write().unwrap().connected = false;
+        } else {
+            *self.rt.view.write().unwrap() = super::EngineView::default();
+        }
         result
     }
 
@@ -324,6 +386,7 @@ impl Session {
     }
 
     fn start(self: Arc<Self>, a: Assignment, retiring: Vec<JoinHandle<()>>, events: Events) -> Running {
+        let a_kept = a.clone();
         let cancel = CancellationToken::new();
         let generation = a.generation;
         {
@@ -383,7 +446,7 @@ impl Session {
             };
             report(state);
         });
-        Running { generation, cancel, handle }
+        Running { generation, assignment: a_kept, cancel, handle }
     }
 
     /// Start the engine for `a`. `Ok(None)` when cancelled on the way.

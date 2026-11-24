@@ -353,6 +353,7 @@ pub async fn run_pool_node(
         advertised: Mutex::new("127.0.0.1".into()),
         seeder: Mutex::new(None),
         p2p: p2p.clone(),
+        keep: Mutex::new(Default::default()),
     };
     sess.run(shutdown.clone()).await;
     let _ = api.await;

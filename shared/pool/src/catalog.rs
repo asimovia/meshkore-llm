@@ -164,8 +164,9 @@ mod tests {
         let mut sorted = ranks.clone();
         sorted.sort_by(|a, b| b.cmp(a));
         assert_eq!(ranks, sorted);
-        // The pool's minimum since 2026-11-23: what one machine cannot hold.
-        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q8"));
+        // The floor since 2026-11-24: the 35B-A3B at Q6_K, above it the Q8.
+        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q6"));
+        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q8"));
     }
 
     #[test]

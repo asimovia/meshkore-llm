@@ -72,6 +72,10 @@ pub struct PoolConfig {
     /// RPC byte goes through this hub's own link relay and the pool depends
     /// on no third-party relay or address lookup (POOL27).
     pub p2p_links: bool,
+    /// How long a cluster keeps a member whose session dropped, waiting for
+    /// it to reconnect. Company proxies reset long sockets every few
+    /// minutes; the member's engine keeps running meanwhile.
+    pub reconnect_grace: Duration,
 }
 
 impl Default for PoolConfig {
@@ -88,6 +92,8 @@ impl Default for PoolConfig {
             link_rate_per_sec: 2.0,
             link_burst: 40.0,
             p2p_links: true,
+            // Off by default (and in tests); `from_env` turns it on.
+            reconnect_grace: Duration::ZERO,
         }
     }
 }
@@ -117,6 +123,7 @@ impl PoolConfig {
             link_rate_per_sec: base.link_rate_per_sec,
             link_burst: base.link_burst,
             p2p_links: std::env::var("HYVERK_POOL_P2P").map(|v| v != "off").unwrap_or(base.p2p_links),
+            reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(90)),
         }
     }
 }
@@ -177,6 +184,9 @@ struct NodeEntry {
     /// The node's iroh endpoint id, hex, from its hello: who may use our
     /// relay (POOL27).
     p2p_id: Option<String>,
+    /// Its session dropped while it was in a cluster: the cluster waits for
+    /// it until [`PoolConfig::reconnect_grace`] runs out (POOL27).
+    away_since: Option<Instant>,
 }
 
 struct Generation {
@@ -463,10 +473,14 @@ impl PoolHub {
             links: Bucket::full(self.cfg.link_burst, now),
             tx,
             p2p_id,
+            away_since: None,
         };
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
         if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
             info!(node = %short(&node_id), old_session = old.session, "Node reconnected; old session replaced");
+            if old.away_since.is_some() {
+                resend_assignment(&mut inner, &node_id);
+            }
         }
         let n = &inner.nodes[&node_id];
         info!(
@@ -486,6 +500,14 @@ impl PoolHub {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         if inner.nodes.get(node_id).map(|n| n.session) != Some(session) {
+            return;
+        }
+        let in_cluster = inner.clusters.iter().any(|g| g.plan.members.iter().any(|m| m.node_id == node_id));
+        if in_cluster && !self.cfg.reconnect_grace.is_zero() {
+            if let Some(n) = inner.nodes.get_mut(node_id) {
+                n.away_since = Some(now);
+            }
+            info!(node = %short(node_id), grace_secs = self.cfg.reconnect_grace.as_secs(), "Pool node away; its cluster waits for it");
             return;
         }
         inner.nodes.remove(node_id);
@@ -553,6 +575,18 @@ impl PoolHub {
     pub fn tick(&self) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
+        let grace = self.cfg.reconnect_grace;
+        let gone: Vec<String> = inner
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.away_since.is_some_and(|t| now.duration_since(t) > grace))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            inner.nodes.remove(&id);
+            info!(node = %short(&id), "Pool node left; it did not come back in time");
+            inner.pool_changed_at = now;
+        }
         let before = inner.benched_until.len();
         inner.benched_until.retain(|_, until| *until > now);
         if inner.benched_until.len() != before {
@@ -1074,6 +1108,29 @@ fn release(inner: &mut Inner, g: Generation) {
 
 /// The head connects to every worker at start-up, so it is only assigned
 /// once all of them listen.
+/// A cluster member came back on a new session: hand it the assignment it
+/// holds again, so it keeps the engine it is running (POOL27).
+fn resend_assignment(inner: &mut Inner, node_id: &str) {
+    let Inner { nodes, clusters, .. } = inner;
+    let Some(g) = clusters.iter_mut().find(|g| g.plan.members.iter().any(|m| m.node_id == node_id)) else { return };
+    if g.plan.head() == node_id {
+        if g.head_sent {
+            g.head_sent = false;
+            maybe_send_head(nodes, g);
+        }
+        return;
+    }
+    let Some(m) = g.plan.members.iter().find(|m| m.node_id == node_id) else { return };
+    let head_peer = nodes.get(g.plan.head()).and_then(|n| n.hello.peer.clone());
+    if let Some(n) = nodes.get(node_id) {
+        let _ = n.tx.send(ToNode::Assign(Assignment {
+            generation: g.id,
+            model: g.model.clone(),
+            role: Role::Worker { mem_limit_bytes: m.share_bytes, head_peer },
+        }));
+    }
+}
+
 fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
     if g.head_sent {
         return;
@@ -1316,6 +1373,31 @@ mod tests {
         assert_eq!(assignment(&a.drain()).unwrap().model.id, "small");
         let _b = join(&hub, "b", 23);
         assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+    }
+
+    /// POOL27: a member whose session drops keeps its cluster for the grace
+    /// period and gets its assignment again when it reconnects. Negative
+    /// control: with no grace the cluster is released at once.
+    #[test]
+    fn a_member_that_reconnects_keeps_its_cluster() {
+        for grace in [Duration::from_secs(90), Duration::ZERO] {
+            let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, reconnect_grace: grace, ..PoolConfig::default() });
+            let (_head, worker, gen) = serving_pair(&hub);
+            hub.disconnect(&worker.id(), worker.session);
+            let kept = hub.status().generation == Some(gen);
+            assert_eq!(kept, !grace.is_zero());
+            if grace.is_zero() {
+                continue;
+            }
+            let (tx, mut rx) = unbounded_channel();
+            hub.admit("nonce-2", hello(&worker.key, "nonce-2", "w", 23), None, tx).unwrap();
+            let mut msgs = vec![];
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
+            }
+            assert!(in_gen(&msgs, gen).is_some(), "the same generation is handed back");
+            assert_eq!(hub.status().generation, Some(gen));
+        }
     }
 
     /// POOL27: our relay serves pool members only, and only while connected.
