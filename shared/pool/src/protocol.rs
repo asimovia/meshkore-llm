@@ -35,6 +35,17 @@ pub const PROTOCOL_VERSION: u16 = 2;
 pub const WS_PATH: &str = "/pool/v1/ws";
 pub const LINK_PATH: &str = "/pool/v1/link";
 pub const ROUTE_PATH: &str = "/pool/v1/route";
+/// A connected node lets another iroh endpoint use the hub's relay for a
+/// while (bake-offs of other engines on our machines). Signed like a route.
+pub const RELAY_GUEST_PATH: &str = "/pool/v1/relay-guest";
+
+/// `POST /pool/v1/relay-guest` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayGuest {
+    /// iroh endpoint id, 64 hex characters.
+    pub endpoint_id: String,
+    pub ttl_secs: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

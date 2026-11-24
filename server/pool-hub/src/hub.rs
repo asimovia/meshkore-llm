@@ -242,6 +242,8 @@ struct Inner {
     pool_changed_at: Instant,
     benched_until: HashMap<String, Instant>,
     traffic: Traffic,
+    /// Endpoint ids a connected node invited onto our relay, until when.
+    relay_guests: HashMap<String, Instant>,
 }
 
 struct Bucket {
@@ -419,6 +421,7 @@ impl PoolHub {
                 clusters: Vec::new(),
                 pool_changed_at: now,
                 benched_until: HashMap::new(),
+                relay_guests: HashMap::new(),
                 traffic: Traffic::default(),
             }),
             replay: Mutex::new(HashMap::new()),
@@ -784,7 +787,34 @@ impl PoolHub {
     /// carries pool traffic and nothing else.
     pub fn relay_allowed(&self, id: &str) -> bool {
         let id = id.trim().to_ascii_lowercase();
-        !id.is_empty() && self.inner.lock().unwrap().nodes.values().any(|n| n.p2p_id.as_deref() == Some(id.as_str()))
+        if id.is_empty() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        inner.nodes.values().any(|n| n.p2p_id.as_deref() == Some(id.as_str()))
+            || inner.relay_guests.get(&id).is_some_and(|until| *until > Instant::now())
+    }
+
+    /// A node that is in the pool now invites `endpoint_id` onto our relay
+    /// for `ttl` (capped at 6 h; at most 16 guests at once).
+    pub fn add_relay_guest(&self, by_node: &str, endpoint_id: &str, ttl: Duration) -> Result<(), String> {
+        let id = endpoint_id.trim().to_ascii_lowercase();
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("endpoint_id must be 64 hex characters".into());
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.nodes.contains_key(by_node) {
+            return Err("only a node in the pool can invite".into());
+        }
+        inner.relay_guests.retain(|_, until| *until > now);
+        if inner.relay_guests.len() >= 16 && !inner.relay_guests.contains_key(&id) {
+            return Err("too many relay guests".into());
+        }
+        let ttl = ttl.min(Duration::from_secs(6 * 3600));
+        inner.relay_guests.insert(id.clone(), now + ttl);
+        info!(by = %short(by_node), guest = %short(&id), ttl_secs = ttl.as_secs(), "Relay guest invited");
+        Ok(())
     }
 
     pub fn status(&self) -> PoolStatus {
@@ -1586,6 +1616,24 @@ mod tests {
                 assert!(now.is_some(), "a new copy forms right away");
             }
         }
+    }
+
+    /// A node in the pool invites another engine's endpoint onto our relay
+    /// for a while. Negative controls: a stranger cannot invite, a bad id is
+    /// refused, an expired invite no longer passes, and an uninvited id never did.
+    #[test]
+    fn relay_guests_are_invited_by_pool_nodes_and_expire() {
+        let hub = hub(Duration::ZERO);
+        let a = join(&hub, "a", 23);
+        let guest = "ab".repeat(32);
+        assert!(!hub.relay_allowed(&guest));
+        assert!(hub.add_relay_guest(&"cd".repeat(32), &guest, Duration::from_secs(60)).is_err(), "stranger");
+        assert!(hub.add_relay_guest(&a.id(), "xyz", Duration::from_secs(60)).is_err(), "bad id");
+        hub.add_relay_guest(&a.id(), &guest.to_uppercase(), Duration::from_secs(60)).unwrap();
+        assert!(hub.relay_allowed(&guest));
+        assert!(!hub.relay_allowed(&"ef".repeat(32)));
+        hub.add_relay_guest(&a.id(), &guest, Duration::ZERO).unwrap();
+        assert!(!hub.relay_allowed(&guest), "expired");
     }
 
     #[test]

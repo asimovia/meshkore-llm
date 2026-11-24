@@ -23,7 +23,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, Stream, StreamExt};
 use hyverk_pool::identity::{self, SignedRequest};
-use hyverk_pool::protocol::{LinkPurpose, ToCoordinator, ToNode, LINK_PATH, ROUTE_PATH, WS_PATH};
+use hyverk_pool::protocol::{LinkPurpose, RelayGuest, ToCoordinator, ToNode, LINK_PATH, RELAY_GUEST_PATH, ROUTE_PATH, WS_PATH};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -57,6 +57,7 @@ pub fn router() -> Router<AppState> {
         .route(LINK_PATH, get(link))
         .route(ROUTE_PATH, post(route))
         .route("/pool/v1/relay-access", post(relay_access))
+        .route(RELAY_GUEST_PATH, post(relay_guest))
         .route("/pool/v1/status", get(status))
         .route("/pool/v1/stats", get(stats))
         .route("/pool/v1/events", get(events))
@@ -145,6 +146,20 @@ async fn relay_access(State(s): State<AppState>, headers: HeaderMap) -> Response
         (StatusCode::OK, "true").into_response()
     } else {
         (StatusCode::FORBIDDEN, "false").into_response()
+    }
+}
+
+async fn relay_guest(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let node = match authenticate(&s, &headers, "POST", RELAY_GUEST_PATH, &body) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let Ok(req) = serde_json::from_slice::<RelayGuest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "body must be {endpoint_id, ttl_secs}");
+    };
+    match s.hub.add_relay_guest(&node, &req.endpoint_id, Duration::from_secs(req.ttl_secs)) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => error(StatusCode::FORBIDDEN, &e),
     }
 }
 
