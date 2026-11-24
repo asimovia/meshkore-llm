@@ -776,7 +776,7 @@ impl PoolHub {
     /// Whether any cluster answers requests now.
     pub fn is_serving(&self) -> bool {
         let inner = self.inner.lock().unwrap();
-        inner.clusters.iter().any(|g| g.serving && inner.nodes.contains_key(g.plan.head()))
+        inner.clusters.iter().any(|g| routable(g, &inner.nodes))
     }
 
     /// Whether a cluster serves or is forming: requests already accepted
@@ -794,7 +794,7 @@ impl PoolHub {
         let Inner { nodes, clusters, front_active, .. } = &mut *inner;
         let g = clusters
             .iter()
-            .filter(|g| g.serving && nodes.contains_key(g.plan.head()))
+            .filter(|g| routable(g, nodes))
             .filter(|g| front_active.get(&g.id).copied().unwrap_or(0) < g.model.parallel.max(1))
             .max_by(|a, b| {
                 let free = |g: &Generation| g.model.parallel.max(1) - front_active.get(&g.id).copied().unwrap_or(0);
@@ -1275,6 +1275,14 @@ fn engine_label(s: &EngineState) -> &'static str {
     }
 }
 
+/// A cluster that may take new requests: serving, with every member
+/// connected. One whose member dropped waits out the reconnect grace
+/// without new work; requests already accepted wait for it or its reform.
+fn routable(g: &Generation, nodes: &HashMap<String, NodeEntry>) -> bool {
+    g.serving
+        && g.plan.members.iter().all(|m| nodes.get(&m.node_id).is_some_and(|n| n.away_since.is_none()))
+}
+
 fn release(inner: &mut Inner, g: Generation) {
     inner.traffic.last.remove(&g.id);
     for m in &g.plan.members {
@@ -1394,6 +1402,7 @@ fn pause_reason(lending: bool, reported: Option<&str>) -> Option<&'static str> {
         _ if lending => None,
         Some(PAUSE_ON_BATTERY) => Some(PAUSE_ON_BATTERY),
         Some(PAUSE_LOW_POWER) => Some(PAUSE_LOW_POWER),
+        Some(hyverk_pool::protocol::PAUSE_MEMORY) => Some(hyverk_pool::protocol::PAUSE_MEMORY),
         _ => None,
     }
 }
@@ -1722,6 +1731,86 @@ mod tests {
                 assert!(now.is_some(), "a new copy forms right away");
             }
         }
+    }
+
+    /// Bring every generation that is forming to serving: workers report
+    /// ready, then the head. Returns the serving generation.
+    fn bring_up(hub: &Arc<PoolHub>, nodes: &mut [FakeNode]) -> Option<u64> {
+        let gen = hub.status().generation?;
+        let mut head = None;
+        for n in nodes.iter_mut() {
+            match n.drain().iter().rev().find_map(|m| match m {
+                ToNode::Assign(a) if a.generation == gen => Some(a.role.clone()),
+                _ => None,
+            }) {
+                Some(Role::Worker { .. }) => {
+                    hub.on_message(&n.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready })
+                }
+                Some(Role::Head { .. }) => head = Some(n.id()),
+                None => {}
+            }
+        }
+        let head = head.or_else(|| {
+            // The head is assigned only once its workers are ready.
+            nodes.iter_mut().find_map(|n| in_gen(&n.drain(), gen).filter(|a| matches!(a.role, Role::Head { .. })).map(|_| n.id()))
+        })?;
+        hub.on_message(&head, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        hub.is_serving().then_some(gen)
+    }
+
+    /// POOL30, the operator's churn rules with three machines (two hold a
+    /// copy): one down keeps serving on the other two, two down stands by
+    /// (no queue, 503), all back serves again; no step needs a human.
+    #[test]
+    fn churn_one_down_serves_two_down_stands_by_all_back_serves() {
+        let hub = hub_with(PoolConfig {
+            upgrade_after: Duration::from_secs(3600),
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+            ..PoolConfig::default()
+        });
+        let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+        let g1 = bring_up(&hub, &mut nodes).expect("three machines serve");
+        let members: Vec<String> = hub.inner.lock().unwrap().clusters[0].plan.members.iter().map(|m| m.node_id.clone()).collect();
+        assert_eq!(members.len(), 2, "two machines hold the copy, one is reserve");
+
+        // One member goes: the reserve takes its place at once, no stability wait.
+        let gone = nodes.iter().position(|n| n.id() == members[1]).unwrap();
+        let g = nodes.remove(gone);
+        hub.disconnect(&g.id(), g.session);
+        assert!(!hub.is_serving(), "the broken copy stops serving at once");
+        let g2 = bring_up(&hub, &mut nodes).expect("the other two serve again");
+        assert_ne!(g2, g1);
+
+        // A second machine goes: one left, the pool stands by.
+        let g = nodes.remove(0);
+        hub.disconnect(&g.id(), g.session);
+        assert!(!hub.is_serving());
+        assert!(!hub.has_clusters(), "nothing forming either: new requests get 503, nothing queues");
+        assert!(hub.status().waiting.is_some(), "status says what is missing");
+        assert!(hub.reserve_front_slot().is_none());
+
+        // Machines come back: serving again without any manual step.
+        nodes.push(join(&hub, "a2", 23));
+        nodes.push(join(&hub, "b2", 23));
+        assert!(bring_up(&hub, &mut nodes).is_some(), "back to serving");
+    }
+
+    /// POOL30: during the reconnect grace a cluster with a member away
+    /// takes no new requests (negative control: back, it takes them again).
+    #[test]
+    fn a_cluster_with_a_member_away_takes_no_new_requests() {
+        let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, reconnect_grace: Duration::from_secs(90), ..PoolConfig::default() });
+        let (head, worker, _gen) = serving_pair(&hub);
+        assert!(hub.is_serving());
+        hub.disconnect(&worker.id(), worker.session);
+        assert!(hub.has_clusters(), "the cluster waits for its member");
+        assert!(!hub.is_serving(), "but takes no new requests meanwhile");
+        assert!(hub.reserve_front_slot().is_none());
+        // The member reconnects with its engine still up.
+        let (tx, _rx) = unbounded_channel();
+        hub.admit("nonce-2", hello(&worker.key, "nonce-2", "w", 23), None, tx).unwrap();
+        assert!(hub.is_serving(), "back: routable again");
+        drop(head);
     }
 
     /// POOL29: a cluster takes as many front-door requests as its engine has

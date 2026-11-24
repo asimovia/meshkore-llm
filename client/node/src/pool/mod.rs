@@ -22,6 +22,7 @@ pub mod head;
 pub mod host;
 pub mod link;
 pub mod local_api;
+pub mod memory;
 pub mod models;
 pub mod p2p;
 pub mod power;
@@ -62,6 +63,8 @@ pub struct Runtime {
     pub settings: watch::Sender<Settings>,
     /// Debounced power source; see [`power`].
     pub power: watch::Sender<power::PowerState>,
+    /// The host has been under memory pressure; see [`memory`] (POOL31).
+    pub pressure: watch::Sender<bool>,
     pub view: RwLock<EngineView>,
     /// Set while this node's engine serves as head.
     pub head: RwLock<Option<Arc<head::HeadCtx>>>,
@@ -114,6 +117,9 @@ impl Runtime {
 
     /// Why lending is paused although the owner switched it on.
     pub fn paused(&self) -> Option<&'static str> {
+        if self.settings.borrow().lending && *self.pressure.borrow() {
+            return Some(hyverk_pool::protocol::PAUSE_MEMORY);
+        }
         paused(&self.settings.borrow(), &self.power.borrow())
     }
 
@@ -315,6 +321,7 @@ pub async fn run_pool_node(
         state_dir,
         settings: settings_tx,
         power: power_tx,
+        pressure: watch::channel(false).0,
         view: RwLock::new(EngineView::default()),
         head: RwLock::new(None),
         remote_slots: Arc::new(Semaphore::new(REMOTE_SLOTS)),
@@ -358,6 +365,10 @@ pub async fn run_pool_node(
     {
         let (rt, shutdown) = (rt.clone(), shutdown.clone());
         tokio::spawn(async move { power::watch_power(&rt.power, shutdown).await });
+    }
+    {
+        let (rt, shutdown) = (rt.clone(), shutdown.clone());
+        tokio::spawn(async move { memory::watch_memory(&rt.pressure, shutdown).await });
     }
     // Direct links are off on a trusted LAN (direct RPC) and when the
     // endpoint cannot bind; hub links always work.

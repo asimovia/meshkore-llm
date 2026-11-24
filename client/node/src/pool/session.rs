@@ -197,6 +197,7 @@ impl Session {
         let mut running: Option<Running> = self.keep.lock().unwrap().running.take();
         let mut settings_rx = self.rt.settings.subscribe();
         let mut power_rx = self.rt.power.subscribe();
+        let mut pressure_rx = self.rt.pressure.subscribe();
         let mut retiring: Vec<JoinHandle<()>> = Vec::new();
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
@@ -213,6 +214,7 @@ impl Session {
                     tokio::select! {
                         c = settings_rx.changed() => c,
                         c = power_rx.changed() => c,
+                        c = pressure_rx.changed() => c,
                     }
                 } => {
                     if changed.is_err() {
@@ -220,6 +222,7 @@ impl Session {
                     }
                     settings_rx.borrow_and_update();
                     power_rx.borrow_and_update();
+                    pressure_rx.borrow_and_update();
                     // Lending off, by the owner or by the power source: stop
                     // the engine and free its memory. The hub replans the
                     // cluster without this node as soon as it reads the message.

@@ -118,6 +118,8 @@ pub struct Hello {
 /// Pause reasons a node may report (POOL25).
 pub const PAUSE_ON_BATTERY: &str = "on_battery";
 pub const PAUSE_LOW_POWER: &str = "low_power";
+/// The host stayed under memory pressure (POOL31).
+pub const PAUSE_MEMORY: &str = "memory_pressure";
 
 /// Address where this node's RPC server listens without a link, for a head
 /// on the same trusted network. llama.cpp RPC has no authentication.
