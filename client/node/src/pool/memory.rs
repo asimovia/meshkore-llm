@@ -8,8 +8,11 @@
 //! the pressure straight back.
 //!
 //! Pressure:
-//! - macOS: the kernel's pressure level (`kern.memorystatus_vm_pressure_level`
-//!   at critical), or less than [`MIN_AVAILABLE`] available.
+//! - macOS: the kernel's pressure level only
+//!   (`kern.memorystatus_vm_pressure_level` at critical). macOS keeps little
+//!   memory free on purpose and counts the rest as inactive or purgeable, so
+//!   "available" falls near 2 GB on a healthy machine (a false pause on the
+//!   developer's Mac, 2026-11-25).
 //! - Elsewhere: available memory under the larger of [`MIN_AVAILABLE`] and
 //!   5 % of RAM.
 
@@ -28,11 +31,16 @@ pub fn under_pressure_now() -> bool {
     if let Some(p) = fake() {
         return p;
     }
+    platform::under_pressure()
+}
+
+/// Available memory under the larger of [`MIN_AVAILABLE`] and 5 % of RAM.
+#[allow(dead_code)]
+fn available_is_low() -> bool {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let floor = MIN_AVAILABLE.max(sys.total_memory() / 20);
-    let low = sys.available_memory() < floor;
-    low || platform::kernel_says_critical()
+    sys.available_memory() < floor
 }
 
 /// For tests: `HYVERK_FAKE_MEMORY_FILE` holds `pressure` or `ok`.
@@ -103,7 +111,7 @@ pub async fn watch_memory(tx: &watch::Sender<bool>, shutdown: CancellationToken)
 #[cfg(target_os = "macos")]
 mod platform {
     /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
-    pub fn kernel_says_critical() -> bool {
+    pub fn under_pressure() -> bool {
         let mut level: i32 = 0;
         let mut size = std::mem::size_of::<i32>();
         // SAFETY: a read-only sysctl into a correctly sized i32.
@@ -122,8 +130,8 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    pub fn kernel_says_critical() -> bool {
-        false
+    pub fn under_pressure() -> bool {
+        super::available_is_low()
     }
 }
 
@@ -153,8 +161,9 @@ mod tests {
     }
 
     #[test]
-    fn a_real_reading_works_on_this_host() {
-        // Must not panic, and an idle test machine is not critical.
-        let _ = under_pressure_now();
+    fn a_healthy_host_reads_as_no_pressure() {
+        // The developer's Mac with ~2.6 GB "free" and pressure level 1 read
+        // as pressure in 0.1.14; on a normal test host this must be false.
+        assert!(!under_pressure_now());
     }
 }
