@@ -62,6 +62,9 @@ pub enum ToCoordinator {
         /// [`PAUSE_ON_BATTERY`] or [`PAUSE_LOW_POWER`]. Older hubs ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paused: Option<String>,
+        /// As in [`Hello::ram_budget_bytes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ram_budget_bytes: Option<u64>,
     },
     Engine { generation: u64, state: EngineState },
     /// Sent by a serving head every few seconds.
@@ -94,6 +97,11 @@ pub struct Hello {
     /// As in [`ToCoordinator::Lending`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// System RAM lent next to the GPU, on top of `budget_bytes` (POOL28).
+    /// Present, even as 0, from nodes that can serve a worker share on two
+    /// devices and drive such workers as head. Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_budget_bytes: Option<u64>,
 }
 
 /// Pause reasons a node may report (POOL25).
@@ -120,7 +128,12 @@ pub struct Assignment {
 pub enum Role {
     /// Expose this node's accelerator to the head over llama.cpp RPC.
     Worker {
+        /// Whole share, GPU and system RAM together.
         mem_limit_bytes: u64,
+        /// Part of `mem_limit_bytes` placed in system RAM (POOL28). Above 0
+        /// the RPC server exposes the GPU and then the CPU device.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        ram_bytes: u64,
         /// The head's direct-link address; the worker accepts direct links
         /// from that node only.
         #[serde(default)]
@@ -130,8 +143,10 @@ pub enum Role {
     /// answer requests. The head picks its own engine key and never shares it.
     Head {
         peers: Vec<RpcPeer>,
-        /// Share of the model per device: this node first, then `peers` in
-        /// order. Bytes, not fractions, so rounding stays on the node.
+        /// Share of the model per device: this node first, then each of
+        /// `peers` in order, one entry per device it exposes (see
+        /// [`RpcPeer::devices`]). Bytes, not fractions, so rounding stays on
+        /// the node.
         split_bytes: Vec<u64>,
     },
 }
@@ -146,6 +161,23 @@ pub struct RpcPeer {
     /// fallback.
     #[serde(default)]
     pub peer: Option<String>,
+    /// Devices the worker's RPC server exposes: 1 (its GPU), or 2 (GPU,
+    /// then system RAM) when it lends RAM (POOL28). llama.cpp numbers the
+    /// RPC devices of all peers in a row, so the head needs the count.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub devices: u8,
+}
+
+fn one() -> u8 {
+    1
+}
+
+fn is_one(n: &u8) -> bool {
+    *n == 1
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +312,7 @@ mod tests {
             cached_models: vec![],
             peer: None,
             paused: None,
+            ram_budget_bytes: None,
         });
         let json = serde_json::to_string(&hello).unwrap();
         assert!(json.contains("\"type\":\"hello\""));
@@ -290,9 +323,14 @@ mod tests {
         let old = r#"{"type":"lending","lending":false,"budget_bytes":0}"#;
         assert_eq!(
             serde_json::from_str::<ToCoordinator>(old).unwrap(),
-            ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: None }
+            ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: None, ram_budget_bytes: None }
         );
-        let new = ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: Some(PAUSE_ON_BATTERY.into()) };
+        let new = ToCoordinator::Lending {
+            lending: false,
+            budget_bytes: 0,
+            paused: Some(PAUSE_ON_BATTERY.into()),
+            ram_budget_bytes: None,
+        };
         let json = serde_json::to_string(&new).unwrap();
         assert!(json.contains("\"paused\":\"on_battery\""));
         assert_eq!(serde_json::from_str::<ToCoordinator>(&json).unwrap(), new);
@@ -309,6 +347,27 @@ mod tests {
         });
         let json = serde_json::to_string(&link).unwrap();
         assert_eq!(json, r#"{"type":"link","stream":"s","from":"a","purpose":"rpc","generation":1}"#);
+    }
+
+    #[test]
+    fn two_device_fields_are_absent_unless_used() {
+        // An older head reads a one-device worker exactly as before.
+        let peer = RpcPeer { node_id: "w".into(), direct: None, peer: None, devices: 1 };
+        let json = serde_json::to_string(&peer).unwrap();
+        assert!(!json.contains("devices"));
+        assert_eq!(serde_json::from_str::<RpcPeer>(r#"{"node_id":"w"}"#).unwrap(), peer);
+        let two = RpcPeer { devices: 2, ..peer };
+        assert!(serde_json::to_string(&two).unwrap().contains("\"devices\":2"));
+
+        let worker = Role::Worker { mem_limit_bytes: 5, ram_bytes: 0, head_peer: None };
+        assert!(!serde_json::to_string(&worker).unwrap().contains("ram_bytes"));
+        let old = r#"{"role":"worker","mem_limit_bytes":5}"#;
+        assert_eq!(serde_json::from_str::<Role>(old).unwrap(), worker);
+        let ram = Role::Worker { mem_limit_bytes: 5, ram_bytes: 3, head_peer: None };
+        assert_eq!(serde_json::from_str::<Role>(&serde_json::to_string(&ram).unwrap()).unwrap(), ram);
+
+        let lending = ToCoordinator::Lending { lending: true, budget_bytes: 1, paused: None, ram_budget_bytes: Some(0) };
+        assert!(serde_json::to_string(&lending).unwrap().contains("\"ram_budget_bytes\":0"));
     }
 
     #[test]

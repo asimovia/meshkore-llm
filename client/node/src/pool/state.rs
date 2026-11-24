@@ -27,10 +27,19 @@ pub struct Settings {
     /// owner turns it on: a machine on mains power keeps lending.
     #[serde(default)]
     pub pause_on_low_power: bool,
+    /// Share of the system RAM free at start lent next to a discrete GPU
+    /// (POOL28). 0 is off. Ignored on Apple Silicon, whose GPU budget is
+    /// already system memory.
+    #[serde(default = "default_ram_fraction")]
+    pub ram_fraction: f32,
 }
 
 fn on() -> bool {
     true
+}
+
+fn default_ram_fraction() -> f32 {
+    hyverk_pool::budget::DEFAULT_RAM_FRACTION
 }
 
 impl StateDir {
@@ -158,9 +167,9 @@ mod tests {
     fn settings_round_trip_and_default_on_garbage() {
         let dir = tempfile::tempdir().unwrap();
         let s = StateDir::new(dir.path().to_path_buf()).unwrap();
-        let d = Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false };
+        let d = Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5 };
         assert_eq!(s.load_settings(d), d);
-        let changed = Settings { lending: false, memory_fraction: 0.3, pause_on_battery: false, pause_on_low_power: false };
+        let changed = Settings { lending: false, memory_fraction: 0.3, pause_on_battery: false, pause_on_low_power: false, ram_fraction: 0.0 };
         s.save_settings(&changed).unwrap();
         assert_eq!(s.load_settings(d), changed);
         std::fs::write(dir.path().join("pool_settings.json"), b"{not json").unwrap();
@@ -172,7 +181,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = StateDir::new(dir.path().to_path_buf()).unwrap();
         std::fs::write(dir.path().join("pool_settings.json"), br#"{"lending":true,"memory_fraction":0.5}"#).unwrap();
-        let d = Settings { lending: false, memory_fraction: 0.2, pause_on_battery: false, pause_on_low_power: false };
-        assert_eq!(s.load_settings(d), Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false });
+        let d = Settings { lending: false, memory_fraction: 0.2, pause_on_battery: false, pause_on_low_power: false, ram_fraction: 0.0 };
+        assert_eq!(
+            s.load_settings(d),
+            Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5 },
+            "a file written before RAM lending lends half the free RAM"
+        );
     }
 }

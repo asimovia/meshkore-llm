@@ -134,7 +134,15 @@ engine_dir = "~/.hyverk/engines"
 ```
 
 Pick `memory_fraction` with the owner: 0.9 for a machine dedicated to the
-pool, 0.5 for one in daily use, 0.25 to stay out of the way. Do not put
+pool, 0.5 for one in daily use, 0.25 to stay out of the way.
+
+On a PC with a discrete GPU (NVIDIA, AMD or Intel) the node also lends
+system RAM next to the video memory: by default half of the RAM that was
+free when it started, always leaving 8 GB free. The hub puts layers there
+only when the GPUs of a cluster cannot hold the model, and never on the
+head; those layers run on the CPU, on half of its cores. Change the share
+with `ram_fraction` (0 turns it off, at most 0.9) through the local API
+below. Macs ignore it: their GPU memory already is system memory. Do not put
 anything secret in the file. It holds no credential.
 
 On first start the node writes its identity key to `~/.hyverk/identity.key`
@@ -202,6 +210,11 @@ curl -s http://127.0.0.1:17080/control/settings \
 curl -s http://127.0.0.1:17080/control/settings \
   -H 'content-type: application/json' \
   -d '{"lending": true, "memory_fraction": 0.75}'
+
+# discrete-GPU PCs: share of free RAM lent next to the GPU (0 = off)
+curl -s http://127.0.0.1:17080/control/settings \
+  -H 'content-type: application/json' \
+  -d '{"ram_fraction": 0.5}'
 
 curl -s http://127.0.0.1:17080/control/settings \
   -H 'content-type: application/json' \

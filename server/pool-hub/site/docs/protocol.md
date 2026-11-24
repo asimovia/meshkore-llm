@@ -19,8 +19,8 @@ Public endpoints show the first 12 characters of node ids and no IP
 addresses.
 
 `lent_bytes` in the status is memory **offered**: the sum of the
-`budget_bytes` of the nodes that are lending (or, once a model is planned,
-of the cluster's members). It counts from the moment a node lends, while
+`budget_bytes` and `ram_budget_bytes` of the nodes that are lending (or,
+once a model is planned, of the cluster's members). It counts from the moment a node lends, while
 its model is still downloading; it is not traffic served. `state` says what
 the pool does with it: `forming` while the members download and load,
 `serving` once the head answers.
@@ -62,22 +62,30 @@ hyverk-req-v1
 3. Node: `{"type":"hello", ...}` with `sig` over
    `hyverk-hello-v1\n<nonce>\n<node_id>`, plus `name`, `version`, `os`,
    `host` (memory and accelerator), `budget_bytes`, `lending`, `direct`
-   (null unless the node opts into LAN RPC), `cached_models`, and `paused`
-   when lending is off because of the power source.
+   (null unless the node opts into LAN RPC), `cached_models`, `paused`
+   when lending is off because of the power source, and `ram_budget_bytes`:
+   system RAM lent next to a discrete GPU, on top of `budget_bytes`. Its
+   presence, even as 0, says the node runs two-device workers and drives
+   them as head; the hub counts RAM only when every lending node sends it.
 4. Hub: `welcome` or `reject` with a reason.
 
 Then, hub to node:
 
 - `assign`: generation, model, and role, tagged by `role`:
   `{"role":"head","peers":[{"node_id":"...","direct":null}],"split_bytes":[...]}`
-  or `{"role":"worker","mem_limit_bytes":...}`.
+  or `{"role":"worker","mem_limit_bytes":...}`. A worker with a part in
+  system RAM gets `ram_bytes` (included in `mem_limit_bytes`) and serves its
+  GPU and then the CPU; the head then sees that peer with `"devices":2`, and
+  `split_bytes` has one entry per device: the head's, then each peer's GPU
+  part and RAM part in order.
 - `release`: stop the engine of a generation.
 - `link`: another member opened a link to this node: `stream`, `from`,
   `purpose` (`rpc` or `api`), `generation`.
 
 Node to hub:
 
-- `lending`: the owner switched lending or changed the budget, or the
+- `lending`: the owner switched lending or changed the budget (with
+  `ram_budget_bytes` as in the hello), or the
   power source paused or resumed it. `paused` is `on_battery` or
   `low_power` while paused that way, absent otherwise; the dashboard shows
   it, and hubs that predate it ignore it.

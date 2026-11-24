@@ -173,6 +173,9 @@ struct NodeEntry {
     hello: Hello,
     lending: bool,
     budget_bytes: u64,
+    /// System RAM lent next to the GPU (POOL28). `None` from nodes older
+    /// than two-device workers.
+    ram_budget_bytes: Option<u64>,
     /// Why the node is not lending although its owner switched it on.
     paused: Option<&'static str>,
     session: u64,
@@ -187,6 +190,13 @@ struct NodeEntry {
     /// Its session dropped while it was in a cluster: the cluster waits for
     /// it until [`PoolConfig::reconnect_grace`] runs out (POOL27).
     away_since: Option<Instant>,
+}
+
+impl NodeEntry {
+    /// Everything the node lends, GPU and RAM.
+    fn lent_bytes(&self) -> u64 {
+        self.budget_bytes + self.ram_budget_bytes.unwrap_or(0)
+    }
 }
 
 struct Generation {
@@ -337,7 +347,10 @@ pub struct NodeInfo {
     pub os: String,
     pub accelerator: &'static str,
     pub ram_bytes: u64,
+    /// Accelerator memory lent.
     pub budget_bytes: u64,
+    /// System RAM lent next to the GPU (POOL28).
+    pub ram_budget_bytes: u64,
     pub lending: bool,
     /// `on_battery` or `low_power` while the node's power source pauses it.
     pub paused: Option<&'static str>,
@@ -345,6 +358,9 @@ pub struct NodeInfo {
     pub cluster: Option<u64>,
     pub role: Option<&'static str>,
     pub share_bytes: Option<u64>,
+    /// Part of `share_bytes` in system RAM, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_ram_bytes: Option<u64>,
     pub engine: Option<&'static str>,
     pub online_secs: u64,
     pub version: String,
@@ -464,6 +480,7 @@ impl PoolHub {
         let entry = NodeEntry {
             lending: hello.lending,
             budget_bytes: hello.budget_bytes,
+            ram_budget_bytes: hello.ram_budget_bytes,
             paused: pause_reason(hello.lending, hello.paused.as_deref()),
             hello,
             session,
@@ -521,15 +538,16 @@ impl PoolHub {
         let mut inner = self.inner.lock().unwrap();
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
-            ToCoordinator::Lending { lending, budget_bytes, paused } => {
+            ToCoordinator::Lending { lending, budget_bytes, paused, ram_budget_bytes } => {
                 let Some(n) = inner.nodes.get_mut(node_id) else { return };
                 n.paused = pause_reason(lending, paused.as_deref());
-                if n.lending == lending && n.budget_bytes == budget_bytes {
+                if n.lending == lending && n.budget_bytes == budget_bytes && n.ram_budget_bytes == ram_budget_bytes {
                     return;
                 }
                 n.lending = lending;
                 n.budget_bytes = budget_bytes;
-                info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), paused = n.paused.unwrap_or("no"), "Lending changed");
+                n.ram_budget_bytes = ram_budget_bytes;
+                info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), ram_gib = gib(ram_budget_bytes.unwrap_or(0)), paused = n.paused.unwrap_or("no"), "Lending changed");
                 inner.pool_changed_at = now;
                 self.reconcile(&mut inner, now);
             }
@@ -724,7 +742,7 @@ impl PoolHub {
             machines: g.plan.members.len(),
             weights_bytes: g.model.weights_bytes(),
             footprint_bytes: g.model.footprint_bytes(),
-            lent_bytes: members.iter().map(|n| n.budget_bytes).sum(),
+            lent_bytes: members.iter().map(|n| n.lent_bytes()).sum(),
             ram_bytes: members.iter().map(|n| n.hello.host.total_ram_bytes).sum(),
             accelerators,
         };
@@ -766,7 +784,7 @@ impl PoolHub {
             members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes_online: inner.nodes.len(),
             nodes_lending: lending.len(),
-            lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+            lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
             clusters: inner.clusters.len(),
             waiting: self.waiting(&inner),
         }
@@ -789,7 +807,7 @@ impl PoolHub {
             model_name: model.name.clone(),
             footprint_bytes: model.footprint_bytes(),
             min_members: p.floor(),
-            lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+            lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
             nodes_lending: lending.len(),
         })
     }
@@ -815,11 +833,13 @@ impl PoolHub {
                     accelerator: accelerator_label(&n.hello.host.accelerator),
                     ram_bytes: n.hello.host.total_ram_bytes,
                     budget_bytes: n.budget_bytes,
+                    ram_budget_bytes: n.ram_budget_bytes.unwrap_or(0),
                     lending: n.lending,
                     paused: n.paused,
                     cluster: member.map(|(g, _)| g.id),
                     role: member.map(|(_, i)| if i == 0 { "head" } else { "worker" }),
                     share_bytes: member.map(|(g, i)| g.plan.members[i].share_bytes),
+                    share_ram_bytes: member.map(|(g, i)| g.plan.members[i].ram_bytes).filter(|b| *b > 0),
                     engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
                     online_secs: now.duration_since(n.joined).as_secs(),
                     version: n.hello.version.clone(),
@@ -847,7 +867,7 @@ impl PoolHub {
                     model_name: g.model.name.clone(),
                     head: short(g.plan.head()).to_string(),
                     machines: g.plan.members.len(),
-                    lent_bytes: members.iter().map(|n| n.budget_bytes).sum(),
+                    lent_bytes: members.iter().map(|n| n.lent_bytes()).sum(),
                     footprint_bytes: g.model.footprint_bytes(),
                     requests_active: g.stats.as_ref().map_or(0, |s| s.requests_active),
                     slots: g.model.parallel,
@@ -873,7 +893,7 @@ impl PoolHub {
             }),
             nodes_online: inner.nodes.len(),
             nodes_lending: lending.len(),
-            lent_bytes: lending.iter().map(|n| n.budget_bytes).sum(),
+            lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
             members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes,
             traffic: TrafficInfo {
@@ -913,14 +933,22 @@ impl PoolHub {
     }
 
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
-        let candidates: Vec<Candidate> = inner
+        let eligible: Vec<&NodeEntry> = inner
             .nodes
             .values()
             .filter(|n| n.lending && n.hello.host.accelerator != Accelerator::None)
             .filter(|n| !inner.benched_until.get(&n.hello.node_id).is_some_and(|t| *t > now))
+            .collect();
+        // RAM shares need a head that numbers two-device workers right, and
+        // any lending node may become head: RAM counts only once every one
+        // of them understands it (POOL28).
+        let two_devices = eligible.iter().all(|n| n.ram_budget_bytes.is_some());
+        let candidates: Vec<Candidate> = eligible
+            .iter()
             .map(|n| Candidate {
                 node_id: n.hello.node_id.clone(),
-                budget_bytes: n.budget_bytes,
+                budget_bytes: n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 },
+                accel_bytes: n.budget_bytes,
                 cached_models: n.hello.cached_models.clone(),
             })
             .collect();
@@ -970,7 +998,7 @@ impl PoolHub {
                 let _ = n.tx.send(ToNode::Assign(Assignment {
                     generation: id,
                     model: model.clone(),
-                    role: Role::Worker { mem_limit_bytes: m.share_bytes, head_peer: head_peer.clone() },
+                    role: Role::Worker { mem_limit_bytes: m.share_bytes, ram_bytes: m.ram_bytes, head_peer: head_peer.clone() },
                 }));
             }
         }
@@ -1126,7 +1154,7 @@ fn resend_assignment(inner: &mut Inner, node_id: &str) {
         let _ = n.tx.send(ToNode::Assign(Assignment {
             generation: g.id,
             model: g.model.clone(),
-            role: Role::Worker { mem_limit_bytes: m.share_bytes, head_peer },
+            role: Role::Worker { mem_limit_bytes: m.share_bytes, ram_bytes: m.ram_bytes, head_peer },
         }));
     }
 }
@@ -1158,15 +1186,31 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
                 .filter(|_| head_direct)
                 .map(|d| format!("{}:{}", url_host(&d.host), d.port)),
             peer: n.hello.peer.clone(),
+            devices: if m.ram_bytes > 0 { 2 } else { 1 },
         });
     }
     let _ = head.tx.send(ToNode::Assign(Assignment {
         generation: g.id,
         model: g.model.clone(),
-        role: Role::Head { peers, split_bytes: g.plan.members.iter().map(|m| m.share_bytes).collect() },
+        role: Role::Head { peers, split_bytes: split_per_device(&g.plan) },
     }));
     g.head_sent = true;
     info!(generation = g.id, head = %short(g.plan.head()), "Head assigned");
+}
+
+/// One entry per engine device: the head's GPU, then each worker's GPU
+/// part and, when it lends RAM, its RAM part (POOL28).
+fn split_per_device(plan: &Plan) -> Vec<u64> {
+    let mut split = Vec::with_capacity(plan.members.len() * 2);
+    for (i, m) in plan.members.iter().enumerate() {
+        if i > 0 && m.ram_bytes > 0 {
+            split.push(m.share_bytes - m.ram_bytes);
+            split.push(m.ram_bytes);
+        } else {
+            split.push(m.share_bytes);
+        }
+    }
+    split
 }
 
 fn url_host(host: &str) -> String {
@@ -1277,6 +1321,7 @@ mod tests {
             cached_models: vec![],
             peer: None,
             paused: None,
+            ram_budget_bytes: None,
         }
     }
 
@@ -1465,6 +1510,50 @@ mod tests {
         }
     }
 
+    /// POOL28: a PC lends RAM next to its GPU. Its worker share gets a RAM
+    /// part only for what the GPUs cannot hold, and the head numbers both of
+    /// its devices. Negative controls: the same PC without RAM, or a head
+    /// that predates two-device workers, and the bigger model does not fit.
+    #[test]
+    fn ram_next_to_the_gpu_fits_a_bigger_model() {
+        // (mac knows two devices, pc lends RAM) -> model served
+        for (mac_new, pc_ram, model) in [(true, Some(12), "mid"), (true, Some(0), "small"), (false, Some(12), "small")] {
+            let hub = hub(Duration::ZERO);
+            let join_with = |name: &str, budget_gib: u64, edit: &dyn Fn(&mut Hello)| {
+                let key = NodeKey::generate();
+                let (tx, rx) = unbounded_channel();
+                let mut h = hello(&key, "nonce-1", name, budget_gib);
+                edit(&mut h);
+                let session = hub.admit("nonce-1", h, None, tx).unwrap();
+                FakeNode { key, rx, session }
+            };
+            let mut mac = join_with("mac", 30, &|h| h.ram_budget_bytes = mac_new.then_some(0));
+            let mut pc = join_with("pc", 7, &|h| {
+                h.host = HostMemory { total_ram_bytes: 32 * GIB, accelerator: Accelerator::Cuda { vram_bytes: 8 * GIB } };
+                h.ram_budget_bytes = pc_ram.map(|g| g * GIB);
+            });
+
+            let status = hub.status();
+            assert_eq!(status.model_id.as_deref(), Some(model), "mac_new={mac_new} pc_ram={pc_ram:?}");
+            if model != "mid" {
+                continue;
+            }
+            let gen = status.generation.unwrap();
+            let worker = in_gen(&pc.drain(), gen).cloned().expect("the PC is the worker");
+            let Role::Worker { mem_limit_bytes, ram_bytes, .. } = worker.role else { panic!("expected worker") };
+            assert_eq!((mem_limit_bytes, ram_bytes), (10 * GIB, 3 * GIB));
+            assert_eq!(hub.stats().lent_bytes, 49 * GIB);
+
+            mac.drain();
+            hub.on_message(&pc.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+            let head = in_gen(&mac.drain(), gen).cloned().expect("the Mac is the head");
+            let Role::Head { peers, split_bytes } = head.role else { panic!("expected head") };
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].devices, 2);
+            assert_eq!(split_bytes, vec![30 * GIB, 7 * GIB, 3 * GIB]);
+        }
+    }
+
     #[test]
     fn head_waits_for_workers_and_gets_links_by_default() {
         let hub = hub(Duration::ZERO);
@@ -1481,7 +1570,7 @@ mod tests {
         let msgs = head.drain();
         let asg = in_gen(&msgs, gen).expect("head assigned after worker ready");
         let Role::Head { peers, split_bytes } = &asg.role else { panic!("expected head") };
-        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None, peer: None }]);
+        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None, peer: None, devices: 1 }]);
         assert_eq!(split_bytes.iter().sum::<u64>(), 40 * GIB);
     }
 
@@ -1664,7 +1753,7 @@ mod tests {
         let mut b = join(&hub, "b", 23);
         a.drain();
         b.drain();
-        hub.on_message(&b.id(), ToCoordinator::Lending { lending: false, budget_bytes: 23 * GIB, paused: None });
+        hub.on_message(&b.id(), ToCoordinator::Lending { lending: false, budget_bytes: 23 * GIB, paused: None, ram_budget_bytes: None });
         let st = hub.status();
         assert_eq!(st.model_id.as_deref(), Some("small"));
         assert_eq!(st.nodes_lending, 1);
@@ -1679,7 +1768,7 @@ mod tests {
         let mut b = join(&hub, "b", 23);
         a.drain();
         b.drain();
-        let pause = |reason: &str| ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: Some(reason.into()) };
+        let pause = |reason: &str| ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: Some(reason.into()), ram_budget_bytes: None };
         hub.on_message(&b.id(), pause("on_battery"));
         let node = |hub: &PoolHub| hub.stats().nodes.into_iter().find(|n| b.id().starts_with(&n.id)).unwrap();
         assert_eq!(node(&hub).paused, Some("on_battery"));
@@ -1689,7 +1778,7 @@ mod tests {
         assert_eq!(node(&hub).paused, None);
         hub.on_message(&b.id(), pause("low_power"));
         assert_eq!(node(&hub).paused, Some("low_power"));
-        hub.on_message(&b.id(), ToCoordinator::Lending { lending: true, budget_bytes: 23 * GIB, paused: Some("on_battery".into()) });
+        hub.on_message(&b.id(), ToCoordinator::Lending { lending: true, budget_bytes: 23 * GIB, paused: Some("on_battery".into()), ram_budget_bytes: None });
         assert_eq!(node(&hub).paused, None, "a lending node is never shown as paused");
         assert_eq!(hub.status().nodes_lending, 2);
     }

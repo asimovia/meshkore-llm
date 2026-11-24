@@ -25,6 +25,7 @@ use super::Runtime;
 use futures_util::{SinkExt, StreamExt};
 use hyverk_pool::catalog::Catalog;
 use hyverk_pool::identity;
+use hyverk_pool::GIB;
 use hyverk_pool::protocol::{
     Assignment, DirectRpc, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, Role, ToCoordinator, ToNode,
     PROTOCOL_VERSION, WS_PATH,
@@ -179,6 +180,7 @@ impl Session {
             cached_models: self.store.cached_models(&self.catalog),
             peer: self.p2p.as_ref().and_then(|p| p.addr_json()),
             paused: self.rt.paused().map(Into::into),
+            ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -233,7 +235,12 @@ impl Session {
                     if let Some(reason) = paused {
                         info!(reason, "Lending paused by the power source");
                     }
-                    let msg = ToCoordinator::Lending { lending, budget_bytes: self.rt.budget_bytes(), paused: paused.map(Into::into) };
+                    let msg = ToCoordinator::Lending {
+                        lending,
+                        budget_bytes: self.rt.budget_bytes(),
+                        paused: paused.map(Into::into),
+                        ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
+                    };
                     if let Err(e) = send(&mut sink, &msg).await {
                         break Err(e);
                     }
@@ -470,10 +477,9 @@ impl Session {
         };
 
         match &a.role {
-            Role::Worker { mem_limit_bytes, head_peer } => {
-                if *mem_limit_bytes > budget {
-                    return Err(format!("share {mem_limit_bytes} B exceeds local budget {budget} B"));
-                }
+            Role::Worker { mem_limit_bytes, ram_bytes, head_peer } => {
+                let ram_budget = self.rt.ram_budget_bytes();
+                check_worker_share(*mem_limit_bytes, *ram_bytes, budget, ram_budget)?;
                 // The worker holds the model file too, from the same catalog
                 // entry as the head, so its share loads from local disk
                 // instead of through the relay (POOL13). Over a trusted LAN
@@ -501,7 +507,17 @@ impl Session {
                 }
                 report(EngineState::Starting);
                 let bind = if self.direct { self.advertised.lock().unwrap().clone() } else { LOOPBACK.into() };
-                let spec = WorkerSpec { bind: bind.clone(), port: self.rpc_port, device };
+                let spec = if *ram_bytes > 0 {
+                    info!(gpu_gib = (*mem_limit_bytes - *ram_bytes) / GIB, ram_gib = *ram_bytes / GIB, "Worker share on the GPU and in system RAM");
+                    WorkerSpec {
+                        bind: bind.clone(),
+                        port: self.rpc_port,
+                        device: format!("{device},CPU"),
+                        cpu_threads: Some(engine::cpu_share_threads()),
+                    }
+                } else {
+                    WorkerSpec { bind: bind.clone(), port: self.rpc_port, device, cpu_threads: None }
+                };
                 let engine = Engine::spawn_with_env(
                     a.generation,
                     "worker",
@@ -547,6 +563,11 @@ impl Session {
                 self.store.prune(&a.model.id);
                 report(EngineState::Starting);
 
+                let peer_devices: Vec<u8> = peers.iter().map(|p| p.devices.max(1)).collect();
+                let devices = 1 + peer_devices.iter().map(|&d| d as usize).sum::<usize>();
+                if split_bytes.len() != devices {
+                    return Err(format!("split has {} entries for {devices} devices", split_bytes.len()));
+                }
                 let mut forwarders = Vec::new();
                 let mut rpc = Vec::with_capacity(peers.len());
                 for p in peers {
@@ -578,6 +599,7 @@ impl Session {
                     api_key_file: key_file,
                     local_device: device,
                     peers: rpc,
+                    peer_devices,
                     split_bytes: split_bytes.clone(),
                     context: a.model.context,
                     parallel: a.model.parallel,
@@ -602,6 +624,21 @@ impl Session {
             }
         }
     }
+}
+
+/// A worker share fits what this node lends: the GPU part in its GPU
+/// budget, the RAM part in its RAM budget (POOL28).
+fn check_worker_share(share: u64, ram: u64, gpu_budget: u64, ram_budget: u64) -> Result<(), String> {
+    if ram > share {
+        return Err(format!("RAM part {ram} B exceeds share {share} B"));
+    }
+    if share - ram > gpu_budget {
+        return Err(format!("GPU part {} B exceeds local budget {gpu_budget} B", share - ram));
+    }
+    if ram > ram_budget {
+        return Err(format!("RAM part {ram} B exceeds local RAM budget {ram_budget} B"));
+    }
+    Ok(())
 }
 
 /// Environment for an engine. Over hub links the RPC stream must stay on
@@ -668,4 +705,23 @@ where
 {
     let text = serde_json::to_string(msg).map_err(|e| e.to_string())?;
     sink.send(Message::Text(text)).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_share_must_fit_each_device_budget() {
+        // 7 GiB GPU budget, 11 GiB RAM budget.
+        let (gpu, ram) = (7 * GIB, 11 * GIB);
+        assert!(check_worker_share(10 * GIB, 3 * GIB, gpu, ram).is_ok());
+        assert!(check_worker_share(7 * GIB, 0, gpu, ram).is_ok());
+        // Negative controls: too much on the GPU, too much in RAM, a RAM
+        // part that a node lending no RAM cannot take, a nonsense split.
+        assert!(check_worker_share(10 * GIB, 2 * GIB, gpu, ram).is_err());
+        assert!(check_worker_share(19 * GIB, 12 * GIB, gpu, ram).is_err());
+        assert!(check_worker_share(8 * GIB, 1 * GIB, gpu, 0).is_err());
+        assert!(check_worker_share(1 * GIB, 2 * GIB, gpu, ram).is_err());
+    }
 }

@@ -14,6 +14,10 @@
 //!    upgrade waits until the pool has been stable for a while (the caller
 //!    decides that and passes `upgrade_allowed`). A plan that stops being
 //!    feasible is replaced at once.
+//! 5. Video memory first (POOL28). A machine with a discrete GPU may also
+//!    lend system RAM; layers go there only when the GPUs of the chosen
+//!    machines cannot hold the copy, and never on the head, whose engine
+//!    drives its own GPU only.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +26,11 @@ use crate::catalog::{Catalog, ModelSpec};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub node_id: String,
+    /// Everything the node lends: accelerator plus system RAM.
     pub budget_bytes: u64,
+    /// Part of `budget_bytes` on the accelerator. Equal to it on nodes that
+    /// lend no RAM.
+    pub accel_bytes: u64,
     /// Models already complete on this node's disk. Only the head reads the
     /// GGUF file, so a member that has it is preferred as head.
     pub cached_models: Vec<String>,
@@ -33,6 +41,13 @@ pub struct Member {
     pub node_id: String,
     /// Bytes of the model footprint placed on this node.
     pub share_bytes: u64,
+    /// Part of `share_bytes` in system RAM (POOL28); the rest is on the GPU.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ram_bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,32 +163,62 @@ fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize, min_m
         return None;
     }
 
-    Some(plan_for(model, &sorted[..taken]))
+    plan_for(model, &sorted[..taken])
 }
 
-/// Shares proportional to budget over `chosen`, whose budgets must cover the
-/// footprint. A member that has the model on disk becomes the head.
-fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Plan {
+/// Shares over `chosen`, whose budgets must cover the footprint. When
+/// their accelerators hold it, shares are proportional to accelerator
+/// memory and no layer goes to RAM. Otherwise every accelerator is filled
+/// and the rest is spread over the RAM of the members other than the head.
+/// A member that has the model on disk becomes the head. `None` when no
+/// member can be head with what the others lend in RAM.
+fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
     let footprint = model.footprint_bytes();
-    let total: u128 = chosen.iter().map(|c| c.budget_bytes as u128).sum();
+    let accel: Vec<u64> = chosen.iter().map(|c| c.accel_bytes.min(c.budget_bytes)).collect();
+    let accel_total: u128 = accel.iter().map(|&b| b as u128).sum();
+
+    // Head order: members with the model on disk first, then plan order.
+    let mut heads: Vec<usize> = (0..chosen.len()).collect();
+    heads.sort_by_key(|&i| !chosen[i].cached_models.iter().any(|m| m == &model.id));
+
+    let (head, shares, ram) = if accel_total >= footprint as u128 {
+        (heads[0], spread(footprint, &accel), vec![0; chosen.len()])
+    } else {
+        let need = footprint - accel_total as u64;
+        let ram_of = |i: usize| chosen[i].budget_bytes.saturating_sub(accel[i]);
+        let head = *heads.iter().find(|&&h| {
+            let others: u128 = (0..chosen.len()).filter(|&i| i != h).map(|i| ram_of(i) as u128).sum();
+            others >= need as u128
+        })?;
+        let caps: Vec<u64> = (0..chosen.len()).map(|i| if i == head { 0 } else { ram_of(i) }).collect();
+        let ram = spread(need, &caps);
+        let shares = accel.iter().zip(&ram).map(|(a, r)| a + r).collect();
+        (head, shares, ram)
+    };
+
     let mut members: Vec<Member> = chosen
         .iter()
-        .map(|c| Member {
-            node_id: c.node_id.clone(),
-            share_bytes: (footprint as u128 * c.budget_bytes as u128 / total) as u64,
-        })
+        .enumerate()
+        .map(|(i, c)| Member { node_id: c.node_id.clone(), share_bytes: shares[i], ram_bytes: ram[i] })
         .collect();
-    // Integer division leaves a few bytes unassigned; the largest member
-    // takes them, and its budget has the most room.
-    let assigned: u64 = members.iter().map(|m| m.share_bytes).sum();
-    members[0].share_bytes += footprint - assigned;
-
     // Shares travel with their node; only the head position moves.
-    if let Some(i) = chosen.iter().position(|c| c.cached_models.iter().any(|m| m == &model.id)) {
-        members.swap(0, i);
-    }
+    members.swap(0, head);
+    Some(Plan { model_id: model.id.clone(), members })
+}
 
-    Plan { model_id: model.id.clone(), members }
+/// `total` split in proportion to `caps` (which must cover it), never above
+/// a cap. Integer division leaves a few bytes; the entry with the most room
+/// takes them.
+fn spread(total: u64, caps: &[u64]) -> Vec<u64> {
+    let sum: u128 = caps.iter().map(|&c| c as u128).sum();
+    if sum == 0 {
+        return vec![0; caps.len()];
+    }
+    let mut out: Vec<u64> = caps.iter().map(|&c| (total as u128 * c as u128 / sum) as u64).collect();
+    let assigned: u64 = out.iter().sum();
+    let roomiest = (0..caps.len()).max_by_key(|&i| (caps[i] - out[i], std::cmp::Reverse(i))).unwrap_or(0);
+    out[roomiest] += total - assigned;
+    out
 }
 
 /// What to do with the clusters of a pool that serves one model many times.
@@ -261,8 +306,11 @@ fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize,
         if min_members <= 1 {
             if let Some(i) = free.iter().rposition(|c| c.budget_bytes >= footprint) {
                 let c = free.remove(i);
-                plans.push(plan_for(model, &[c]));
-                continue;
+                if let Some(p) = plan_for(model, &[c]) {
+                    plans.push(p);
+                    continue;
+                }
+                return plans;
             }
         }
         let left: u128 = free.iter().map(|c| c.budget_bytes as u128).sum();
@@ -288,15 +336,21 @@ fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize,
             return plans;
         }
         chosen.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
-        plans.push(plan_for(model, &chosen));
+        match plan_for(model, &chosen) {
+            Some(p) => plans.push(p),
+            None => return plans,
+        }
     }
 }
 
 fn still_feasible(plan: &Plan, candidates: &[Candidate]) -> bool {
     plan.members.iter().all(|m| {
-        candidates
-            .iter()
-            .any(|c| c.node_id == m.node_id && c.budget_bytes >= m.share_bytes)
+        candidates.iter().any(|c| {
+            let accel = c.accel_bytes.min(c.budget_bytes);
+            c.node_id == m.node_id
+                && accel >= m.share_bytes.saturating_sub(m.ram_bytes)
+                && c.budget_bytes - accel >= m.ram_bytes
+        })
     })
 }
 
@@ -366,7 +420,76 @@ mod tests {
     }
 
     fn node(id: &str, gib: u64) -> Candidate {
-        Candidate { node_id: id.into(), budget_bytes: gib * GIB, cached_models: vec![] }
+        Candidate { node_id: id.into(), budget_bytes: gib * GIB, accel_bytes: gib * GIB, cached_models: vec![] }
+    }
+
+    /// A discrete-GPU machine lending `gpu` GiB of video memory and `ram`
+    /// GiB of system RAM.
+    fn pc(id: &str, gpu: u64, ram: u64) -> Candidate {
+        Candidate { node_id: id.into(), budget_bytes: (gpu + ram) * GIB, accel_bytes: gpu * GIB, cached_models: vec![] }
+    }
+
+    fn assert_within_budgets(plan: &Plan, nodes: &[Candidate], footprint: u64) {
+        assert_eq!(plan.members.iter().map(|m| m.share_bytes).sum::<u64>(), footprint);
+        assert_eq!(plan.members[0].ram_bytes, 0, "the head never holds layers in RAM");
+        for m in &plan.members {
+            let c = nodes.iter().find(|c| c.node_id == m.node_id).unwrap();
+            assert!(m.share_bytes - m.ram_bytes <= c.accel_bytes, "{} over its GPU", m.node_id);
+            assert!(m.ram_bytes <= c.budget_bytes - c.accel_bytes, "{} over its RAM", m.node_id);
+        }
+    }
+
+    #[test]
+    fn ram_fills_only_what_the_gpus_cannot_hold() {
+        // "mid" is 40 GiB. The Mac (30) and the PC's GPU (7) hold 37; the
+        // PC's RAM takes the last 3.
+        let nodes = [node("mac", 30), pc("pc", 7, 12)];
+        let plan = best_fit(&catalog(), &nodes, &fixed("mid").with_min_members(2)).unwrap();
+        assert_eq!(plan.head(), "mac");
+        assert_within_budgets(&plan, &nodes, 40 * GIB);
+        let pc_m = &plan.members[1];
+        assert_eq!((pc_m.share_bytes, pc_m.ram_bytes), (10 * GIB, 3 * GIB));
+
+        // GPUs that hold the copy put nothing in RAM.
+        let roomy = [node("mac", 36), pc("pc", 7, 12)];
+        let plan = best_fit(&catalog(), &roomy, &fixed("mid").with_min_members(2)).unwrap();
+        assert!(plan.members.iter().all(|m| m.ram_bytes == 0));
+        assert_within_budgets(&plan, &roomy, 40 * GIB);
+    }
+
+    #[test]
+    fn without_ram_the_same_pair_does_not_fit() {
+        // Negative control for the test above: drop the PC's RAM and the
+        // copy no longer fits.
+        let nodes = [node("mac", 30), pc("pc", 7, 0)];
+        assert!(decide_clusters(&catalog(), &nodes, &[], true, &fixed("mid").with_min_members(2)).start.is_empty());
+    }
+
+    #[test]
+    fn head_is_a_machine_that_needs_no_ram() {
+        // The PC has the model on disk, but would need RAM as head: the Mac
+        // leads and the PC's RAM carries the rest.
+        let mut p = pc("pc", 7, 12);
+        p.cached_models = vec!["mid".into()];
+        let nodes = [node("mac", 30), p];
+        let plan = best_fit(&catalog(), &nodes, &fixed("mid").with_min_members(2)).unwrap();
+        assert_eq!(plan.head(), "mac");
+        assert_within_budgets(&plan, &nodes, 40 * GIB);
+
+        // Two PCs whose RAM is needed on both sides: no head works.
+        let two_pcs = [pc("a", 7, 20), pc("b", 7, 20)];
+        assert!(decide_clusters(&catalog(), &two_pcs, &[], true, &fixed("mid").with_min_members(2)).start.is_empty());
+    }
+
+    #[test]
+    fn a_member_whose_ram_shrinks_forces_a_replan() {
+        let nodes = [node("mac", 30), pc("pc", 7, 12)];
+        let plan = best_fit(&catalog(), &nodes, &fixed("mid").with_min_members(2)).unwrap();
+        // Same total budget, less of it on the GPU: the PC's 7 GiB GPU part
+        // no longer fits; the copy is replanned.
+        let shifted = [node("mac", 30), pc("pc", 5, 14)];
+        let d = decide_clusters(&catalog(), &shifted, &[&plan], false, &fixed("mid").with_min_members(2));
+        assert!(d.keep.is_empty());
     }
 
     #[test]
@@ -540,8 +663,8 @@ mod tests {
         let wasteful = Plan {
             model_id: "mid".into(),
             members: vec![
-                Member { node_id: "a".into(), share_bytes: 20 * GIB },
-                Member { node_id: "b".into(), share_bytes: 20 * GIB },
+                Member { node_id: "a".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+                Member { node_id: "b".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
             ],
         };
         // Not stable yet: keep it, and c + d form the second copy.

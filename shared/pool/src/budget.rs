@@ -67,6 +67,47 @@ pub fn lend_budget(host: &HostMemory, fraction: f32) -> u64 {
     }
 }
 
+/// Default share of free system RAM a discrete-GPU machine lends on top of
+/// its video memory (POOL28). 0 turns RAM lending off.
+pub const DEFAULT_RAM_FRACTION: f32 = 0.5;
+pub const MAX_RAM_FRACTION: f32 = 0.9;
+/// RAM the owner keeps free whatever the fraction: the OS and the apps
+/// they open after the node started.
+pub const RAM_KEEP_FREE: u64 = 8 * GIB;
+/// CPU compute buffers of the RPC server for its share.
+const CPU_ENGINE_OVERHEAD: u64 = 512 * MIB;
+/// Below this a CPU share is not worth one more device on the route.
+pub const MIN_RAM_LEND: u64 = 2 * GIB;
+
+/// RAM fraction from a user setting: NaN or negative is off, never more
+/// than [`MAX_RAM_FRACTION`].
+pub fn clamp_ram_fraction(fraction: f32) -> f32 {
+    if fraction.is_nan() || fraction <= 0.0 {
+        return 0.0;
+    }
+    fraction.min(MAX_RAM_FRACTION)
+}
+
+/// System RAM a host lends next to its GPU (POOL28). Only machines with a
+/// discrete GPU: on Apple Silicon the GPU budget already is system memory,
+/// and a CPU-only machine does not hold layers. `free_ram_bytes` is what
+/// was free when the node started, so the owner's open apps are never
+/// counted; whatever the fraction, [`RAM_KEEP_FREE`] stays free.
+pub fn ram_lend_budget(host: &HostMemory, free_ram_bytes: u64, fraction: f32) -> u64 {
+    if !matches!(host.accelerator, Accelerator::Cuda { .. }) {
+        return 0;
+    }
+    let fraction = clamp_ram_fraction(fraction) as f64;
+    let free = free_ram_bytes.min(host.total_ram_bytes);
+    let wanted = (free as f64 * fraction) as u64;
+    let lend = wanted.min(free.saturating_sub(RAM_KEEP_FREE)).saturating_sub(CPU_ENGINE_OVERHEAD);
+    if lend < MIN_RAM_LEND {
+        0
+    } else {
+        lend
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +140,39 @@ mod tests {
     fn cpu_only_lends_nothing() {
         let host = HostMemory { total_ram_bytes: 64 * GIB, accelerator: Accelerator::None };
         assert_eq!(lend_budget(&host, 0.9), 0);
+    }
+
+    fn rtx_4060_pc() -> HostMemory {
+        HostMemory { total_ram_bytes: 32 * GIB, accelerator: Accelerator::Cuda { vram_bytes: 8 * GIB } }
+    }
+
+    #[test]
+    fn discrete_gpu_lends_half_the_free_ram() {
+        // 24 GiB free at start: half is 12, minus the CPU buffers.
+        assert_eq!(ram_lend_budget(&rtx_4060_pc(), 24 * GIB, 0.5), 12 * GIB - 512 * MIB);
+    }
+
+    #[test]
+    fn ram_lending_always_leaves_8_gib_free() {
+        // 90% of 12 GiB would leave 1.2 GiB; the cap keeps 8 GiB free.
+        assert_eq!(ram_lend_budget(&rtx_4060_pc(), 12 * GIB, 0.9), 4 * GIB - 512 * MIB);
+        // Little free memory: nothing, not a sliver.
+        assert_eq!(ram_lend_budget(&rtx_4060_pc(), 9 * GIB, 0.9), 0);
+        // Free memory above the total (a bad reading) is capped at the total.
+        assert!(ram_lend_budget(&rtx_4060_pc(), 64 * GIB, 0.9) <= 24 * GIB);
+    }
+
+    #[test]
+    fn ram_lending_is_off_where_it_does_not_apply() {
+        // Negative control: unified memory and CPU-only lend no extra RAM.
+        assert_eq!(ram_lend_budget(&mac(48), 40 * GIB, 0.9), 0);
+        let cpu = HostMemory { total_ram_bytes: 64 * GIB, accelerator: Accelerator::None };
+        assert_eq!(ram_lend_budget(&cpu, 60 * GIB, 0.9), 0);
+        // Fraction 0, negative or NaN is off.
+        for f in [0.0, -1.0, f32::NAN] {
+            assert_eq!(ram_lend_budget(&rtx_4060_pc(), 24 * GIB, f), 0, "{f}");
+        }
+        assert_eq!(clamp_ram_fraction(5.0), MAX_RAM_FRACTION);
     }
 
     #[test]

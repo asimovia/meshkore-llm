@@ -80,11 +80,22 @@ pub fn bundled_dirs() -> Vec<PathBuf> {
 pub struct WorkerSpec {
     pub bind: String,
     pub port: u16,
+    /// `CUDA0`, or `CUDA0,CPU` when the share has a part in system RAM
+    /// (POOL28): the head then sees two devices, in this order.
     pub device: String,
+    /// Threads for the CPU device; `None` when there is no CPU part.
+    pub cpu_threads: Option<u32>,
+}
+
+/// Threads for a CPU share: half the logical cores, so the owner keeps
+/// the other half.
+pub fn cpu_share_threads() -> u32 {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
+    (cores / 2).max(1)
 }
 
 pub fn worker_args(w: &WorkerSpec) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-H".into(),
         w.bind.clone(),
         "-p".into(),
@@ -94,7 +105,12 @@ pub fn worker_args(w: &WorkerSpec) -> Vec<String> {
         // Cache received tensors on local disk so a reload of the same model
         // does not stream the weights over the network again.
         "-c".into(),
-    ]
+    ];
+    if let Some(t) = w.cpu_threads {
+        args.push("-t".into());
+        args.push(t.to_string());
+    }
+    args
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,15 +122,23 @@ pub struct HeadSpec {
     pub local_device: String,
     /// `host:port` of each worker, in plan order.
     pub peers: Vec<String>,
-    /// Bytes per device: local first, then peers.
+    /// Devices each worker exposes (1, or 2 with a RAM part), as `peers`.
+    pub peer_devices: Vec<u8>,
+    /// Bytes per device: local first, then every device of every peer.
     pub split_bytes: Vec<u64>,
     pub context: u32,
     pub parallel: u32,
 }
 
+/// Devices on the head's route: the local one, then `RPC0..` numbered in
+/// a row over every device of every peer, as llama.cpp registers them.
+pub fn head_devices(local: &str, peer_devices: &[u8]) -> Vec<String> {
+    let remote: usize = peer_devices.iter().map(|&d| d as usize).sum();
+    std::iter::once(local.to_string()).chain((0..remote).map(|i| format!("RPC{i}"))).collect()
+}
+
 pub fn head_args(h: &HeadSpec) -> Vec<String> {
-    let mut devices = vec![h.local_device.clone()];
-    devices.extend((0..h.peers.len()).map(|i| format!("RPC{i}")));
+    let devices = head_devices(&h.local_device, &h.peer_devices);
 
     let mut args: Vec<String> = Vec::with_capacity(40);
     if !h.peers.is_empty() {
@@ -404,6 +428,7 @@ mod tests {
             api_key_file: PathBuf::from("/s/head.key"),
             local_device: "MTL0".into(),
             peers: (0..peers).map(|i| format!("10.0.0.{}:50052", 10 + i)).collect(),
+            peer_devices: vec![1; peers],
             split_bytes: (0..=peers as u64).map(|i| (i + 1) * 1024 * MIB).collect(),
             context: 32768,
             parallel: 2,
@@ -437,8 +462,31 @@ mod tests {
 
     #[test]
     fn worker_binds_given_host_and_caches() {
-        let args = worker_args(&WorkerSpec { bind: "10.0.0.3".into(), port: 50052, device: "CUDA0".into() });
+        let args = worker_args(&WorkerSpec { bind: "10.0.0.3".into(), port: 50052, device: "CUDA0".into(), cpu_threads: None });
         assert_eq!(args, ["-H", "10.0.0.3", "-p", "50052", "-d", "CUDA0", "-c"]);
+        let ram = worker_args(&WorkerSpec {
+            bind: "127.0.0.1".into(),
+            port: 50052,
+            device: "CUDA0,CPU".into(),
+            cpu_threads: Some(6),
+        });
+        assert_eq!(ram, ["-H", "127.0.0.1", "-p", "50052", "-d", "CUDA0,CPU", "-c", "-t", "6"]);
+    }
+
+    #[test]
+    fn rpc_devices_are_numbered_in_a_row_across_peers() {
+        // Peer 0 lends GPU and RAM, peer 1 only its GPU: RPC0, RPC1 are
+        // peer 0 and RPC2 is peer 1 (checked against b12606, which lists
+        // `RPC0`, `RPC1` for one server started with `-d MTL0,CPU`).
+        let mut h = head(2);
+        h.peer_devices = vec![2, 1];
+        h.split_bytes = vec![30 * 1024 * MIB, 7 * 1024 * MIB, 3 * 1024 * MIB, 5 * 1024 * MIB];
+        let args = head_args(&h);
+        assert_eq!(value_after(&args, "-dev"), Some("MTL0,RPC0,RPC1,RPC2"));
+        assert_eq!(value_after(&args, "-ts"), Some("30720,7168,3072,5120"));
+        assert_eq!(value_after(&args, "--rpc"), Some("10.0.0.10:50052,10.0.0.11:50052"));
+        // Negative control: one device per peer gives the old numbering.
+        assert_eq!(head_devices("MTL0", &[1, 1]), ["MTL0", "RPC0", "RPC1"]);
     }
 
     #[cfg(unix)]

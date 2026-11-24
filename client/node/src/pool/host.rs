@@ -12,6 +12,13 @@ pub fn detect() -> HostMemory {
     HostMemory { total_ram_bytes, accelerator: detect_accelerator() }
 }
 
+/// System RAM free right now (what the OS could hand out without swapping).
+pub fn free_ram_bytes() -> u64 {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    sys.available_memory()
+}
+
 fn detect_accelerator() -> Accelerator {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Accelerator::AppleUnified;

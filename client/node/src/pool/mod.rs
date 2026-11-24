@@ -56,6 +56,8 @@ pub struct Runtime {
     pub name: String,
     pub coordinator: String,
     pub host: HostMemory,
+    /// System RAM free when the node started; RAM lending is a share of it.
+    pub free_ram_bytes: u64,
     pub state_dir: StateDir,
     pub settings: watch::Sender<Settings>,
     /// Debounced power source; see [`power`].
@@ -96,6 +98,20 @@ impl Runtime {
         }
     }
 
+    /// System RAM lent next to the GPU, 0 when not lending (POOL28).
+    pub fn ram_budget_bytes(&self) -> u64 {
+        if self.lending_now() {
+            self.ram_budget_if_lending()
+        } else {
+            0
+        }
+    }
+
+    /// RAM budget at the current setting, whether or not lending is on.
+    pub fn ram_budget_if_lending(&self) -> u64 {
+        budget::ram_lend_budget(&self.host, self.free_ram_bytes, self.settings.borrow().ram_fraction)
+    }
+
     /// Why lending is paused although the owner switched it on.
     pub fn paused(&self) -> Option<&'static str> {
         paused(&self.settings.borrow(), &self.power.borrow())
@@ -117,6 +133,7 @@ impl Runtime {
         fraction: Option<f32>,
         pause_on_battery: Option<bool>,
         pause_on_low_power: Option<bool>,
+        ram_fraction: Option<f32>,
     ) -> std::io::Result<Settings> {
         let mut next = *self.settings.borrow();
         if let Some(l) = lending {
@@ -130,6 +147,9 @@ impl Runtime {
         }
         if let Some(f) = fraction {
             next.memory_fraction = budget::clamp_fraction(f);
+        }
+        if let Some(f) = ram_fraction {
+            next.ram_fraction = budget::clamp_ram_fraction(f);
         }
         self.state_dir.save_settings(&next)?;
         self.settings.send_replace(next);
@@ -252,6 +272,7 @@ pub async fn run_pool_node(
         memory_fraction: budget::clamp_fraction(pool.memory_fraction),
         pause_on_battery: true,
         pause_on_low_power: false,
+        ram_fraction: budget::DEFAULT_RAM_FRACTION,
     });
     let mut changed = false;
     if let Some(p) = pool.pause_on_battery.filter(|p| *p != settings.pause_on_battery) {
@@ -290,6 +311,7 @@ pub async fn run_pool_node(
         name: config.name.clone(),
         coordinator,
         host,
+        free_ram_bytes: host::free_ram_bytes(),
         state_dir,
         settings: settings_tx,
         power: power_tx,
@@ -380,6 +402,7 @@ mod tests {
             memory_fraction: 0.5,
             pause_on_battery,
             pause_on_low_power,
+            ram_fraction: 0.5,
         };
         assert_eq!(paused(&s(true, true, false), &batt), Some("on_battery"));
         assert_eq!(paused(&s(true, true, false), &ac), None);
