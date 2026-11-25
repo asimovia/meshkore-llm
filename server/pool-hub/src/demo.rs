@@ -7,9 +7,14 @@
 //! of what served it: tokens, time, cluster, model, machines and their
 //! memory, summed and never per machine.
 //!
-//! Limits: one request at a time across the hub, a few per address per
-//! hour, short prompts and answers. Nothing is stored or logged: not the
-//! prompt, not the answer.
+//! The answer streams to the page as the model writes it (server-sent
+//! events: `delta` with text, then `done` with the summary, or `error`),
+//! with the model's reasoning switched off so the first words show in
+//! seconds. There is no time limit: a slow copy answers slowly, it is not
+//! cut (operator, 2026-11-26). Limits that protect the pool stay: one
+//! request at a time across the hub, a few per address per hour, short
+//! prompts and answers. Nothing is stored or logged: not the prompt, not
+//! the answer.
 
 use crate::api::ClientIp;
 use crate::hub::{DemoCluster, LinkError};
@@ -18,9 +23,10 @@ use crate::AppState;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures_util::{ready, Sink, Stream};
+use futures_util::{ready, Sink, Stream, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -37,7 +43,6 @@ use tokio::sync::Semaphore;
 pub const MAX_PROMPT_CHARS: usize = 2000;
 pub const MAX_ANSWER_TOKENS: u32 = 400;
 const PER_IP_PER_HOUR: usize = 6;
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
@@ -46,12 +51,6 @@ static RECENT: LazyLock<Mutex<HashMap<IpAddr, Vec<Instant>>>> = LazyLock::new(De
 #[derive(Deserialize)]
 pub struct TryRequest {
     prompt: String,
-}
-
-#[derive(Serialize)]
-struct TryResponse {
-    answer: String,
-    summary: Summary,
 }
 
 #[derive(Serialize)]
@@ -119,40 +118,90 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
     let body = serde_json::json!({
         "messages": [{ "role": "user", "content": prompt }],
         "max_tokens": MAX_ANSWER_TOKENS,
-        "stream": false,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        // A reasoning model thinks for minutes before its first word on a
+        // slow copy; the demo answers directly.
+        "chat_template_kwargs": { "enable_thinking": false },
     });
-    let started = Instant::now();
-    let result = tokio::time::timeout(ANSWER_TIMEOUT, ask(socket, body.to_string())).await;
-    drop(guard);
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let v = match result {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return error(StatusCode::BAD_GATEWAY, &e),
-        Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "the model took too long"),
-    };
-
-    let choice = &v["choices"][0];
-    let usage = &v["usage"];
-    let completion_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
-    let tokens_per_sec = v["timings"]["predicted_per_second"]
-        .as_f64()
-        .or_else(|| (elapsed_ms > 0).then(|| completion_tokens as f64 * 1000.0 / elapsed_ms as f64));
-    Json(TryResponse {
-        answer: choice["message"]["content"].as_str().unwrap_or_default().to_string(),
-        summary: Summary {
-            prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
-            completion_tokens,
-            elapsed_ms,
-            tokens_per_sec,
-            finish_reason: choice["finish_reason"].as_str().map(str::to_string),
-            cluster,
-        },
-    })
-    .into_response()
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+    tokio::spawn(async move {
+        // The slot and the link stay held until the answer is done.
+        let _slot = _slot;
+        let _guard = guard;
+        let started = Instant::now();
+        let mut fold = Fold::default();
+        let r = stream_answer(socket, body.to_string(), |text| {
+            let tx = tx.clone();
+            async move { tx.send(event("delta", serde_json::json!({ "text": text }))).await.is_ok() }
+        }, &mut fold)
+        .await;
+        let last = match r {
+            Ok(()) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let tokens_per_sec = fold
+                    .tokens_per_sec
+                    .or_else(|| (elapsed_ms > 0).then(|| fold.completion_tokens as f64 * 1000.0 / elapsed_ms as f64));
+                let summary = Summary {
+                    prompt_tokens: fold.prompt_tokens,
+                    completion_tokens: fold.completion_tokens,
+                    elapsed_ms,
+                    tokens_per_sec,
+                    finish_reason: fold.finish_reason,
+                    cluster,
+                };
+                event("done", serde_json::json!({ "summary": summary }))
+            }
+            Err(e) => event("error", serde_json::json!({ "error": e })),
+        };
+        let _ = tx.send(last).await;
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, std::convert::Infallible>);
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
+    resp.headers_mut().insert("x-accel-buffering", axum::http::HeaderValue::from_static("no"));
+    resp
 }
 
-/// One HTTP/1.1 request over the link to the head's gate.
-async fn ask(socket: WebSocket, body: String) -> Result<serde_json::Value, String> {
+fn event(name: &str, data: serde_json::Value) -> Event {
+    Event::default().event(name).data(data.to_string())
+}
+
+/// What the streamed chunks say about the answer as a whole.
+#[derive(Debug, Default, PartialEq)]
+struct Fold {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    tokens_per_sec: Option<f64>,
+    finish_reason: Option<String>,
+}
+
+impl Fold {
+    /// One `data:` payload of the head's stream; returns its text, if any.
+    fn chunk(&mut self, data: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(data).ok()?;
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            self.prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(self.prompt_tokens);
+            self.completion_tokens = u["completion_tokens"].as_u64().unwrap_or(self.completion_tokens);
+        }
+        if let Some(t) = v["timings"]["predicted_per_second"].as_f64() {
+            self.tokens_per_sec = Some(t);
+        }
+        let choice = &v["choices"][0];
+        if let Some(f) = choice["finish_reason"].as_str() {
+            self.finish_reason = Some(f.to_string());
+        }
+        choice["delta"]["content"].as_str().filter(|t| !t.is_empty()).map(str::to_string)
+    }
+}
+
+/// One streamed HTTP/1.1 request over the link to the head's gate; `emit`
+/// gets each piece of text as it arrives and returns false once the page
+/// has gone. No time limit: only a dead link or a closed page ends it.
+async fn stream_answer<F, Fut>(socket: WebSocket, body: String, mut emit: F, fold: &mut Fold) -> Result<(), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let io = hyper_util::rt::TokioIo::new(AxumWsIo::new(socket));
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.map_err(|e| e.to_string())?;
     let conn = tokio::spawn(conn);
@@ -163,16 +212,33 @@ async fn ask(socket: WebSocket, body: String) -> Result<serde_json::Value, Strin
         .map_err(|e| e.to_string())?;
     let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status();
-    let bytes = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
-        .collect()
-        .await
-        .map_err(|e| e.to_string())?
-        .to_bytes();
-    conn.abort();
     if !status.is_success() {
+        conn.abort();
         return Err(format!("the head answered {status}"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    let mut body = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES);
+    let mut buf = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| e.to_string())?;
+        let Ok(data) = frame.into_data() else { continue };
+        buf.extend_from_slice(&data);
+        while let Some(at) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=at).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
+            if payload == "[DONE]" {
+                continue;
+            }
+            if let Some(text) = fold.chunk(payload) {
+                if !emit(text).await {
+                    conn.abort();
+                    return Ok(());
+                }
+            }
+        }
+    }
+    conn.abort();
+    Ok(())
 }
 
 /// An axum WebSocket as a byte stream: each binary frame is a chunk.
@@ -244,5 +310,24 @@ mod tests {
         assert!(!admit(Some(ip), t0));
         assert!(admit(Some(ip), t0 + Duration::from_secs(3601)));
         assert!(!admit(None, t0), "no address, no demo");
+    }
+
+    /// The head's streamed chunks fold into the answer's text and summary;
+    /// chunks without text (role, usage, finish) give none.
+    #[test]
+    fn streamed_chunks_fold_into_text_and_summary() {
+        let mut f = Fold::default();
+        assert_eq!(f.chunk(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#), None);
+        assert_eq!(f.chunk(r#"{"choices":[{"delta":{"content":"Hola"}}]}"#).as_deref(), Some("Hola"));
+        assert_eq!(f.chunk(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#), None);
+        assert_eq!(
+            f.chunk(r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34},"timings":{"predicted_per_second":1.25}}"#),
+            None
+        );
+        assert_eq!(
+            f,
+            Fold { prompt_tokens: 12, completion_tokens: 34, tokens_per_sec: Some(1.25), finish_reason: Some("stop".into()) }
+        );
+        assert_eq!(f.chunk("not json"), None, "garbage is skipped, not fatal");
     }
 }

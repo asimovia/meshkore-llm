@@ -135,7 +135,9 @@ impl Default for PoolConfig {
             upgrade_after: Duration::from_secs(600),
             failure_cooldown: Duration::from_secs(300),
             blocked_cooldown: Duration::from_secs(6 * 3600),
-            stall_timeout: Duration::from_secs(900),
+            // A copy that loads is never cut for being slow (operator,
+            // 2026-11-26): a dead process (Failed) or a lost session ends it.
+            stall_timeout: hyverk_pool::NO_LIMIT,
             policy: Policy::new(DEFAULT_MAX_MEMBERS, None),
             max_nodes: 5000,
             max_nodes_per_ip: 8,
@@ -313,6 +315,8 @@ struct NodeEntry {
     away_grace: Duration,
     /// Its last update check (POOL43), and when the hub heard it.
     update_check: Option<(hyverk_pool::protocol::UpdateCheck, Instant)>,
+    /// Its disk cannot hold its model: what its owner must free (POOL41).
+    disk_short: Option<hyverk_pool::protocol::DiskShort>,
 }
 
 /// How a node's control session ended.
@@ -636,6 +640,9 @@ pub struct NodeInfo {
     pub download: Option<DownloadInfo>,
     pub online_secs: u64,
     pub version: String,
+    /// Its disk cannot hold its model: free space its owner must make.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_short: Option<hyverk_pool::protocol::DiskShort>,
     /// Its last update check (POOL43). Absent from nodes before 0.1.24.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
@@ -836,6 +843,7 @@ impl PoolHub {
             p2p_id,
             away_since: None,
             update_check: None,
+            disk_short: None,
             away_grace: Duration::ZERO,
         };
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
@@ -915,6 +923,16 @@ impl PoolHub {
         }
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
+            ToCoordinator::DiskShort(d) => {
+                if let Some(n) = inner.nodes.get_mut(node_id) {
+                    if n.disk_short != d {
+                        if let Some(d) = &d {
+                            warn!(node = %short(node_id), volume = %d.volume, needs_gib = gib(d.needs_free_bytes), "Node's disk cannot hold its model");
+                        }
+                        n.disk_short = d;
+                    }
+                }
+            }
             ToCoordinator::UpdateCheck(c) => {
                 if let Some(n) = inner.nodes.get_mut(node_id) {
                     n.update_check = Some((c, now));
@@ -1781,6 +1799,7 @@ impl PoolHub {
                     }),
                     online_secs: now.duration_since(n.joined).as_secs(),
                     version: n.hello.version.clone(),
+                    disk_short: n.disk_short.clone(),
                     update: n.update_check.as_ref().map(|(c, at)| UpdateInfo {
                         mode: c.mode.clone(),
                         latest: c.latest.clone(),
@@ -4684,6 +4703,19 @@ mod tests {
         assert_eq!(d, Some(DownloadInfo { done_bytes: 30, total_bytes: 84 }));
         hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
         assert!(hub.stats().nodes.iter().all(|n| n.download.is_none()));
+    }
+
+    /// A node whose disk cannot hold its model says so in the monitor,
+    /// and the warning goes once it fits (negative control).
+    #[test]
+    fn a_short_disk_shows_per_node() {
+        let hub = hub_with(pair_cfg());
+        let (head, _worker, _gen) = serving_pair(&hub);
+        let d = hyverk_pool::protocol::DiskShort { needs_free_bytes: 86 * GIB, free_bytes: Some(7 * GIB), volume: "C:".into() };
+        hub.on_message(&head.id(), ToCoordinator::DiskShort(Some(d.clone())));
+        assert_eq!(hub.stats().nodes.iter().find_map(|n| n.disk_short.clone()), Some(d));
+        hub.on_message(&head.id(), ToCoordinator::DiskShort(None));
+        assert!(hub.stats().nodes.iter().all(|n| n.disk_short.is_none()));
     }
 
     /// The node's last update check shows in the monitor.

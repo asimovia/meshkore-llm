@@ -19,15 +19,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::debug;
 
-/// Longest answer one request may ask for. Reasoning models need room to
-/// think, but an unbounded request would hold an engine slot for hours.
-pub const MAX_TOKENS_CAP: u64 = 16_384;
+/// Longest answer one request may ask for: a whole slot's context (the
+/// catalog's 32768), so the cap never cuts what the engine could write.
+pub const MAX_TOKENS_CAP: u64 = 32_768;
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
-/// A streamed answer that sends nothing for this long has stalled.
-pub const STREAM_STALL: Duration = Duration::from_secs(300);
-/// A non-streamed answer sends nothing until it is complete, so silence is
-/// not a stall: [`MAX_TOKENS_CAP`] tokens at 5 tok/s is 55 minutes.
-pub const NON_STREAM_TOTAL: Duration = Duration::from_secs(60 * 60);
+/// No limit on silence in a streamed answer, nor on a whole one (operator,
+/// 2026-11-26): a reasoning model on a slow copy may think for many
+/// minutes. A dead engine or a closed connection still ends it.
+pub const STREAM_STALL: Duration = hyverk_pool::NO_LIMIT;
+pub const NON_STREAM_TOTAL: Duration = hyverk_pool::NO_LIMIT;
 /// Set on a gate error that says this head's engine could not be reached at
 /// all: the hub may send the request to another cluster. Any other answer,
 /// 5xx included, is the answer.

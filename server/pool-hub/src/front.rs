@@ -44,15 +44,16 @@ use tracing::{info, warn};
 
 /// Requests waiting at once; past this a new one is told the pool is busy.
 pub const MAX_QUEUE: usize = 64;
-/// How long an accepted request waits for a slot, reforms included.
-pub const MAX_WAIT: Duration = Duration::from_secs(15 * 60);
+/// How long an accepted request waits for a slot, reforms included: as
+/// long as it takes (operator, 2026-11-26). A copy that loads for forty
+/// minutes answers after forty minutes; the client may hang up.
+pub const MAX_WAIT: Duration = hyverk_pool::NO_LIMIT;
 /// Attempts on a cluster that failed before answering.
 const ATTEMPTS: usize = 3;
-/// How long a head may take to start a streamed answer.
-const FIRST_BYTE_STREAM: Duration = Duration::from_secs(20 * 60);
-/// A non-streamed answer starts only when it is complete: the head's gate
-/// gives it 60 minutes (the node's `head::NON_STREAM_TOTAL`).
-const FIRST_BYTE_WHOLE: Duration = Duration::from_secs(60 * 60);
+/// How long a head may take to start an answer: no limit (a reasoning
+/// model on a slow copy thinks for minutes). A dead link still ends it.
+const FIRST_BYTE_STREAM: Duration = hyverk_pool::NO_LIMIT;
+const FIRST_BYTE_WHOLE: Duration = hyverk_pool::NO_LIMIT;
 
 /// How long the next attempt may wait for the head's first byte, or `None`
 /// when the request has used up its total: [`MAX_WAIT`] in the queue plus
@@ -1080,19 +1081,19 @@ mod tests {
         assert!(!retry_elsewhere(StatusCode::OK, &marked));
     }
 
+    /// No time limit on a request (operator, 2026-11-26): a request an hour
+    /// or a day into its wait still has the whole allowance. Negative
+    /// control: the budget is still one total, not per attempt, so it
+    /// shrinks by what the request has already used.
     #[test]
-    fn a_request_has_one_total_however_many_attempts() {
-        let m = |n: u64| Duration::from_secs(n * 60);
-        assert_eq!(first_byte_budget(true, Duration::ZERO), Some(m(20)));
-        assert_eq!(first_byte_budget(false, Duration::ZERO), Some(m(60)));
-        // A second attempt after 15 min in the queue and 20 min on a hung
-        // head has nothing left; a third never runs.
-        assert_eq!(first_byte_budget(true, m(30)), Some(m(5)));
-        assert_eq!(first_byte_budget(true, m(35)), None);
-        assert_eq!(first_byte_budget(true, m(90)), None);
-        assert_eq!(first_byte_budget(false, m(70)), Some(m(5)));
-        // Negative control: a request fresh out of a long queue keeps a full allowance.
-        assert_eq!(first_byte_budget(true, m(15)), Some(m(20)));
+    fn a_request_is_never_cut_for_time() {
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        assert!(first_byte_budget(true, Duration::ZERO).is_some_and(|b| b > h(24 * 365)));
+        assert!(first_byte_budget(false, h(24)).is_some_and(|b| b > h(24 * 365)));
+        let fresh = first_byte_budget(true, Duration::ZERO).unwrap();
+        assert_eq!(first_byte_budget(true, h(1)), Some(fresh), "within one allowance it is not shorter");
+        let late = MAX_WAIT + FIRST_BYTE_STREAM - h(1);
+        assert_eq!(first_byte_budget(true, late), Some(h(1)), "one total");
     }
 
     #[test]

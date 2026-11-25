@@ -279,9 +279,19 @@ function splitModel(name) {
 /** What a node is doing, in four groups: `active` (in a cluster that
  *  serves, engine ready), `standby` (lending, waiting for a place, or its
  *  engine loading), `unavailable` (not lending, paused) and `error`. */
+/** "needs 86.0 GB free on C:" when a node's disk cannot hold its model. */
+function diskText(d) {
+  if (!d || !(d.needs_free_bytes > 0)) return null;
+  const gb = (b) => (b / 1e9).toFixed(1);
+  const free = typeof d.free_bytes === "number" ? `, ${gb(d.free_bytes)} GB free now` : "";
+  return `needs ${gb(d.needs_free_bytes)} GB free on ${d.volume || "its disk"}${free}`;
+}
+
 function nodeStatus(n, clusters) {
   const c = n.cluster ? (clusters || []).find((x) => x.generation === n.cluster) : null;
   if (n.engine === "failed") return { group: "error", text: "engine failed" };
+  const disk = diskText(n.disk_short);
+  if (disk) return { group: "error", text: disk };
   if (c) {
     if (n.engine === "downloading") return { group: "standby", text: downloadText(n.download) };
     if (n.engine === "starting") return { group: "standby", text: "starting engine" };
@@ -1452,7 +1462,7 @@ function boot() {
 
 if (typeof module === "object" && module.exports) {
   module.exports = {
-    mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, downloadText, SETTLE_SECS,
+    mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, downloadText, diskText, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
     heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta, pageState, loadProgress, errorSplit,
   };

@@ -94,6 +94,21 @@ pub enum ToCoordinator {
     /// The node's last update check, for the monitor (POOL43). Sent after
     /// every check and when a session starts. Older hubs ignore it.
     UpdateCheck(UpdateCheck),
+    /// The node has no room on its disk for the model the hub assigned it:
+    /// its owner has to free space (operator, 2026-11-26: the machines are
+    /// theirs). `None` once it fits again. Older hubs ignore it.
+    DiskShort(Option<DiskShort>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskShort {
+    /// Free space the model needs on that disk, margin included.
+    pub needs_free_bytes: u64,
+    /// Free space now, when the node can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    /// The disk: a drive (`C:`) or a mount point (`/`), never a full path.
+    pub volume: String,
 }
 
 /// What a node reports in [`ToCoordinator::UpdateCheck`].
