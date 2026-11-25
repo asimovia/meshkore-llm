@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>MeshKore LLM · live pool</title>
 <meta name="description" content="An open LLM served by machines that lend spare memory. Live state of the MeshKore collaborative LLM.">
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=@ASSETS@">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
 </head>
 <body>
@@ -17,7 +18,7 @@
   <nav>
     <a href="/">Cluster</a>
     <a href="/try">Try it</a>
-    <a href="/docs/join.md">Join</a>
+    <a href="/join">Join</a>
     <a href="/docs/use.md">Use</a>
     <a href="/docs/security.md">Security</a>
     <a href="/docs/faq.md">FAQ</a>
@@ -36,6 +37,7 @@
     </div>
     <span id="state" class="state">connecting</span>
   </section>
+  <p id="note" class="note" aria-live="polite"></p>
 
   <section class="cards">
     <article><p class="label">Generating</p><p class="big"><span id="tps">0</span><small> tok/s</small></p><p class="muted">last minute</p></article>
@@ -52,27 +54,76 @@
       <p id="peak" class="muted"></p>
     </div>
     <svg id="spark" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per second over time">
-      <path id="spark-area" class="area" d=""></path>
-      <path id="spark-line" class="line" d=""></path>
+      <path id="spark-area" class="area" d="" transform="translate(0 6)"></path>
+      <path id="spark-line" class="line" d="" transform="translate(0 6)"></path>
     </svg>
   </section>
 
-  <section class="table">
-    <p class="label">Clusters</p>
-    <div class="scroll">
-      <table>
-        <thead>
-          <tr><th>Cluster</th><th>Model</th><th>State</th><th>Machines</th><th>Model / lent</th><th>Requests / slots</th><th>Speed</th><th>Head</th></tr>
-        </thead>
-        <tbody id="cluster-rows"></tbody>
-      </table>
+  <section class="history">
+    <div class="history-head">
+      <p class="label">History</p>
+      <div class="windows" role="group" aria-label="Time window">
+        <button type="button" data-window="6h" aria-pressed="true">6 h</button>
+        <button type="button" data-window="24h" aria-pressed="false">24 h</button>
+        <button type="button" data-window="7d" aria-pressed="false">7 days</button>
+      </div>
     </div>
-    <p id="no-clusters" class="muted hidden">No cluster yet: the pool waits until the lent memory holds one full copy of the model.</p>
+    <div class="totals">
+      <div class="totals-row">
+        <p class="label">Last 24 h</p>
+        <dl>
+          <div><dt>Requests</dt><dd id="t24-req">-</dd></div>
+          <div><dt>Tokens in</dt><dd id="t24-in">-</dd></div>
+          <div><dt>Tokens out</dt><dd id="t24-out">-</dd></div>
+          <div><dt>Avg tok/s</dt><dd id="t24-tps">-</dd></div>
+          <div><dt>Serving</dt><dd id="t24-up">-</dd></div>
+        </dl>
+      </div>
+      <div class="totals-row">
+        <p class="label">All time <span id="tall-since"></span></p>
+        <dl>
+          <div><dt>Requests</dt><dd id="tall-req">-</dd></div>
+          <div><dt>Tokens in</dt><dd id="tall-in">-</dd></div>
+          <div><dt>Tokens out</dt><dd id="tall-out">-</dd></div>
+          <div><dt>Avg tok/s</dt><dd id="tall-tps">-</dd></div>
+          <div><dt>Serving</dt><dd id="tall-up">-</dd></div>
+        </dl>
+      </div>
+    </div>
+    <div class="charts">
+      <figure>
+        <figcaption><span>Tokens per minute <i class="key s1"></i>in <i class="key s2"></i>out</span><span id="ch-tokens-max" class="muted"></span></figcaption>
+        <svg id="ch-tokens" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per minute in and out"></svg>
+        <div class="axis"><span id="ch-tokens-from"></span><span id="ch-tokens-to"></span></div>
+      </figure>
+      <figure>
+        <figcaption><span>Requests <i class="key b1"></i>internal <i class="key b2"></i>metered <i class="key b3"></i>demo <i class="key b4"></i>nodes <i class="key b5"></i>errors</span><span id="ch-requests-max" class="muted"></span></figcaption>
+        <svg id="ch-requests" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Requests by type"></svg>
+        <div class="axis"><span id="ch-requests-from"></span><span id="ch-requests-to"></span></div>
+      </figure>
+      <figure>
+        <figcaption><span>Speed <i class="key s1"></i>mean <i class="key s3"></i>median</span><span id="ch-tps-max" class="muted"></span></figcaption>
+        <svg id="ch-tps" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per second"></svg>
+        <div class="axis"><span id="ch-tps-from"></span><span id="ch-tps-to"></span></div>
+      </figure>
+      <figure>
+        <figcaption><span>Machines <i class="key s1"></i>lending <i class="key s2"></i>in copies <i class="key s3"></i>copies</span><span id="ch-machines-max" class="muted"></span></figcaption>
+        <svg id="ch-machines" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Machines and copies"></svg>
+        <div class="axis"><span id="ch-machines-from"></span><span id="ch-machines-to"></span></div>
+      </figure>
+    </div>
+    <p id="history-note" class="muted"></p>
+  </section>
+
+  <section class="copies-section">
+    <p class="label">Copies of the model</p>
+    <div id="cluster-cards" class="copies"></div>
+    <p id="no-clusters" class="muted hidden">No copy yet: the pool waits until the lent memory holds one full copy of the model.</p>
   </section>
 
   <section class="table">
-    <p class="label">Machines</p>
-    <div class="scroll">
+    <p class="label">Machines <span id="node-count"></span></p>
+    <div id="node-scroll" class="scroll">
       <table>
         <thead>
           <tr><th>Node</th><th>Name</th><th>Cluster</th><th>Hardware</th><th>Role</th><th>Share</th><th>Lending</th><th>Engine</th><th>Online</th></tr>
@@ -80,7 +131,7 @@
         <tbody id="node-rows"></tbody>
       </table>
     </div>
-    <p id="empty" class="muted hidden">No machine is connected. <a href="/docs/join.md">Lend one.</a></p>
+    <p id="empty" class="muted hidden">No machine is connected. <a href="/join">Lend one.</a></p>
   </section>
 
   <section class="explain">
@@ -104,6 +155,6 @@
   <a href="https://meshkore.com/llm">meshkore.com/llm</a>
   <a href="https://github.com/asimovia/meshkore-llm">Source</a>
 </footer>
-<script src="/app.js" defer></script>
+<script src="/app.js?v=@ASSETS@" defer></script>
 </body>
 </html>

@@ -1,0 +1,159 @@
+// node --test server/pool-hub/site/test/
+// The dashboard's logic without a browser: frame merging and the feed's
+// watchdog, driven by a fake clock, fake timers and a fake EventSource.
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert");
+const { mergeFrame, createFeed, linePath, requestTypes } = require("../app.js");
+
+const frame = (uptime, nodes, extra = {}) =>
+  Object.assign({ hub: { uptime_secs: uptime }, nodes: Array.from({ length: nodes }, (_, i) => ({ id: "n" + i })), clusters: nodes ? [{ generation: 1 }] : [], nodes_online: nodes }, extra);
+
+test("a frame without lists keeps the last ones (never blank)", () => {
+  const a = mergeFrame(null, frame(500, 3));
+  const b = mergeFrame(a, { hub: { uptime_secs: 502 }, state: "serving" });
+  assert.strictEqual(b.nodes.length, 3);
+  assert.strictEqual(b.clusters.length, 1);
+  assert.match(b._note, /partial/);
+  assert.strictEqual(mergeFrame(b, "garbage"), b, "garbage keeps the view");
+  assert.strictEqual(mergeFrame(b, null), b);
+});
+
+test("a restarted hub's near-empty frames do not blank the page; real changes do show", () => {
+  let v = mergeFrame(null, frame(3600, 3));
+  v = mergeFrame(v, frame(2, 0)); // restart: uptime went back
+  assert.strictEqual(v.nodes.length, 3, "kept while machines reconnect");
+  assert.strictEqual(v.nodes_online, 3);
+  assert.match(v._note, /restarted/);
+  v = mergeFrame(v, frame(20, 1));
+  assert.strictEqual(v.nodes.length, 3, "still settling");
+  v = mergeFrame(v, frame(40, 3));
+  assert.strictEqual(v._note, "", "back to full");
+  // Negative control: on a hub that did not restart, a machine leaving shows.
+  v = mergeFrame(v, frame(600, 2));
+  assert.strictEqual(v.nodes.length, 2);
+  // And a page opened fresh believes what it gets.
+  assert.strictEqual(mergeFrame(null, frame(5, 0)).nodes.length, 0);
+});
+
+test("the capped feed keeps its total", () => {
+  const v = mergeFrame(null, frame(100, 50, { nodes_total: 120 }));
+  assert.strictEqual(v.nodes_total, 120);
+  assert.strictEqual(mergeFrame(null, frame(100, 4)).nodes_total, 4);
+});
+
+function harness() {
+  let now = 0;
+  const timers = [];
+  const sources = [];
+  const statuses = [];
+  const frames = [];
+  let polls = 0;
+  class FakeES {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = {};
+      sources.push(this);
+    }
+    addEventListener(t, f) {
+      this.listeners[t] = f;
+    }
+    close() {
+      this.readyState = 2;
+      this.closed = true;
+    }
+    emit(data) {
+      this.listeners.stats({ data: JSON.stringify(data) });
+    }
+  }
+  const env = {
+    url: "/e",
+    pollUrl: "/s",
+    EventSource: FakeES,
+    fetch: async () => {
+      polls++;
+      return { ok: true, json: async () => ({ polled: true }) };
+    },
+    now: () => now,
+    random: () => 0,
+    setTimeout: (f, ms) => timers.push({ at: now + ms, f, once: true }),
+    setInterval: (f, ms) => {
+      const t = { at: now + ms, f, every: ms };
+      timers.push(t);
+      return t;
+    },
+    clearInterval: (t) => {
+      t.dead = true;
+    },
+    onFrame: (d) => frames.push(d),
+    onStatus: (s) => statuses.push(s),
+  };
+  const advance = async (ms) => {
+    const end = now + ms;
+    for (;;) {
+      const due = timers.filter((t) => !t.dead && t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      now = due.at;
+      if (due.once) due.dead = true;
+      else due.at += due.every;
+      due.f();
+      await Promise.resolve();
+    }
+    now = end;
+  };
+  return { env, sources, statuses, frames, advance, polls: () => polls };
+}
+
+test("watchdog: a quiet stream is replaced, with polling meanwhile", async () => {
+  const h = harness();
+  const feed = createFeed(h.env);
+  feed.start();
+  h.sources[0].emit({ a: 1 });
+  await h.advance(8000);
+  assert.strictEqual(h.sources.length, 1, "8 s of quiet is not yet stale");
+  assert.ok(!h.sources[0].closed);
+  await h.advance(4000);
+  assert.ok(h.sources[0].closed, "stale after 10 s: closed");
+  assert.ok(h.statuses.includes("stale"));
+  assert.ok(h.polls() >= 1, "polls while reconnecting");
+  await h.advance(1000);
+  assert.strictEqual(h.sources.length, 2, "reconnected after the backoff");
+  h.sources[1].emit({ b: 2 });
+  assert.strictEqual(h.statuses.at(-1), "live");
+  assert.strictEqual(feed._state().polling, false, "polling stops once live");
+});
+
+test("watchdog: a live stream is left alone (negative control)", async () => {
+  const h = harness();
+  createFeed(h.env).start();
+  for (let i = 0; i < 30; i++) {
+    h.sources[0].emit({ i });
+    await h.advance(2000);
+  }
+  assert.strictEqual(h.sources.length, 1);
+  assert.ok(!h.sources[0].closed);
+  assert.strictEqual(h.polls(), 0);
+});
+
+test("an EventSource closed for good (HTTP 502) is reopened with backoff", async () => {
+  const h = harness();
+  createFeed(h.env).start();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const es = h.sources.at(-1);
+    es.readyState = 2;
+    es.onerror();
+    await h.advance(1000 * 2 ** attempt);
+  }
+  assert.strictEqual(h.sources.length, 4, "reopened after 1, 2 and 4 s");
+  h.sources.at(-1).emit({ ok: 1 });
+  assert.strictEqual(h.statuses.at(-1), "live");
+});
+
+test("charts helpers", () => {
+  assert.strictEqual(linePath([], 600, 100, 1), "");
+  assert.strictEqual(linePath([0, 10], 600, 100, 10), "M0.0,100.0 L600.0,0.0");
+  assert.strictEqual(linePath([5, null, 5], 600, 100, 10), "M0.0,50.0 M600.0,50.0", "a gap, not a drop");
+  const t = requestTypes({ requests: { internal: { ok: 3, "5xx": 1 }, demo: { ok: 1, queue_full: 2 } }, head_requests: 9 });
+  assert.deepStrictEqual(t, { internal: 3, metered: 0, demo: 1, nodes: 5, errors: 3 });
+});

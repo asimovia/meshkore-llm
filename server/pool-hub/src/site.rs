@@ -25,6 +25,17 @@ const JOIN_AGENT_MD: &str = include_str!("../site/docs/join-agent.md");
 /// The install scripts with the release key's public half put in: one
 /// source of truth, `shared/pool/release-key.pub`, for the node, the
 /// scripts and the docs (POOL40).
+/// The dashboard page with its script and stylesheet named by content, so
+/// a browser never runs an old `app.js` against a new hub after a deploy.
+static INDEX_VERSIONED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    // FNV-1a over both assets: stable, no dependency.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in APP_JS.bytes().chain(STYLE_CSS.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    INDEX_HTML.replace("@ASSETS@", &format!("{:012x}", h & 0xffff_ffff_ffff))
+});
+
 static INSTALL_SH_KEYED: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| INSTALL_SH.replace("@RELEASE_KEY@", hyverk_pool::release::RELEASE_KEY_HEX));
 static INSTALL_PS1_KEYED: std::sync::LazyLock<String> =
@@ -45,8 +56,8 @@ const DOCS: &[(&str, &str)] = &[
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
-        .route("/cluster", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
+        .route("/", get(|| async { page(INDEX_VERSIONED.as_str()) }))
+        .route("/cluster", get(|| async { page(INDEX_VERSIONED.as_str()) }))
         .route("/try", get(|| async { asset("text/html; charset=utf-8", TRY_HTML) }))
         .route("/try.js", get(|| async { asset("text/javascript; charset=utf-8", TRY_JS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
@@ -71,6 +82,11 @@ fn doc(file: &str) -> Response {
         Some((_, body)) => asset("text/markdown; charset=utf-8", body),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
+}
+
+/// The dashboard page itself is never cached: it names the current assets.
+fn page(body: &str) -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], body.to_string()).into_response()
 }
 
 fn owned(content_type: &'static str, body: &str) -> Response {
@@ -125,6 +141,28 @@ mod tests {
         }
         assert!(INSTALL_SH_KEYED.contains("TEAM_ID=\"L8N2VZD89J\""));
         assert!(INSTALL_SH.starts_with("#!/bin/sh\n"));
+    }
+
+    /// The dashboard's own logic (frame merging, the feed watchdog) runs
+    /// under node when it is installed; skipped otherwise.
+    #[test]
+    fn the_page_names_its_assets_by_content() {
+        assert!(INDEX_HTML.contains("/app.js?v=@ASSETS@"), "placeholder in the source");
+        assert!(!INDEX_VERSIONED.contains("@ASSETS@") && INDEX_VERSIONED.contains("/app.js?v="));
+    }
+
+    #[test]
+    fn dashboard_logic_under_node() {
+        let test = concat!(env!("CARGO_MANIFEST_DIR"), "/site/test/dashboard.test.js");
+        match std::process::Command::new("node").arg("--test").arg(test).output() {
+            Ok(out) => assert!(
+                out.status.success(),
+                "dashboard tests failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(_) => eprintln!("node not found; dashboard logic not tested here"),
+        }
     }
 
     #[test]

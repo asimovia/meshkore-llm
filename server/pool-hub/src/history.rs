@@ -310,7 +310,7 @@ pub fn path_from_env() -> Option<PathBuf> {
 
 impl History {
     pub fn open(path: Option<PathBuf>, now: u64) -> Self {
-        let mut rings = path.as_deref().map(|p| load(p)).unwrap_or_default();
+        let mut rings = path.as_deref().map(load).unwrap_or_default();
         rings.prune(now);
         Self { path, rings: Mutex::new((rings, false)) }
     }

@@ -783,6 +783,7 @@ async fn answer_inner(s: AppState, holder: String, plan: &'static str, rid: Stri
     openai_error(StatusCode::BAD_GATEWAY, "pool_error", msg.trim_end_matches(": "), Some(30))
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Send the request to the slot's cluster. `Err` means nothing reached the
 /// client yet, so the caller may try another cluster.
 async fn forward(
