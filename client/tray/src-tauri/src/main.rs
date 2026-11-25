@@ -301,7 +301,15 @@ fn main() {
             // before the rename and point the current one at this copy.
             let legacy = takeover::remove_legacy_login_item();
             let auto = app.autolaunch();
-            if legacy || auto.is_enabled().unwrap_or(false) {
+            // Zero-touch (POOL36): the first run turns "Start at login" on,
+            // once. An owner who turns it off later keeps it off.
+            let first_run = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .map(|d| first_login_default(&d))
+                .unwrap_or(false);
+            if legacy || first_run || auto.is_enabled().unwrap_or(false) {
                 let _ = auto.disable();
                 let _ = auto.enable();
             }
@@ -337,4 +345,30 @@ fn main() {
                 tauri::async_runtime::block_on(stop_node(app));
             }
         });
+}
+
+/// Marks that the first run already set "Start at login" (POOL36). True
+/// only the first time, so the owner's later choice stands.
+fn first_login_default(config_dir: &std::path::Path) -> bool {
+    let marker = config_dir.join("login-default-set");
+    if marker.exists() {
+        return false;
+    }
+    std::fs::create_dir_all(config_dir).is_ok() && std::fs::write(&marker, b"1").is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// POOL36: the first run turns login start on once. Negative control:
+    /// every later run leaves the owner's choice alone.
+    #[test]
+    fn login_start_is_set_once() {
+        let dir = std::env::temp_dir().join(format!("hyverk-tray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first_login_default(&dir));
+        assert!(!first_login_default(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

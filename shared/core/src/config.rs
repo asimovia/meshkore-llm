@@ -101,8 +101,10 @@ pub struct NodePoolConfig {
     /// Identity, settings and engine logs. Defaults to `~/.hyverk`; set it to
     /// run two nodes on one machine.
     pub state_dir: Option<PathBuf>,
-    /// Download models only from data.meshkore.com, never from a fallback.
-    /// For machines on networks that allow our own domain and nothing else.
+    /// Download models only from data.meshkore.com, never from a fallback
+    /// (on by default since POOL36: a fresh node fetches from our mirror
+    /// only). `false` lets a node fall back to the catalog's other sources
+    /// when the mirror cannot be reached.
     pub own_sources_only: bool,
 }
 
@@ -130,7 +132,7 @@ impl Default for NodePoolConfig {
             head_port: 18200,
             model_files: Default::default(),
             state_dir: None,
-            own_sources_only: false,
+            own_sources_only: true,
         }
     }
 }
