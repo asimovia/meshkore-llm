@@ -113,6 +113,21 @@ pub struct Hello {
     /// devices and drive such workers as head. Older nodes leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_budget_bytes: Option<u64>,
+    /// The assignment this node's engine is still running from an earlier
+    /// session (INT-2 phase 3): after a hub restart the hub adopts a live
+    /// cluster whose members all report the same generation and a
+    /// consistent plan, instead of reloading 29 GiB on every machine.
+    /// Present only while the engine is loaded or ready (a head: ready).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Running>,
+}
+
+/// What a node reports in [`Hello::running`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Running {
+    pub assignment: Assignment,
+    /// The engine answers (head) or its RPC server is up (worker).
+    pub ready: bool,
 }
 
 /// Pause reasons a node may report (POOL25).

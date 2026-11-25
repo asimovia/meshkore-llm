@@ -181,6 +181,7 @@ impl Session {
             peer: self.p2p.as_ref().and_then(|p| p.addr_json()),
             paused: self.rt.paused().map(Into::into),
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
+            running: None,
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -243,6 +244,7 @@ impl Session {
                         budget_bytes: self.rt.budget_bytes(),
                         paused: paused.map(Into::into),
                         ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
+            running: None,
                     };
                     if let Err(e) = send(&mut sink, &msg).await {
                         break Err(e);
