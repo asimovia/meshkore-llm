@@ -44,7 +44,18 @@ pub struct ModelSpec {
     /// Concurrent request slots on the head.
     pub parallel: u32,
     pub overhead_pct: u32,
+    /// Bytes llama.cpp keeps in the head's own memory, outside the layer
+    /// split: the input layer (token embeddings and, for models that have
+    /// one, the per-layer token embedding / n-gram table) always loads on
+    /// the head's CPU. Placement reserves them on the head before it splits
+    /// the layers. 0 when small enough for the overhead to cover.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub head_bytes: u64,
     pub files: Vec<ModelFile>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ModelSpec {
@@ -52,9 +63,17 @@ impl ModelSpec {
         self.files.iter().map(|f| f.bytes).sum()
     }
 
-    /// Memory the whole pool needs to serve this model.
+    /// Memory the whole pool needs to serve this model: the head's own
+    /// part as it is, the layers plus `overhead_pct` for the KV cache and
+    /// compute buffers that grow with them.
     pub fn footprint_bytes(&self) -> u64 {
-        let w = self.weights_bytes() as u128;
+        self.head_bytes + self.layer_footprint_bytes()
+    }
+
+    /// The part of [`Self::footprint_bytes`] the layer split spreads over
+    /// the members.
+    pub fn layer_footprint_bytes(&self) -> u64 {
+        let w = self.weights_bytes().saturating_sub(self.head_bytes) as u128;
         (w * (100 + self.overhead_pct as u128) / 100) as u64
     }
 
@@ -62,6 +81,27 @@ impl ModelSpec {
     pub fn entry_file(&self) -> &ModelFile {
         &self.files[0]
     }
+}
+
+/// A model in several files is a split GGUF: llama.cpp is handed the first
+/// and opens the others as `<prefix>-<i:05>-of-<n:05>.gguf` in the same
+/// folder, so the names must follow that pattern, in order, with one prefix.
+fn check_split_names(files: &[ModelFile]) -> Result<(), String> {
+    if files.len() < 2 {
+        return Ok(());
+    }
+    let n = files.len();
+    let suffix = |i: usize| format!("-{i:05}-of-{n:05}.gguf");
+    let prefix = files[0]
+        .name
+        .strip_suffix(&suffix(1))
+        .ok_or_else(|| format!("split file {} must end in {}", files[0].name, suffix(1)))?;
+    for (i, f) in files.iter().enumerate() {
+        if f.name != format!("{prefix}{}", suffix(i + 1)) {
+            return Err(format!("split file {} must be {prefix}{}", f.name, suffix(i + 1)));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,9 +130,16 @@ impl Catalog {
         let mut bad = Vec::new();
         for m in self.ranked() {
             for f in &m.files {
-                let want = [format!("{MIRROR}{}", f.name), format!("{MIRROR_FALLBACK}{}", f.name)];
-                if f.urls.len() < 3 || f.urls[..2] != want {
-                    bad.push(format!("{} / {}: sources must start with {} then {}", m.id, f.name, want[0], want[1]));
+                // Usually the object has the file's name; a file several
+                // entries share byte for byte is stored once and they all
+                // name that object (Qwen3.8-Flash-Next's fourth part).
+                let object = f.urls.first().and_then(|u| u.strip_prefix(MIRROR)).filter(|o| {
+                    !o.is_empty() && !o.contains('/') && !o.contains('?') && !o.contains('#')
+                });
+                let ok = object.is_some_and(|o| f.urls.len() >= 3 && f.urls[1] == format!("{MIRROR_FALLBACK}{o}"));
+                if !ok {
+                    let o = object.unwrap_or(&f.name);
+                    bad.push(format!("{} / {}: sources must start with {MIRROR}{o} then {MIRROR_FALLBACK}{o}", m.id, f.name));
                 }
             }
         }
@@ -126,6 +173,12 @@ impl Catalog {
             }
             if m.context == 0 || m.parallel == 0 {
                 return Err(invalid("context and parallel must be positive"));
+            }
+            if m.head_bytes >= m.weights_bytes() {
+                return Err(invalid("head_bytes must be less than the weights"));
+            }
+            if let Err(reason) = check_split_names(&m.files) {
+                return Err(invalid(&reason));
             }
             for f in &m.files {
                 if f.bytes == 0 {
@@ -166,7 +219,37 @@ mod tests {
         assert_eq!(ranks, sorted);
         // The floor since 2026-11-24: the 35B-A3B at Q6_K, above it the Q8.
         assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q6"));
-        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q8"));
+        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-iq3xxs"));
+    }
+
+    /// Qwen3.8-Flash-Next: a split GGUF in four parts whose fourth (the
+    /// n-gram table, the same bytes in every quant) sits on the mirror
+    /// once, and whose input layer stays on the head.
+    #[test]
+    fn qwen38_entry() {
+        let c = Catalog::builtin();
+        let m = c.get("qwen3.8-flash-next-iq3xxs").unwrap();
+        assert_eq!(m.files.len(), 4);
+        let f = &m.files[3];
+        assert_eq!(f.bytes, 28_800_138_432);
+        assert_eq!(f.urls[0], format!("{MIRROR}qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf"));
+        assert!(f.urls[2].starts_with("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/"));
+        // The n-gram table (28.8 GB) and token_embd stay on the head.
+        assert_eq!(m.head_bytes, 28_800_138_240 + 521_472_000);
+        assert_eq!(m.footprint_bytes(), m.head_bytes + (m.weights_bytes() - m.head_bytes) * 110 / 100);
+    }
+
+    #[test]
+    fn split_names_must_follow_llama_cpp() {
+        let f = |name: &str| ModelFile { name: name.into(), bytes: 1, sha256: "a".repeat(64), urls: vec![] };
+        let ok = [f("m-00001-of-00002.gguf"), f("m-00002-of-00002.gguf")];
+        assert!(check_split_names(&ok).is_ok());
+        assert!(check_split_names(&[f("single.gguf")]).is_ok());
+        // Negative controls: out of order, a second prefix, a wrong count.
+        assert!(check_split_names(&[f("m-00002-of-00002.gguf"), f("m-00001-of-00002.gguf")]).is_err());
+        assert!(check_split_names(&[f("m-00001-of-00002.gguf"), f("n-00002-of-00002.gguf")]).is_err());
+        assert!(check_split_names(&[f("m-00001-of-00003.gguf"), f("m-00002-of-00003.gguf")]).is_err());
+        assert!(check_split_names(&[f("m.gguf"), f("m-00002-of-00002.gguf")]).is_err());
     }
 
     #[test]
@@ -188,6 +271,11 @@ mod tests {
         // Mirror present but not first is rejected too.
         let mut c = Catalog::builtin();
         c.models[0].files[0].urls.rotate_left(1);
+        assert!(c.check_sources().is_err());
+        // A shared object on the mirror but another one on r2.dev.
+        let mut c = Catalog::builtin();
+        let u = &mut c.models[0].files[3].urls[1];
+        *u = u.replace("iq3_xxs", "q3_k_xl");
         assert!(c.check_sources().is_err());
     }
 
