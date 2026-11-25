@@ -9,7 +9,9 @@
 # without a Gatekeeper override. For a release, export before running:
 #
 #   APPLE_SIGNING_IDENTITY  "Developer ID Application: <name> (<team>)"
-#   APPLE_ID, APPLE_PASSWORD (app-specific), APPLE_TEAM_ID   for notarization
+#   APPLE_ID, APPLE_PASSWORD (app-specific), APPLE_TEAM_ID   for notarization,
+#   or APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_PATH (Tauri, the .app)
+#   plus NOTARY_PROFILE (a `notarytool store-credentials` profile, the .dmg)
 #
 # Tauri signs the app and the node sidecar and notarizes the bundle when
 # those are set; this script signs the bundled llama.cpp engines first,
@@ -142,10 +144,21 @@ hdiutil detach -quiet "$MNT"
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
 fi
-if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+  # App Store Connect API key stored with `xcrun notarytool store-credentials`.
+  echo "==> notarizing dmg (keychain profile $NOTARY_PROFILE)"
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
   echo "==> notarizing dmg"
   xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
   xcrun stapler staple "$DMG"
+fi
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  echo "==> checks"
+  codesign --verify --deep --strict "$APP" && echo "app signature ok"
+  spctl --assess --type execute -vv "$APP" 2>&1 | head -2 || true
+  spctl --assess --type open --context context:primary-signature -vv "$DMG" 2>&1 | head -2 || true
 fi
 
 echo
