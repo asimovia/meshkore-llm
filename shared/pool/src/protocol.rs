@@ -58,6 +58,9 @@ pub enum ToNode {
     Release { generation: u64 },
     /// Another member opened a link to this node; accept it with `stream`.
     Link(LinkOffer),
+    /// Answer to [`ToCoordinator::UpdateLease`]: restart now, or ask again
+    /// after `retry_secs`. Older nodes ignore it.
+    UpdateLease { granted: bool, retry_secs: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +83,10 @@ pub enum ToCoordinator {
     Engine { generation: u64, state: EngineState },
     /// Sent by a serving head every few seconds.
     Stats(HeadStats),
+    /// The node has a verified update staged and asks to restart into it.
+    /// The hub lets one machine of a cluster go at a time, so a cluster's
+    /// members never restart together. Older hubs ignore it.
+    UpdateLease { version: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

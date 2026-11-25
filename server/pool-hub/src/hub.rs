@@ -262,6 +262,10 @@ pub fn first_generation(unix_secs: u64) -> u64 {
 }
 
 /// A member that rejoined this recently may be why its head failed.
+/// Two machines of one cluster restart into an update at least this far
+/// apart; a mate that rejoined for any reason counts too.
+const LEASE_SPACING: Duration = Duration::from_secs(600);
+const LEASE_RETRY: Duration = Duration::from_secs(120);
 const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
 
 struct NodeEntry {
@@ -383,6 +387,8 @@ struct Inner {
     /// clusters to members still connected, and the next hub found nothing
     /// to adopt (seen on the v66 to v67 deploy).
     frozen: bool,
+    /// When each node was last let restart into an update.
+    leases: HashMap<String, Instant>,
     /// Each node's RPC link as its last head measured it (ESC-2).
     links: HashMap<String, (Instant, placement::LinkQuality)>,
     /// Requests waiting at the front door, and since when it has not been
@@ -635,6 +641,7 @@ impl PoolHub {
                 first_generation: first_generation(unix_now()),
                 adopting: HashMap::new(),
                 frozen: false,
+                leases: HashMap::new(),
                 links: HashMap::new(),
                 queued: 0,
                 queued_since: None,
@@ -812,6 +819,15 @@ impl PoolHub {
         }
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
+            ToCoordinator::UpdateLease { version } => {
+                let granted = update_lease(&mut inner, node_id, now);
+                if granted {
+                    info!(node = %short(node_id), %version, "Update restart allowed");
+                }
+                if let Some(n) = inner.nodes.get(node_id) {
+                    let _ = n.tx.send(ToNode::UpdateLease { granted, retry_secs: LEASE_RETRY.as_secs() });
+                }
+            }
             ToCoordinator::Lending { lending, budget_bytes, paused, ram_budget_bytes } => {
                 let Some(n) = inner.nodes.get_mut(node_id) else { return };
                 n.paused = pause_reason(lending, paused.as_deref());
@@ -1986,6 +2002,34 @@ fn candidate_fingerprint(candidates: &[Candidate]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     set.hash(&mut h);
     h.finish() | 1
+}
+
+/// Whether `node_id` may restart into an update now. Never while the hub
+/// is stopping, and never while a machine it shares a cluster with is away,
+/// came back or was let go itself in the last [`LEASE_SPACING`]: a cluster
+/// loses one member at a time, and the others keep serving (operator rule).
+fn update_lease(inner: &mut Inner, node_id: &str, now: Instant) -> bool {
+    if inner.frozen || !inner.nodes.contains_key(node_id) {
+        return false;
+    }
+    let mates: std::collections::HashSet<&str> = inner
+        .clusters
+        .iter()
+        .filter(|g| g.plan.contains(node_id))
+        .flat_map(|g| g.plan.members.iter().map(|m| m.node_id.as_str()))
+        .filter(|m| *m != node_id)
+        .collect();
+    let busy = mates.iter().any(|m| {
+        let recent = |t: Instant| now.duration_since(t) < LEASE_SPACING;
+        inner.leases.get(*m).copied().is_some_and(recent)
+            || inner.nodes.get(*m).is_none_or(|n| n.away_since.is_some() || recent(n.joined))
+    });
+    if busy {
+        return false;
+    }
+    inner.leases.retain(|_, t| now.duration_since(*t) < LEASE_SPACING);
+    inner.leases.insert(node_id.to_string(), now);
+    true
 }
 
 /// Give up on adopting `generation`: every member that reported it stops
@@ -4073,5 +4117,43 @@ mod tests {
             assert!(!released(&pm, gen) && assignment(&pm).is_none_or(|a| *a == wa), "{case}");
             assert!(work2.drain().iter().all(|m| !matches!(m, ToNode::Assign(a) if a.generation == gen)), "{case}");
         }
+    }
+
+    fn lease(n: &mut FakeNode) -> Option<bool> {
+        n.drain().into_iter().find_map(|m| match m {
+            ToNode::UpdateLease { granted, .. } => Some(granted),
+            _ => None,
+        })
+    }
+
+    /// Machines of one cluster never restart into an update together: the
+    /// head is let go, its worker waits until the spacing has passed (and
+    /// then goes). A node outside the cluster goes at once; a stopping hub
+    /// lets no one go.
+    #[test]
+    fn one_member_of_a_cluster_restarts_at_a_time() {
+        let hub = hub_with(pair_cfg());
+        let (mut head, mut worker, _gen) = serving_pair(&hub);
+        let mut spare = join(&hub, "spare", 23);
+        let ask = |n: &mut FakeNode| {
+            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.22".into() });
+            lease(n)
+        };
+        // Fresh joins count as "just came back": nobody in the cluster goes yet.
+        assert_eq!(ask(&mut head), Some(false), "a mate joined a moment ago");
+        assert_eq!(ask(&mut spare), Some(true), "not in a cluster: free to go");
+        let long_ago = Instant::now() - LEASE_SPACING - Duration::from_secs(1);
+        for n in hub.inner.lock().unwrap().nodes.values_mut() {
+            n.joined = long_ago;
+        }
+        assert_eq!(ask(&mut head), Some(true));
+        assert_eq!(ask(&mut worker), Some(false), "its head was just let go");
+        // Negative control: once the spacing has passed, the worker goes too.
+        hub.inner.lock().unwrap().leases.insert(head.id(), long_ago);
+        assert_eq!(ask(&mut worker), Some(true));
+
+        hub.inner.lock().unwrap().leases.clear();
+        hub.begin_drain();
+        assert_eq!(ask(&mut spare), Some(false), "a stopping hub lets no one go");
     }
 }

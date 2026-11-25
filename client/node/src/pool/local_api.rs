@@ -6,7 +6,9 @@
 //!   buffered.
 //! - `GET /v1/models`: the model the pool is serving.
 //! - `GET /status`, `POST /control/settings`, `POST /control/shutdown`:
-//!   for the tray app.
+//!   for the tray app, and for an agent driving a headless node.
+//! - `POST /control/update`: check for an update now (headless installs;
+//!   the desktop app updates itself).
 //!
 //! Only this machine can reach the socket, but a web page in the owner's
 //! browser could still try (DNS rebinding, or a plain cross-site POST). So
@@ -52,6 +54,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/status", get(status))
         .route("/control/settings", post(update_settings))
         .route("/control/shutdown", post(shutdown))
+        .route("/control/update", post(update_now))
         .layer(middleware::from_fn(loopback_only))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(rt)
@@ -212,6 +215,8 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "links": links_view(rt.head_ctx().as_deref()),
         "pool": rt.pool_status().await,
         "disk": super::models::disk_report(&rt.state_dir.models()),
+        "update": rt.updates.status.lock().unwrap().clone(),
+        "logs": logs_view(&rt),
     }))
 }
 
@@ -232,6 +237,29 @@ fn links_view(ctx: Option<&super::head::HeadCtx>) -> Vec<serde_json::Value> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// Where to read what the node did: engine logs always; the node's own log
+/// where the install scripts send it (journald on Linux).
+fn logs_view(rt: &Runtime) -> serde_json::Value {
+    let root = rt.updates.status.lock().unwrap().install_root.clone();
+    let node = root.map(|r| r.join("logs").join("node.log")).filter(|p| p.is_file());
+    serde_json::json!({
+        "engines_dir": rt.state_dir.logs(),
+        "node": node,
+        "journal": cfg!(target_os = "linux").then_some("journalctl --user -u hyverk-node"),
+    })
+}
+
+/// Check for an update now. The answer comes back at once; follow
+/// `/status` `update.state`.
+async fn update_now(State(rt): State<Arc<Runtime>>) -> Response {
+    if !rt.updates.status.lock().unwrap().enabled {
+        return error(StatusCode::CONFLICT, "not a headless install: the desktop app updates itself, a source build does not");
+    }
+    info!("Update check requested through the local API");
+    rt.updates.kick.notify_one();
+    Json(serde_json::json!({ "checking": true })).into_response()
 }
 
 /// Stop engines and exit. The tray app calls this before quitting, since

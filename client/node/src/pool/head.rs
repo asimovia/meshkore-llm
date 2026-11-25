@@ -63,6 +63,11 @@ impl HeadCtx {
             stream_stall: STREAM_STALL,
         }
     }
+
+    /// Requests this head holds now.
+    pub fn active(&self) -> u32 {
+        self.active.load(Ordering::Relaxed)
+    }
 }
 
 struct ActiveGuard(Arc<HeadCtx>);

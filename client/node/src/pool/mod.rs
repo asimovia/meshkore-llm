@@ -17,6 +17,7 @@
 //! its local endpoint, so its owner can use the pool while lending nothing.
 
 pub mod cli;
+pub mod ctl;
 pub mod engine;
 pub mod head;
 pub mod host;
@@ -29,6 +30,7 @@ pub mod power;
 pub mod seed;
 pub mod session;
 pub mod state;
+pub mod update;
 
 use hyverk_core::config::{NodeConfig, PoolTransport};
 use hyverk_pool::budget::{self, Accelerator, HostMemory};
@@ -74,6 +76,8 @@ pub struct Runtime {
     api_forward: tokio::sync::Mutex<Option<(u64, String, link::Forwarder)>>,
     /// Cancelled by a signal or by the tray app's `POST /control/shutdown`.
     pub shutdown: CancellationToken,
+    /// Self-update of a headless install; see [`update`].
+    pub updates: update::Updates,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -345,6 +349,7 @@ pub async fn run_pool_node(
         route: Mutex::new(None),
         api_forward: tokio::sync::Mutex::new(None),
         shutdown: shutdown.clone(),
+        updates: Default::default(),
     });
 
     info!(
@@ -375,6 +380,11 @@ pub async fn run_pool_node(
     let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?.own_sources_only(pool.own_sources_only));
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
+    // Laid out by the install scripts: keep itself up to date (agentic join).
+    if let Some(install) = update::Install::detect() {
+        info!(root = %install.root.display(), platform = %install.platform, "Headless install; self-update on");
+        tokio::spawn(update::run(rt.clone(), install, shutdown.clone()));
+    }
     {
         let (rt, shutdown) = (rt.clone(), shutdown.clone());
         tokio::spawn(async move { power::watch_power(&rt.power, shutdown).await });
