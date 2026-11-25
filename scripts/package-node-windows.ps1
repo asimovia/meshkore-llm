@@ -24,6 +24,7 @@ $Platform = "windows-x86_64-$Variant"
 Write-Host "==> hyverk-node $Version for $Platform (llama.cpp $LlamaBuild)"
 
 $env:HYVERK_VERSION = $Version
+$env:HYVERK_PACKAGED = "1"
 cargo build --release --locked -p hyverk-node --target $Triple --manifest-path (Join-Path $Root "Cargo.toml")
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $TargetDir = (cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $Root "Cargo.toml") | ConvertFrom-Json).target_directory

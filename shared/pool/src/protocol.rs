@@ -87,6 +87,24 @@ pub enum ToCoordinator {
     /// The hub lets one machine of a cluster go at a time, so a cluster's
     /// members never restart together. Older hubs ignore it.
     UpdateLease { version: String },
+    /// The node's last update check, for the monitor (POOL43). Sent after
+    /// every check and when a session starts. Older hubs ignore it.
+    UpdateCheck(UpdateCheck),
+}
+
+/// What a node reports in [`ToCoordinator::UpdateCheck`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheck {
+    /// `app` (desktop, Tauri updater), `headless` (signed manifest) or
+    /// `source` (a build that does not update itself).
+    pub mode: String,
+    /// The newest version the check found, when it got that far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    /// Unix seconds of the check.
+    pub checked_at: u64,
+    /// `up_to_date`, `downloading`, `waiting_for_turn`, `restarting`, `error: ...`.
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

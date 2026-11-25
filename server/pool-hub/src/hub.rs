@@ -283,6 +283,9 @@ pub fn first_generation(unix_secs: u64) -> u64 {
 /// apart; a mate that rejoined for any reason counts too.
 const LEASE_SPACING: Duration = Duration::from_secs(600);
 const LEASE_RETRY: Duration = Duration::from_secs(120);
+/// A node whose cluster keeps taking requests still gets its turn after
+/// asking this long (operator, POOL43: never mid-request, at most 30 min).
+const LEASE_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
 
 struct NodeEntry {
@@ -308,6 +311,8 @@ struct NodeEntry {
     away_since: Option<Instant>,
     /// How long its cluster waits for it, by how the session ended.
     away_grace: Duration,
+    /// Its last update check (POOL43), and when the hub heard it.
+    update_check: Option<(hyverk_pool::protocol::UpdateCheck, Instant)>,
 }
 
 /// How a node's control session ended.
@@ -423,6 +428,8 @@ struct Inner {
     frozen: bool,
     /// When each node was last let restart into an update.
     leases: HashMap<String, Instant>,
+    /// When each node waiting for an update turn first asked.
+    lease_asks: HashMap<String, Instant>,
     /// Each node's RPC link as its last head measured it (ESC-2).
     links: HashMap<String, (Instant, placement::LinkQuality)>,
     /// When each node was last tried in place of a slow worker.
@@ -626,6 +633,19 @@ pub struct NodeInfo {
     pub engine: Option<&'static str>,
     pub online_secs: u64,
     pub version: String,
+    /// Its last update check (POOL43). Absent from nodes before 0.1.24.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UpdateInfo {
+    /// `app`, `headless` or `source`.
+    pub mode: String,
+    pub latest: Option<String>,
+    /// Seconds since the check, as the hub measured it.
+    pub checked_secs_ago: u64,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -703,6 +723,7 @@ impl PoolHub {
                 adopting: HashMap::new(),
                 frozen: false,
                 leases: HashMap::new(),
+                lease_asks: HashMap::new(),
                 links,
                 tried,
                 trial: None,
@@ -805,6 +826,7 @@ impl PoolHub {
             tx,
             p2p_id,
             away_since: None,
+            update_check: None,
             away_grace: Duration::ZERO,
         };
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
@@ -884,6 +906,11 @@ impl PoolHub {
         }
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
+            ToCoordinator::UpdateCheck(c) => {
+                if let Some(n) = inner.nodes.get_mut(node_id) {
+                    n.update_check = Some((c, now));
+                }
+            }
             ToCoordinator::UpdateLease { version } => {
                 let granted = update_lease(&mut inner, node_id, now);
                 if granted {
@@ -923,7 +950,22 @@ impl PoolHub {
                     return;
                 }
                 g.last_progress = now;
-                let failed = matches!(state, EngineState::Failed { .. } | EngineState::Stopped);
+                // Stopped is the node cancelling its own assignment (a new
+                // one replaced it, or it is shutting down), not a fault of
+                // the machine: it is not benched. A member of a live copy
+                // that stopped although the hub did not release it gets its
+                // assignment again, and a download resumes where it was
+                // (2026-11-25: a five-minute bench of a worker 30 GiB into
+                // Qwen3.8 left the public service idle).
+                if state == EngineState::Stopped {
+                    g.states.remove(node_id);
+                    if inner.nodes.get(node_id).is_some_and(|n| n.away_since.is_none()) {
+                        info!(node = %short(node_id), generation, "Member stopped its engine; handing its role back");
+                        resend_assignment(&mut inner, node_id);
+                    }
+                    return;
+                }
+                let failed = matches!(state, EngineState::Failed { .. });
                 let progress_only = matches!(state, EngineState::Downloading { .. } | EngineState::Starting);
                 // A network that refuses our model source will refuse it again
                 // in five minutes, and on managed networks each refusal can
@@ -1724,6 +1766,12 @@ impl PoolHub {
                     engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
                     online_secs: now.duration_since(n.joined).as_secs(),
                     version: n.hello.version.clone(),
+                    update: n.update_check.as_ref().map(|(c, at)| UpdateInfo {
+                        mode: c.mode.clone(),
+                        latest: c.latest.clone(),
+                        checked_secs_ago: now.duration_since(*at).as_secs(),
+                        state: c.state.chars().take(120).collect(),
+                    }),
                 }
             })
             .collect();
@@ -2268,6 +2316,18 @@ fn update_lease(inner: &mut Inner, node_id: &str, now: Instant) -> bool {
     if busy {
         return false;
     }
+    // Never mid-request: a cluster it is in has front-door requests in
+    // flight. A node that has asked for [`LEASE_MAX_WAIT`] goes anyway.
+    let asked = *inner.lease_asks.entry(node_id.to_string()).or_insert(now);
+    let serving = inner
+        .clusters
+        .iter()
+        .filter(|g| g.plan.contains(node_id))
+        .any(|g| inner.active.get(&g.id).copied().unwrap_or(0) > 0);
+    if serving && now.duration_since(asked) < LEASE_MAX_WAIT {
+        return false;
+    }
+    inner.lease_asks.remove(node_id);
     inner.leases.retain(|_, t| now.duration_since(*t) < LEASE_SPACING);
     inner.leases.insert(node_id.to_string(), now);
     true
@@ -4495,6 +4555,94 @@ mod tests {
         hub.inner.lock().unwrap().leases.clear();
         hub.begin_drain();
         assert_eq!(ask(&mut spare), Some(false), "a stopping hub lets no one go");
+    }
+
+    /// A worker that reports Stopped (it cancelled its own assignment) is
+    /// not benched: it gets its role back and the copy keeps forming.
+    /// Negative control: Failed still benches.
+    #[test]
+    fn a_stopped_member_gets_its_role_back_and_is_not_benched() {
+        for (state, benched) in [(EngineState::Stopped, false), (EngineState::Failed { detail: "x".into() }, true)] {
+            let hub = hub_with(pair_cfg());
+            let mut x = join(&hub, "x", 23);
+            let mut y = join(&hub, "y", 23);
+            let gen = hub.status().generation.unwrap();
+            let (mut worker, _head) = if in_gen(&x.drain(), gen).is_some() { (x, y) } else { y.drain(); (y, x) };
+            hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Downloading { done_bytes: 1, total_bytes: 9 } });
+            worker.drain();
+            hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: state.clone() });
+            let is_benched = hub.inner.lock().unwrap().benched_until.contains_key(&worker.id());
+            assert_eq!(is_benched, benched, "{state:?}");
+            if !benched {
+                assert_eq!(hub.status().generation, Some(gen), "the copy keeps forming");
+                assert!(in_gen(&worker.drain(), gen).is_some(), "the worker gets its role back");
+            }
+        }
+    }
+
+    /// An idle pool forms its first copy at once, whatever the stability
+    /// clock says: there is nothing to protect. Negative control: a serving
+    /// copy of another model is only replaced once the pool is stable.
+    #[test]
+    fn an_idle_pool_forms_at_once_after_a_change() {
+        let hub = hub_with(pair_cfg()); // upgrade_after one hour, model "mid"
+        let mut a = join(&hub, "a", 23);
+        assert!(!hub.has_clusters(), "one machine is below the floor");
+        hub.inner.lock().unwrap().pool_changed_at = Instant::now();
+        let _b = join(&hub, "b", 23);
+        assert!(hub.has_clusters(), "idle: forms at once although the pool just changed");
+        a.drain();
+
+        let cfg = PoolConfig { policy: Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2), ..pair_cfg() };
+        let hub = hub_with(cfg);
+        let _x = join(&hub, "x", 11);
+        let _y = join(&hub, "y", 11);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+        let _z = join(&hub, "z", 30);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"), "serving: the upgrade waits for stability");
+    }
+
+    /// POOL43: a member of a cluster with front-door requests in flight
+    /// waits for its turn; after LEASE_MAX_WAIT of asking it goes anyway.
+    /// Negative control: the same node with no request in flight goes at
+    /// once.
+    #[test]
+    fn an_update_turn_waits_for_requests_in_flight() {
+        let hub = hub_with(pair_cfg());
+        let (mut head, _worker, gen) = serving_pair(&hub);
+        let long_ago = Instant::now() - LEASE_SPACING - Duration::from_secs(1);
+        for n in hub.inner.lock().unwrap().nodes.values_mut() {
+            n.joined = long_ago;
+        }
+        let ask = |n: &mut FakeNode| {
+            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.24".into() });
+            lease(n)
+        };
+        let slot = hub.reserve_front_slot_on(gen);
+        assert_eq!(ask(&mut head), Some(false), "a request is in flight");
+        hub.inner.lock().unwrap().lease_asks.insert(head.id(), Instant::now() - LEASE_MAX_WAIT);
+        assert_eq!(ask(&mut head), Some(true), "asked for 30 min: goes anyway");
+        drop(slot);
+        hub.inner.lock().unwrap().leases.clear();
+        assert_eq!(ask(&mut head), Some(true), "nothing in flight: goes at once");
+    }
+
+    /// The node's last update check shows in the monitor.
+    #[test]
+    fn the_last_update_check_shows_per_node() {
+        let hub = hub_with(pair_cfg());
+        let (head, _worker, _gen) = serving_pair(&hub);
+        let check = hyverk_pool::protocol::UpdateCheck {
+            mode: "app".into(),
+            latest: Some("0.1.24".into()),
+            checked_at: 1,
+            state: "up_to_date".into(),
+        };
+        hub.on_message(&head.id(), ToCoordinator::UpdateCheck(check));
+        let stats = hub.stats();
+        let u = stats.nodes.iter().find_map(|n| n.update.clone()).expect("reported");
+        assert_eq!((u.mode.as_str(), u.latest.as_deref(), u.state.as_str()), ("app", Some("0.1.24"), "up_to_date"));
+        assert_eq!(stats.nodes.iter().filter(|n| n.update.is_some()).count(), 1, "only the node that reported");
     }
 
     // --- ESC-2: link history and trials -----------------------------------

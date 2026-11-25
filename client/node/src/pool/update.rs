@@ -21,7 +21,11 @@
 //! manager starts the launcher again. A new version that does not reach the
 //! hub falls back: the launcher returns to `good` after three failed starts.
 //!
-//! The desktop app does not use this: it has its own signed updater.
+//! The desktop app does not use this loop: it has its own signed updater
+//! (Tauri). It still asks this node for its turn ([`wait_for_turn`], through
+//! `POST /control/update-turn`) and reports each check here, so both kinds
+//! of install restart one machine of a copy at a time, never mid-request,
+//! and the monitor shows when each node last checked (POOL43).
 
 use super::Runtime;
 use hyverk_pool::protocol::ToCoordinator;
@@ -38,15 +42,16 @@ use tracing::{info, warn};
 
 /// Between checks; each wait is moved by up to [`CHECK_JITTER`] either way,
 /// so a fleet does not ask, or restart, at the same moment.
-pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
-const CHECK_JITTER: Duration = Duration::from_secs(3600);
+pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+const CHECK_JITTER: Duration = Duration::from_secs(2 * 60);
 /// A version is `good` once it has held a hub session this long.
 const GOOD_AFTER: Duration = Duration::from_secs(120);
 /// How long to wait for the hub's answer to a lease request. An older hub
 /// does not answer; the node then goes on its own stagger.
 const LEASE_ANSWER: Duration = Duration::from_secs(60);
-/// The longest a head waits for the requests it holds before restarting.
-const DRAIN_WAIT: Duration = Duration::from_secs(600);
+/// The longest a head waits for the requests it holds before restarting
+/// (operator, POOL43: never mid-request, at most 30 min).
+const DRAIN_WAIT: Duration = Duration::from_secs(30 * 60);
 const EXE: &str = if cfg!(windows) { "hyverk-node.exe" } else { "hyverk-node" };
 
 /// A headless install this process runs from.
@@ -215,6 +220,9 @@ pub struct UpdateStatus {
     /// `idle`, `checking`, `up_to_date`, `downloading`, `waiting_for_turn`,
     /// `restarting`, or `error: ...`.
     pub state: String,
+    /// `headless` (this loop), `app` (the desktop app reports its checks)
+    /// or `source` (nothing updates this build).
+    pub mode: String,
 }
 
 /// Shared between the update task, the session and the local API.
@@ -226,15 +234,24 @@ pub struct Updates {
     pub to_hub: Mutex<Option<UnboundedSender<ToCoordinator>>>,
     /// Bumped with each lease answer from the hub: `(count, granted)`.
     pub lease: watch::Sender<(u64, bool)>,
+    /// A source build to start in place of this process once it has
+    /// stopped (POOL44).
+    pub relaunch: Mutex<Option<PathBuf>>,
 }
 
 impl Default for Updates {
     fn default() -> Self {
         Self {
-            status: Mutex::new(UpdateStatus { running: crate::VERSION.into(), state: "idle".into(), ..Default::default() }),
+            status: Mutex::new(UpdateStatus {
+                running: crate::VERSION.into(),
+                state: "idle".into(),
+                mode: "source".into(),
+                ..Default::default()
+            }),
             kick: Notify::new(),
             to_hub: Mutex::new(None),
             lease: watch::channel((0, false)).0,
+            relaunch: Mutex::new(None),
         }
     }
 }
@@ -249,6 +266,56 @@ impl Updates {
 
     fn set(&self, f: impl FnOnce(&mut UpdateStatus)) {
         f(&mut self.status.lock().unwrap());
+        self.tell_hub();
+    }
+
+    /// The last check as the hub's monitor shows it.
+    pub fn check_report(&self) -> Option<hyverk_pool::protocol::UpdateCheck> {
+        let s = self.status.lock().unwrap();
+        s.last_check.map(|at| hyverk_pool::protocol::UpdateCheck {
+            mode: s.mode.clone(),
+            latest: s.latest.clone(),
+            checked_at: at,
+            state: s.state.clone(),
+        })
+    }
+
+    /// Send the last check to the hub, when there is a session and a check.
+    pub fn tell_hub(&self) {
+        let Some(report) = self.check_report() else { return };
+        if let Some(tx) = self.to_hub.lock().unwrap().as_ref() {
+            let _ = tx.send(ToCoordinator::UpdateCheck(report));
+        }
+    }
+
+    /// This node updates itself (headless or source).
+    pub fn enable(&self) {
+        self.set(|s| s.enabled = true);
+    }
+
+    pub fn set_mode(&self, mode: &str) {
+        self.set(|s| s.mode = mode.into());
+    }
+
+    /// A check this node made itself (source builds, POOL44).
+    pub fn record(&self, latest: Option<String>, state: String) {
+        self.set(|s| {
+            if latest.is_some() {
+                s.latest = latest;
+            }
+            s.last_check = Some(unix_now());
+            s.state = state;
+        });
+    }
+
+    /// A check the desktop app made with its own updater.
+    pub fn app_checked(&self, latest: Option<String>, state: String) {
+        self.set(|s| {
+            s.mode = "app".into();
+            s.latest = latest;
+            s.last_check = Some(unix_now());
+            s.state = state;
+        });
     }
 }
 
@@ -271,6 +338,7 @@ fn unix_now() -> u64 {
 pub async fn run(rt: Arc<Runtime>, install: Install, shutdown: CancellationToken) {
     rt.updates.set(|s| {
         s.enabled = true;
+        s.mode = "headless".into();
         s.install_root = Some(install.root.clone());
         s.platform = Some(install.platform.clone());
     });
@@ -281,7 +349,7 @@ pub async fn run(rt: Arc<Runtime>, install: Install, shutdown: CancellationToken
         .ok()
         .and_then(|v| v.parse().ok())
         .map(Duration::from_secs)
-        .unwrap_or_else(|| jitter(Duration::from_secs(11 * 60), Duration::from_secs(9 * 60)));
+        .unwrap_or_else(|| jitter(Duration::from_secs(4 * 60), Duration::from_secs(2 * 60)));
     let mut wait = first;
     loop {
         tokio::select! {
@@ -419,7 +487,7 @@ async fn download(http: &reqwest::Client, url: &str, to: &Path, sha256: &str, by
 /// [`DRAIN_WAIT`]) and the hub gave it the turn. Without an answer from the
 /// hub (an older hub, or no session), the node goes on a stagger of its own
 /// derived from its id, so a cluster's members still spread out.
-async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationToken) -> Result<(), String> {
+pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationToken) -> Result<(), String> {
     let stagger = Duration::from_secs(u64::from_str_radix(&rt.node_id[..8], 16).unwrap_or(0) % 1800);
     let started = tokio::time::Instant::now();
     let mut answers = rt.updates.lease.subscribe();

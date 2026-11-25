@@ -205,6 +205,11 @@ impl P2p {
     /// Admit direct links from this head for this generation only. Links
     /// already open under another gate are closed: they reached the RPC
     /// server under a head or generation that no longer holds (SEC-4).
+    /// The generation the worker gate admits, if any.
+    pub fn gate_generation(&self) -> Option<u64> {
+        self.gate.lock().unwrap().as_ref().map(|g| g.generation)
+    }
+
     pub fn set_gate(&self, gate: Option<WorkerGate>) {
         let now = gate.as_ref().map(|g| (g.generation, g.head));
         *self.gate.lock().unwrap() = gate;

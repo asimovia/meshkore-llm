@@ -281,3 +281,16 @@ test("the hero's key words are the model and the speed, nothing else", () => {
   // Negative control: with nothing to say about a model or a speed, no key word.
   assert.deepStrictEqual(heroParts({ clusters: [], nodes_total: 0 }).filter((p) => p.kw), []);
 });
+
+test("update line: how a node keeps current and when it last checked", () => {
+  const { updateLine } = require("../app.js");
+  assert.equal(updateLine({ version: "0.1.23" }), null, "nodes before 0.1.24 report nothing");
+  assert.equal(
+    updateLine({ update: { mode: "app", checked_secs_ago: 240, state: "up_to_date" } }),
+    "self-updates (app) · checked 4 min ago · up to date",
+  );
+  assert.equal(
+    updateLine({ update: { mode: "source", checked_secs_ago: 7200, state: "" } }),
+    "source build, updated by hand · checked 2 h ago",
+  );
+});

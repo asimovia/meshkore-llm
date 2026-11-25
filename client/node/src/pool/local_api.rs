@@ -9,6 +9,11 @@
 //!   for the tray app, and for an agent driving a headless node.
 //! - `POST /control/update`: check for an update now (headless installs;
 //!   the desktop app updates itself).
+//! - `POST /control/update-turn {"version"}`: the desktop app has a verified
+//!   update and asks when it may restart. Answers once the hub gives this
+//!   node its turn and this node's head holds no request (at most ~30 min).
+//! - `POST /control/update-report {"latest", "state"}`: the desktop app's
+//!   last check, for `/status` and the hub's monitor.
 //!
 //! Only this machine can reach the socket, but a web page in the owner's
 //! browser could still try (DNS rebinding, or a plain cross-site POST). So
@@ -33,7 +38,16 @@ const MAX_BODY: usize = head::MAX_BODY;
 
 pub async fn serve(rt: Arc<Runtime>, port: u16, shutdown: CancellationToken) {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    // A node that replaced itself (POOL44) waits for the old one to let go.
+    let mut tries = if std::env::var_os("HYVERK_RESTARTED").is_some() { 60 } else { 1 };
+    let bound = loop {
+        tries -= 1;
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(_) if tries > 0 => tokio::time::sleep(Duration::from_secs(1)).await,
+            r => break r,
+        }
+    };
+    let listener = match bound {
         Ok(l) => l,
         Err(e) => {
             warn!(%addr, error = %e, "Local API could not bind; spending disabled");
@@ -55,6 +69,8 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/control/settings", post(update_settings))
         .route("/control/shutdown", post(shutdown))
         .route("/control/update", post(update_now))
+        .route("/control/update-turn", post(update_turn))
+        .route("/control/update-report", post(update_report))
         .layer(middleware::from_fn(loopback_only))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(rt)
@@ -260,6 +276,41 @@ async fn update_now(State(rt): State<Arc<Runtime>>) -> Response {
     info!("Update check requested through the local API");
     rt.updates.kick.notify_one();
     Json(serde_json::json!({ "checking": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct TurnRequest {
+    version: String,
+}
+
+/// Blocks until this node may restart into `version` (POOL43).
+async fn update_turn(State(rt): State<Arc<Runtime>>, Json(req): Json<TurnRequest>) -> Response {
+    if hyverk_pool::release::parse_version(&req.version).is_none() {
+        return error(StatusCode::BAD_REQUEST, "bad version");
+    }
+    info!(version = %req.version, "The desktop app asks for its update turn");
+    rt.updates.app_checked(Some(req.version.clone()), "waiting_for_turn".into());
+    let shutdown = rt.shutdown.clone();
+    match super::update::wait_for_turn(&rt, &req.version, &shutdown).await {
+        Ok(()) => {
+            rt.updates.app_checked(Some(req.version), "restarting".into());
+            Json(serde_json::json!({ "go": true })).into_response()
+        }
+        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckReport {
+    latest: Option<String>,
+    state: String,
+}
+
+async fn update_report(State(rt): State<Arc<Runtime>>, Json(r): Json<CheckReport>) -> Response {
+    let state: String = r.state.chars().take(200).collect();
+    let latest = r.latest.filter(|v| hyverk_pool::release::parse_version(v).is_some());
+    rt.updates.app_checked(latest, state);
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// Stop engines and exit. The tray app calls this before quitting, since

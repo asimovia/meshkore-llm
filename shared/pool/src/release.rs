@@ -48,6 +48,16 @@ pub struct Manifest {
     pub notes: String,
     /// By platform key (see [`platform_key`]).
     pub artifacts: BTreeMap<String, Artifact>,
+    /// The commit this release was built from, for nodes that build from
+    /// source (POOL44). Covered by the signature like the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    /// Full 40-hex git commit id in our repository.
+    pub commit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +103,11 @@ pub fn verify_manifest(bytes: &[u8], sig_hex: &str, key_hex: &str) -> Result<Man
     let m: Manifest = serde_json::from_slice(bytes).map_err(|e| ReleaseError::Parse(e.to_string()))?;
     if parse_version(&m.version).is_none() {
         return Err(ReleaseError::Parse(format!("version {:?}", m.version)));
+    }
+    if let Some(s) = &m.source {
+        if s.commit.len() != 40 || !s.commit.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+            return Err(ReleaseError::Parse(format!("source commit {:?}", s.commit)));
+        }
     }
     for (name, a) in &m.artifacts {
         if !a.url.starts_with(MIRROR_PREFIX) || a.url.contains("..") {
@@ -179,6 +194,25 @@ mod tests {
     }
 
     const SECRET: [u8; 32] = [7; 32];
+
+    /// POOL44: the source commit travels under the signature; a malformed
+    /// one is refused, and a manifest without one still verifies (older
+    /// releases).
+    #[test]
+    fn the_source_commit_is_signed_and_checked() {
+        let key = public_hex(&SECRET);
+        let mut v: serde_json::Value = serde_json::from_slice(&manifest(
+            "https://data.meshkore.com/downloads/node/hyverk-node-0.1.22-linux-x86_64-vulkan.tar.gz",
+        ))
+        .unwrap();
+        v["source"] = serde_json::json!({ "commit": "a".repeat(40) });
+        let body = serde_json::to_vec(&v).unwrap();
+        let m = verify_manifest(&body, &sign(&SECRET, &body), &key).unwrap();
+        assert_eq!(m.source.unwrap().commit, "a".repeat(40));
+        v["source"] = serde_json::json!({ "commit": "main" });
+        let body = serde_json::to_vec(&v).unwrap();
+        assert!(matches!(verify_manifest(&body, &sign(&SECRET, &body), &key), Err(ReleaseError::Parse(_))));
+    }
 
     /// A manifest signed with the release key verifies; any changed byte,
     /// another key, or an artifact off our mirror does not (negative controls).

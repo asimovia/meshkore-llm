@@ -29,6 +29,7 @@ pub mod p2p;
 pub mod power;
 pub mod seed;
 pub mod session;
+pub mod source_update;
 pub mod state;
 pub mod update;
 
@@ -297,6 +298,10 @@ pub async fn run_pool_node(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = &config.pool;
     let state_dir = StateDir::new(pool.state_dir.clone().unwrap_or_else(StateDir::default_root))?;
+    // One node per state dir: a supervisor that starts the node while a
+    // node that replaced itself already runs must not make a second one
+    // with the same identity (POOL44). Held until this function returns.
+    let _instance = source_update::single_instance(state_dir.root()).await?;
     let key = state_dir.load_or_create_key()?;
     let node_id = key.node_id();
     let mut settings = state_dir.load_settings(Settings {
@@ -384,6 +389,9 @@ pub async fn run_pool_node(
     if let Some(install) = update::Install::detect() {
         info!(root = %install.root.display(), platform = %install.platform, "Headless install; self-update on");
         tokio::spawn(update::run(rt.clone(), install, shutdown.clone()));
+    } else if let Some(src) = source_update::SourceInstall::detect(rt.state_dir.root()) {
+        info!(repo = %src.repo.display(), target = %src.target, "Source build; it rebuilds itself from our signed releases");
+        tokio::spawn(source_update::run(rt.clone(), src, shutdown.clone()));
     }
     {
         let (rt, shutdown) = (rt.clone(), shutdown.clone());
@@ -410,12 +418,20 @@ pub async fn run_pool_node(
         seeder: Mutex::new(None),
         p2p: p2p.clone(),
         keep: Mutex::new(Default::default()),
+        head_peer: Mutex::new(None),
     };
     sess.run(shutdown.clone()).await;
     let _ = api.await;
     // Tell peers and the relay goodbye instead of dropping the endpoint.
     if let Some(p2p) = p2p {
         p2p.endpoint.close().await;
+    }
+    if let Some(exe) = rt.updates.relaunch.lock().unwrap().take() {
+        let log = rt.state_dir.logs().join("node-source.log");
+        match source_update::relaunch(&exe, Some(&log)) {
+            Ok(()) => info!(exe = %exe.display(), "New build in place; this one exits"),
+            Err(e) => tracing::warn!(exe = %exe.display(), error = %e, "Could not start the new build"),
+        }
     }
     Ok(())
 }
