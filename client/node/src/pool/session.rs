@@ -12,8 +12,10 @@
 //! signed, hub-authorized link. `direct` transport is the LAN exception for
 //! RPC only.
 //!
-//! When the session drops, the engine stops too: the hub has already
-//! replanned without this node.
+//! When the session drops, the engine keeps running for a while (POOL27):
+//! the hub waits for the node on a reconnect grace, or, after a restart,
+//! adopts the cluster from the node's hello (INT-2). If no session takes
+//! it back in time, it stops.
 
 use super::engine::{self, Binaries, Engine, HeadSpec, WorkerSpec};
 use super::head::{self, HeadCtx};
@@ -44,6 +46,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Three missed pings (30 s) and the hub drops the node and replans its
 /// cluster (POOL19). The prior art waited 60 s and saw requests hang.
 const PING_EVERY: Duration = Duration::from_secs(10);
+/// Nothing from the hub for this long, not even a pong, and the node drops
+/// the session and reconnects (INT-6). A silent cut (wifi, sleep, a NAT
+/// that forgot the flow) otherwise looks connected until TCP gives up,
+/// minutes after the hub gave the node up and its grace ran out.
+const PONG_TIMEOUT: Duration = Duration::from_secs(25);
 const STATS_EVERY: Duration = Duration::from_secs(5);
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Loading streams the workers' share of the weights to them: 30 GB over
@@ -85,6 +92,28 @@ pub struct Session {
 pub struct Keep {
     running: Option<Running>,
     events: Option<(Events, tokio::sync::mpsc::UnboundedReceiver<Outbound>)>,
+    /// Bumped each time an engine is stored, so a stop timer from an
+    /// earlier drop never stops the engine kept on a later one (INT-6).
+    epoch: u64,
+}
+
+impl Keep {
+    /// Hold `r` through a dropped session; the epoch names this drop.
+    fn store(&mut self, r: Running) -> u64 {
+        self.epoch += 1;
+        self.running = Some(r);
+        self.epoch
+    }
+
+    /// The engine stored at `epoch`, if no session took it back since and
+    /// no later drop stored it again.
+    fn take_stale(&mut self, epoch: u64) -> Option<Running> {
+        if self.epoch == epoch {
+            self.running.take()
+        } else {
+            None
+        }
+    }
 }
 
 /// How long an engine keeps running without a hub session. The hub waits
@@ -203,6 +232,7 @@ impl Session {
         let mut retiring: Vec<JoinHandle<()>> = Vec::new();
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
+        let mut heard = tokio::time::Instant::now();
 
         let result = loop {
             tokio::select! {
@@ -211,6 +241,9 @@ impl Session {
                     if sink.send(Message::Ping(Vec::new())).await.is_err() {
                         break Err("ping failed".into());
                     }
+                }
+                _ = tokio::time::sleep_until(heard + PONG_TIMEOUT) => {
+                    break Err(format!("no word from the hub in {} s", PONG_TIMEOUT.as_secs()));
                 }
                 changed = async {
                     tokio::select! {
@@ -266,6 +299,10 @@ impl Session {
                     }
                 }
                 msg = stream.next() => {
+                    // Any frame, pongs included, proves the hub is there.
+                    if matches!(msg, Some(Ok(_))) {
+                        heard = tokio::time::Instant::now();
+                    }
                     let text = match msg {
                         Some(Ok(Message::Text(t))) => t,
                         Some(Ok(Message::Close(_))) | None => break Ok(()),
@@ -316,17 +353,11 @@ impl Session {
             // session, and the new one adopts what still runs (INT-2).
             Some(r) if !shutdown.is_cancelled() => {
                 let generation = r.generation;
-                self.keep.lock().unwrap().running = Some(r);
+                let epoch = self.keep.lock().unwrap().store(r);
                 let me = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(KEEP_ENGINE_FOR).await;
-                    let stale = {
-                        let mut k = me.keep.lock().unwrap();
-                        match &k.running {
-                            Some(r) if r.generation == generation => k.running.take(),
-                            _ => None,
-                        }
-                    };
+                    let stale = me.keep.lock().unwrap().take_stale(epoch);
                     if let Some(r) = stale {
                         info!(generation, "No hub session came back for this engine; stopping it");
                         r.cancel.cancel();
@@ -763,6 +794,27 @@ mod tests {
             Role::Worker { mem_limit_bytes: 1, ram_bytes: 0, head_peer: None }
         };
         Assignment { generation: 7, model, role }
+    }
+
+    /// INT-6: drop at t=0, back at t=5, drop again at t=100. The first
+    /// drop's timer fires at t=120 and must not stop the engine kept on the
+    /// second drop. Negative control: the second drop's own timer does.
+    #[tokio::test]
+    async fn a_stop_timer_from_an_earlier_drop_spares_a_later_one() {
+        let running = || Running {
+            generation: 7,
+            assignment: assignment(false),
+            cancel: CancellationToken::new(),
+            handle: tokio::spawn(async {}),
+        };
+        let mut keep = Keep::default();
+        let first = keep.store(running());
+        let back = keep.running.take();
+        assert!(back.is_some(), "the next session takes the engine back");
+        let second = keep.store(back.unwrap());
+        assert!(keep.take_stale(first).is_none(), "the old timer leaves the engine alone");
+        assert!(keep.running.is_some());
+        assert!(keep.take_stale(second).is_some(), "its own timer stops it");
     }
 
     /// INT-2 phase 3: the hello reports a ready head, and a worker that is

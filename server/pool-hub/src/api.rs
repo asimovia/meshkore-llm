@@ -298,7 +298,7 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
         };
         match msg {
             Message::Text(t) => match serde_json::from_str::<ToCoordinator>(&t) {
-                Ok(m) => hub.on_message(&node_id, m),
+                Ok(m) => hub.on_session_message(&node_id, session_id, m),
                 Err(e) => debug!(error = %e, "Unparseable pool message"),
             },
             Message::Close(_) => break,

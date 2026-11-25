@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::catalog::{Catalog, ModelSpec};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Candidate {
     pub node_id: String,
     /// Everything the node lends: accelerator plus system RAM.
@@ -35,6 +35,12 @@ pub struct Candidate {
     /// Models already complete on this node's disk. Only the head reads the
     /// GGUF file, so a member that has it is preferred as head.
     pub cached_models: Vec<String>,
+    /// Its control session dropped and the hub waits for it to come back
+    /// (INT-6): it still counts for the cluster it is in, so that cluster
+    /// is not torn down during the grace, but no new copy takes it: an
+    /// assignment would go to a dead channel and the copy would sit in
+    /// `Forming` until the node is dropped.
+    pub away: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +117,7 @@ pub enum Decision {
 
 /// The best plan for these candidates, ignoring any current plan.
 pub fn best_fit(catalog: &Catalog, candidates: &[Candidate], policy: &Policy) -> Option<Plan> {
-    let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0).collect();
+    let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
 
     catalog.ranked().iter().find_map(|model| fit_model(model, &sorted, policy.max_members, policy.floor()))
@@ -250,7 +256,7 @@ pub fn decide_clusters(
     upgrade_allowed: bool,
     policy: &Policy,
 ) -> ClusterDecision {
-    let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0).collect();
+    let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
 
     let target = match &policy.fixed_model {
@@ -416,6 +422,31 @@ mod tests {
         }
     }
 
+    /// INT-6: a node whose session dropped keeps its cluster through the
+    /// grace but is never placed in a new one. Negative control: the same
+    /// node, present, is.
+    #[test]
+    fn an_absent_node_keeps_its_cluster_but_joins_no_new_one() {
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2);
+        let mut away = node("b", 25);
+        away.away = true;
+        let cands = [node("a", 25), away.clone(), node("c", 25)];
+        let current = Plan {
+            model_id: "mid".into(),
+            members: vec![
+                Member { node_id: "a".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+                Member { node_id: "b".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+            ],
+        };
+        let d = decide_clusters(&catalog(), &cands, &[&current], false, &policy);
+        assert_eq!(d.keep, vec![0], "its cluster waits for it");
+        let d = decide_clusters(&catalog(), &cands, &[], false, &policy);
+        assert!(d.start.iter().all(|p| !p.contains("b")), "no new copy takes it: {d:?}");
+        assert!(best_fit(&catalog(), &[away.clone(), node("c", 25)], &policy).is_none());
+        let present = [node("b", 25), node("c", 25)];
+        assert!(decide_clusters(&catalog(), &present, &[], false, &policy).start[0].contains("b"));
+    }
+
     #[test]
     fn floor_of_two_machines_splits_a_model_one_could_hold() {
         // "small" (20 GiB) fits node a alone; with a floor of two it is split.
@@ -456,13 +487,13 @@ mod tests {
     }
 
     fn node(id: &str, gib: u64) -> Candidate {
-        Candidate { node_id: id.into(), budget_bytes: gib * GIB, accel_bytes: gib * GIB, cached_models: vec![] }
+        Candidate { node_id: id.into(), budget_bytes: gib * GIB, accel_bytes: gib * GIB, ..Default::default() }
     }
 
     /// A discrete-GPU machine lending `gpu` GiB of video memory and `ram`
     /// GiB of system RAM.
     fn pc(id: &str, gpu: u64, ram: u64) -> Candidate {
-        Candidate { node_id: id.into(), budget_bytes: (gpu + ram) * GIB, accel_bytes: gpu * GIB, cached_models: vec![] }
+        Candidate { node_id: id.into(), budget_bytes: (gpu + ram) * GIB, accel_bytes: gpu * GIB, ..Default::default() }
     }
 
     fn assert_within_budgets(plan: &Plan, nodes: &[Candidate], footprint: u64) {

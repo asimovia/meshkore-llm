@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Samples kept for the dashboard chart; one per head report.
 const HISTORY_LEN: usize = 120;
@@ -659,9 +659,27 @@ impl PoolHub {
         self.reconcile(&mut inner, now);
     }
 
+    /// A message from the control session `session` of `node_id`. A session
+    /// that a newer one replaced may still deliver what it had in flight;
+    /// it no longer speaks for the node (INT-6).
+    pub fn on_session_message(&self, node_id: &str, session: u64, msg: ToCoordinator) {
+        self.handle(node_id, Some(session), msg);
+    }
+
+    /// A message from the node's current session.
     pub fn on_message(&self, node_id: &str, msg: ToCoordinator) {
+        self.handle(node_id, None, msg);
+    }
+
+    fn handle(&self, node_id: &str, session: Option<u64>, msg: ToCoordinator) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
+        if let Some(session) = session {
+            if inner.nodes.get(node_id).map(|n| n.session) != Some(session) {
+                debug!(node = %short(node_id), session, "Message from a replaced session ignored");
+                return;
+            }
+        }
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
             ToCoordinator::Lending { lending, budget_bytes, paused, ram_budget_bytes } => {
@@ -1331,6 +1349,7 @@ impl PoolHub {
                 budget_bytes: n.budget_bytes + n.ram_budget_bytes.unwrap_or(0),
                 accel_bytes: n.budget_bytes,
                 cached_models: n.hello.cached_models.clone(),
+                away: false,
             })
             .collect()
     }
@@ -1355,6 +1374,7 @@ impl PoolHub {
                 budget_bytes: n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 },
                 accel_bytes: n.budget_bytes,
                 cached_models: n.hello.cached_models.clone(),
+                away: n.away_since.is_some(),
             })
             .collect();
 
@@ -2372,6 +2392,39 @@ mod tests {
         hub.tick();
         assert!(released(&h.drain(), gen), "window over: the old engine stops");
         assert!(hub.has_clusters(), "and the head is placed again");
+    }
+
+    /// INT-6: a replaced session no longer speaks for its node. Negative
+    /// control: the current session does.
+    #[test]
+    fn a_replaced_session_is_not_heard() {
+        let hub = hub_with(pair_cfg());
+        let (head, worker, gen) = serving_pair(&hub);
+        let (tx, _rx) = unbounded_channel();
+        let new = hub.admit("n2", hello(&worker.key, "n2", "w", 23), None, tx).unwrap();
+        hub.on_session_message(&worker.id(), worker.session, ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "old".into() } });
+        assert!(hub.has_clusters(), "the old session's failure report is ignored");
+        hub.on_session_message(&worker.id(), new, ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "new".into() } });
+        assert!(hub.inner.lock().unwrap().benched_until.contains_key(&worker.id()), "the current session is heard");
+        drop(head);
+    }
+
+    /// INT-6: a node away on its reconnect grace is not placed in a new
+    /// copy when its cluster goes for another reason. Negative control: back
+    /// on a session, it is.
+    #[test]
+    fn an_away_node_is_not_placed_anew() {
+        let hub = hub_with(PoolConfig { reconnect_grace: Duration::from_secs(90), ..pair_cfg() });
+        let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+        let gen = bring_up(&hub, &mut nodes).expect("serving");
+        let members: Vec<String> = hub.inner.lock().unwrap().clusters[0].plan.members.iter().map(|m| m.node_id.clone()).collect();
+        let w = nodes.iter().position(|n| n.id() == members[1]).unwrap();
+        hub.disconnect(&nodes[w].id(), nodes[w].session);
+        hub.on_message(&members[0], ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "x".into() } });
+        assert!(!hub.has_clusters(), "the away worker and the reserve form nothing while it is away");
+        let key = nodes.remove(w).key;
+        let _back = rejoin(&hub, key, "w", None);
+        assert!(hub.has_clusters(), "back: it is placed with the reserve");
     }
 
     /// POOL30, the operator's churn rules with three machines (two hold a
