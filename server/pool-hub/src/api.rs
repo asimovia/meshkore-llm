@@ -67,6 +67,7 @@ pub fn router() -> Router<AppState> {
             post(crate::front::chat).layer(axum::extract::DefaultBodyLimit::max(crate::front::MAX_BODY)),
         )
         .route("/v1/models", get(crate::front::models))
+        .route("/pool/v1/credits", get(crate::front::credits))
         .route("/pool/v1/status", get(status))
         .route("/pool/v1/stats", get(stats))
         .route("/pool/v1/events", get(events))
@@ -145,6 +146,12 @@ fn authenticate(s: &AppState, headers: &HeaderMap, method: &str, path: &str, bod
         return Err(error(StatusCode::UNAUTHORIZED, "nonce already used"));
     }
     Ok(signed.node)
+}
+
+/// A node's signed request with no body (POOL37 views). Returns the signer.
+#[allow(clippy::result_large_err)]
+pub fn authenticate_node(s: &AppState, headers: &HeaderMap, method: &str, path: &str) -> Result<String, Response> {
+    authenticate(s, headers, method, path, b"")
 }
 
 /// Access check for our iroh relay (iroh-relay `access.http`): `true` only

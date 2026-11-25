@@ -17,9 +17,12 @@
 //! - A client that hangs up frees its slot and its link, and the head
 //!   cancels the generation.
 //!
-//! Keys: `api-keys.txt` beside this crate lists `<name> <sha256 of key>`.
-//! Only hashes live in the repository; the keys go to their holders.
+//! Keys: `api-keys.txt` beside this crate lists `<name> <sha256 of key>`,
+//! optionally followed by a plan (`internal`, `metered`, `demo`) and a
+//! daily quota (`daily=<tokens>`), see [`crate::credits`]. Only hashes live
+//! in the repository; the keys go to their holders.
 
+use crate::credits::{KeyPlan, UsageMeter};
 use crate::demo::AxumWsIo;
 use crate::hub::{FrontSlot, LinkError, PoolHub};
 use crate::relay::ACCEPT_TIMEOUT;
@@ -32,7 +35,7 @@ use axum::Json;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -86,18 +89,40 @@ type Keys = Vec<(String, [u8; 32])>;
 pub struct KeyStore {
     path: Option<std::path::PathBuf>,
     keys: std::sync::RwLock<Arc<Keys>>,
+    plans: std::sync::RwLock<Arc<HashMap<String, KeyPlan>>>,
     seen: Mutex<Option<std::time::SystemTime>>,
 }
 
 impl KeyStore {
     pub fn new(builtin: &str, path: Option<std::path::PathBuf>) -> Self {
-        let store = Self { path, keys: std::sync::RwLock::new(Arc::new(parse_keys(builtin))), seen: Mutex::new(None) };
+        let store = Self {
+            path,
+            keys: std::sync::RwLock::new(Arc::new(parse_keys(builtin))),
+            plans: std::sync::RwLock::new(Arc::new(parse_plans(builtin))),
+            seen: Mutex::new(None),
+        };
         store.refresh();
         store
     }
 
     pub fn current(&self) -> Arc<Keys> {
         self.keys.read().unwrap().clone()
+    }
+
+    /// The plan of `holder` (metered when the file says nothing and the
+    /// holder is not one of ours).
+    pub fn plan(&self, holder: &str) -> KeyPlan {
+        self.plans
+            .read()
+            .unwrap()
+            .get(holder)
+            .copied()
+            .unwrap_or_else(|| KeyPlan::from_fields(holder, std::iter::empty()))
+    }
+
+    /// Holders free of per-key caps.
+    pub fn internal_holders(&self) -> Vec<String> {
+        self.plans.read().unwrap().iter().filter(|(_, p)| p.is_internal()).map(|(n, _)| n.clone()).collect()
     }
 
     /// Read the file again when its modification time moved. A file that
@@ -118,6 +143,8 @@ impl KeyStore {
         }
         info!(path = %path.display(), keys = keys.len(), "Front-door keys loaded");
         *self.keys.write().unwrap() = Arc::new(keys);
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        *self.plans.write().unwrap() = Arc::new(parse_plans(&text));
     }
 }
 
@@ -147,9 +174,23 @@ pub fn parse_keys(text: &str) -> Vec<(String, [u8; 32])> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
-            let (name, hash) = l.split_once(char::is_whitespace)?;
-            let bytes: [u8; 32] = hex::decode(hash.trim()).ok()?.try_into().ok()?;
+            let mut f = l.split_whitespace();
+            let (name, hash) = (f.next()?, f.next()?);
+            let bytes: [u8; 32] = hex::decode(hash).ok()?.try_into().ok()?;
             Some((name.to_string(), bytes))
+        })
+        .collect()
+}
+
+/// Each valid line's plan, from the fields after the hash.
+pub fn parse_plans(text: &str) -> HashMap<String, KeyPlan> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (name, hash) = (f.next()?, f.next()?);
+            (hex::decode(hash).ok()?.len() == 32).then(|| (name.to_string(), KeyPlan::from_fields(name, f)))
         })
         .collect()
 }
@@ -484,6 +525,15 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Body) -> 
     let Some(holder) = authorise(&keys, &headers) else {
         return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None);
     };
+    let plan = KEYS.plan(holder);
+    if let Err(q) = s.hub.ledger.allow(holder, &plan, crate::hub::unix_now()) {
+        return openai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "insufficient_quota",
+            &format!("this key used its {} tokens for today; it resets at 00:00 UTC", q.quota),
+            Some(3600),
+        );
+    }
     let body = match read_body(body).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -552,7 +602,7 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
             warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: request used up its total time");
             return openai_error(StatusCode::GATEWAY_TIMEOUT, "pool_timeout", "the pool did not answer in time", Some(30));
         };
-        match forward(&s, slot, running, body.clone(), budget).await {
+        match forward(&s, slot, running, holder, body.clone(), budget).await {
             Ok(resp) => {
                 info!(holder, generation, attempt, queued_ms = accepted.elapsed().as_millis() as u64, "Front door request dispatched");
                 return resp;
@@ -575,6 +625,7 @@ async fn forward(
     s: &AppState,
     slot: FrontSlot,
     running: Running<'static>,
+    holder: &str,
     body: Bytes,
     first_byte: Duration,
 ) -> Result<Response, String> {
@@ -615,8 +666,14 @@ async fn forward(
     // Everything that keeps the request alive travels with the body: when
     // the client hangs up, axum drops it, the link closes and the head
     // cancels the generation.
-    let keep = (slot, running, guard, conn, sender);
-    let upstream = resp.into_body().into_data_stream();
+    let meter = Arc::new(Mutex::new(UsageMeter::default()));
+    let spend = Spend { hub: s.hub.clone(), holder: holder.to_string(), meter: meter.clone() };
+    let keep = (slot, running, guard, conn, sender, spend);
+    let upstream = resp.into_body().into_data_stream().inspect(move |c| {
+        if let Ok(c) = c {
+            meter.lock().unwrap().feed(c);
+        }
+    });
     let body = relay_body(upstream, keep, sse);
     let mut out = Response::builder().status(status);
     if let Some(ct) = content_type {
@@ -657,6 +714,48 @@ where
             None => None,
         }
     })
+}
+
+/// Books an answer's tokens to its key when the answer ends, completed,
+/// broken or abandoned by the client (POOL37).
+struct Spend {
+    hub: Arc<PoolHub>,
+    holder: String,
+    meter: Arc<Mutex<UsageMeter>>,
+}
+
+impl Drop for Spend {
+    fn drop(&mut self) {
+        let (prompt, completion) = self.meter.lock().unwrap().tokens();
+        self.hub.ledger.spend(&self.holder, prompt, completion, crate::hub::unix_now());
+    }
+}
+
+/// `GET /pool/v1/credits` (POOL37). With a front-door key: what that key
+/// spent, its plan and today's quota; an internal key sees the whole
+/// ledger. Signed by a node (the pool's request signature): what that node
+/// earned.
+pub async fn credits(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(holder) = authorise(&KEYS.current(), &headers) {
+        let plan = KEYS.plan(holder);
+        let usage = s.hub.ledger.key(holder);
+        let today = crate::credits::utc_day(crate::hub::unix_now());
+        let used_today = if usage.day == today { usage.day_tokens } else { 0 };
+        let mut body = serde_json::json!({
+            "holder": holder,
+            "plan": plan,
+            "usage": usage,
+            "today": { "used_tokens": used_today, "quota_tokens": plan.daily_tokens },
+        });
+        if plan.is_internal() {
+            body["ledger"] = serde_json::to_value(s.hub.ledger.snapshot()).unwrap_or_default();
+        }
+        return Json(body).into_response();
+    }
+    match crate::api::authenticate_node(&s, &headers, "GET", "/pool/v1/credits") {
+        Ok(node) => Json(serde_json::json!({ "node": node, "earned": s.hub.ledger.node(&node) })).into_response(),
+        Err(_) => openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "a front-door key or a node signature is required", None),
+    }
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -708,6 +807,20 @@ mod tests {
         assert_eq!(authorise(&k, &bearer("secret-1")), None, "scheme required");
         assert_eq!(authorise(&k, &bearer("Bearer ")), None);
         assert_eq!(authorise(&k, &HeaderMap::new()), None);
+    }
+
+    /// POOL37: a plan column does not break the key, our holders are
+    /// internal, the rest metered. Negative control: a bad hash has no plan.
+    #[test]
+    fn key_lines_carry_plans() {
+        let h = hex::encode(Sha256::digest(b"k"));
+        let text = format!("reddit-classifier {h}\nlab {h} internal\nalice {h} metered daily=9\nbob {h}\nbad zz internal\n");
+        assert_eq!(parse_keys(&text).len(), 4);
+        let plans = parse_plans(&text);
+        assert!(plans["reddit-classifier"].is_internal() && plans["lab"].is_internal());
+        assert_eq!(plans["alice"].daily_tokens, Some(9));
+        assert_eq!(plans["bob"].plan, crate::credits::Plan::Metered);
+        assert!(!plans.contains_key("bad"));
     }
 
     #[test]

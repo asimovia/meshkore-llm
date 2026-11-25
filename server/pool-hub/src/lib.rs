@@ -9,6 +9,7 @@
 //! nothing else.
 
 pub mod api;
+pub mod credits;
 pub mod demo;
 pub mod front;
 pub mod hub;
@@ -39,6 +40,7 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
     let hub = Arc::new(PoolHub::new(catalog, cfg));
     let relay = hub.relay.clone();
     let (feed_tx, feed) = watch::channel::<Arc<str>>(snapshot(&hub));
+    front::QUEUE.set_uncapped(front::KEYS.internal_holders());
 
     let (h, r) = (hub.clone(), relay.clone());
     tokio::spawn(async move {
@@ -52,6 +54,8 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
                     h.tick();
                     r.sweep();
                     front::KEYS.refresh();
+                    front::QUEUE.set_uncapped(front::KEYS.internal_holders());
+                    h.ledger.flush();
                 }
                 _ = feed.tick() => {
                     feed_tx.send_replace(snapshot(&h));

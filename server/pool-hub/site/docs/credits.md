@@ -1,8 +1,22 @@
 # Credits
 
-Not built yet. Today using the pool is free for any running node, and
-lending earns nothing. This page says where it is going so nobody is
-surprised later.
+Counting has started; nothing is charged yet. This page says what is
+counted and where it is going.
+
+## What the hub counts now
+
+- **Every front-door key** has a plan. `internal` keys (MeshKore's own
+  agents and projects) are free and have no cap. `metered` keys have a
+  daily token quota (prompt plus answer); past it the door answers 429
+  `insufficient_quota` until 00:00 UTC. `demo` is the open demo link.
+- **Every lending machine** earns from what its cluster's head reports:
+  each token the cluster serves is shared among its members in
+  proportion to the part of the model each one holds. A machine kept out
+  of every copy earns nothing.
+- `GET https://llm.meshkore.com/pool/v1/credits` with your key
+  (`Authorization: Bearer ...`) shows your usage, plan and today's quota.
+  A node signs the same request with its identity key to see what it
+  earned.
 
 ## The idea
 
@@ -25,5 +39,5 @@ surprised later.
 
 ## Not promised
 
-No credit has a cash value, and none is being counted now. Running a node
+No credit has a cash value. Running a node
 today is a contribution to a test.

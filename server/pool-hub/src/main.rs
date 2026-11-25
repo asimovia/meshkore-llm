@@ -8,6 +8,8 @@
 //! - `HYVERK_CATALOG`, `HYVERK_POOL_*`: see `scripts/POOL.md`.
 //! - `HYVERK_API_KEYS_FILE`: front-door keys read from this file and again
 //!   whenever it changes, instead of the list compiled in.
+//! - `HYVERK_CREDITS_FILE`: where the credits ledger is kept (POOL37);
+//!   unset keeps it in memory only.
 //! - `HYVERK_HUB_DRAIN_SECS`: on SIGTERM, how long the hub keeps answering
 //!   the front-door requests it already holds (default 240). The platform's
 //!   kill timeout must be longer.

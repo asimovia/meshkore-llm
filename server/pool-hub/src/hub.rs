@@ -97,6 +97,8 @@ pub struct PoolConfig {
     /// cluster to report it before giving up on adopting it (INT-2 phase 3).
     /// Its members stay out of placement meanwhile.
     pub adopt_window: Duration,
+    /// Where the credits ledger is kept (POOL37); `None`: memory only.
+    pub credits_file: Option<std::path::PathBuf>,
 }
 
 /// `trusted-nodes.txt`: `<label> <node id hex>` per line.
@@ -130,6 +132,7 @@ impl Default for PoolConfig {
             hung_after: Duration::from_secs(120),
             trusted: None,
             adopt_window: Duration::from_secs(45),
+            credits_file: None,
         }
     }
 }
@@ -169,6 +172,7 @@ impl PoolConfig {
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
             trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", base.adopt_window),
+            credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
         }
     }
 }
@@ -220,6 +224,8 @@ pub struct PoolHub {
     draining: std::sync::atomic::AtomicBool,
     /// Link streams waiting for their target (see [`crate::relay`]).
     pub relay: Arc<crate::relay::Relay>,
+    /// What keys spend and lending nodes earn (POOL37).
+    pub ledger: crate::credits::Ledger,
 }
 
 /// How long a link measurement counts for placement. A node kept out for
@@ -595,6 +601,7 @@ pub struct HubInfo {
 impl PoolHub {
     pub fn new(catalog: Catalog, cfg: PoolConfig) -> Self {
         let now = Instant::now();
+        let ledger = crate::credits::Ledger::open(cfg.credits_file.clone());
         Self {
             catalog,
             cfg,
@@ -623,6 +630,7 @@ impl PoolHub {
             replans: AtomicU64::new(0),
             draining: std::sync::atomic::AtomicBool::new(false),
             relay: Arc::new(crate::relay::Relay::default()),
+            ledger,
         }
     }
 
@@ -832,12 +840,20 @@ impl PoolHub {
                 self.reconcile(&mut inner, now);
             }
             ToCoordinator::Stats(s) => {
+                let first_gen = inner.first_generation;
                 let Inner { clusters, traffic, links, .. } = &mut *inner;
                 let Some(g) = clusters.iter_mut().find(|g| g.id == s.generation) else { return };
                 if node_id != g.plan.head() {
                     return;
                 }
-                traffic.record(now, &s);
+                let (served, first) = traffic.record(now, &s);
+                // Earnings from the head's own counters. A cluster adopted
+                // after a restart reports what it served before it: that
+                // was credited by the earlier hub.
+                if !(first && g.id < first_gen) {
+                    let shares: Vec<(String, u64)> = g.plan.members.iter().map(|m| (m.node_id.clone(), m.share_bytes)).collect();
+                    self.ledger.credit(&shares, served);
+                }
                 // A head that holds requests does RPC round trips for every
                 // token. None at all for `hung_after` means its engine is
                 // stuck (a worker that vanished without closing its socket
@@ -1653,7 +1669,12 @@ impl PoolHub {
 }
 
 impl Traffic {
-    fn record(&mut self, now: Instant, s: &HeadStats) {
+    /// Take a head's report. Returns the tokens (prompt and generated) it
+    /// added since the last one, and whether it is the first of its
+    /// generation (then the whole count so far).
+    fn record(&mut self, now: Instant, s: &HeadStats) -> (u64, bool) {
+        let served;
+        let first;
         if let Some((at, prev)) = self.last.get(&s.generation) {
             let dt = now.duration_since(*at).as_secs_f64();
             // Counters only grow within a generation; a smaller value means
@@ -1661,6 +1682,8 @@ impl Traffic {
             let delta = |cur: u64, old: u64| if cur >= old { cur - old } else { cur };
             let tokens = delta(s.predicted_tokens_total, prev.predicted_tokens_total);
             let requests = delta(s.requests_total, prev.requests_total);
+            served = tokens + delta(s.prompt_tokens_total, prev.prompt_tokens_total);
+            first = false;
             self.tokens_total += tokens;
             self.requests_total += requests;
             self.prompt_tokens_total += delta(s.prompt_tokens_total, prev.prompt_tokens_total);
@@ -1683,6 +1706,8 @@ impl Traffic {
             self.tokens_total += s.predicted_tokens_total;
             self.requests_total += s.requests_total;
             self.prompt_tokens_total += s.prompt_tokens_total;
+            served = s.predicted_tokens_total + s.prompt_tokens_total;
+            first = true;
         }
         self.last.insert(s.generation, (now, s.clone()));
         if self.history.len() == HISTORY_LEN {
@@ -1694,6 +1719,7 @@ impl Traffic {
             requests_per_min: self.requests_per_min,
             active: s.requests_active,
         });
+        (served, first)
     }
 }
 
@@ -2959,6 +2985,38 @@ mod tests {
         member.drain();
         assert!(matches!(hub.relay.claim(&stream, &member.id()), Err(crate::relay::AcceptError::WrongNode)));
         assert!(hub.relay.claim(&stream, &head.id()).is_ok(), "already registered when the offer arrived");
+    }
+
+    /// POOL37: lenders earn what their head reports, in proportion to the
+    /// bytes they hold. Negative controls: a node not in the copy earns
+    /// nothing, and a cluster adopted after a restart is not credited
+    /// again for what it served before.
+    #[test]
+    fn lenders_earn_from_their_heads_reports() {
+        let hub = hub_with(pair_cfg());
+        let (head, worker, gen) = serving_pair(&hub);
+        let reserve = join(&hub, "r", 23);
+        let report = |predicted: u64| {
+            ToCoordinator::Stats(HeadStats { generation: gen, predicted_tokens_total: predicted, ..HeadStats::default() })
+        };
+        hub.on_message(&head.id(), report(100));
+        hub.on_message(&head.id(), report(300));
+        let (h, w) = (hub.ledger.node(&head.id()), hub.ledger.node(&worker.id()));
+        assert_eq!((h.tokens_served, w.tokens_served), (300, 300));
+        assert!((h.credits + w.credits - 300.0).abs() < 1e-6 && h.credits > 0.0 && w.credits > 0.0);
+        assert_eq!(h.tokens_as_head, 300);
+        assert_eq!(hub.ledger.node(&reserve.id()).credits, 0.0);
+
+        let (hk, ha, wk, wa) = live_pair();
+        let gen = ha.generation;
+        let hub = restarted_hub(pair_cfg(), gen);
+        let _w = rejoin(&hub, wk, "w", Some(wa));
+        let h = rejoin(&hub, hk, "h", Some(ha));
+        let stats = |p: u64| ToCoordinator::Stats(HeadStats { generation: gen, predicted_tokens_total: p, ..HeadStats::default() });
+        hub.on_message(&h.id(), stats(5000));
+        assert_eq!(hub.ledger.node(&h.id()).tokens_served, 0, "served before the restart");
+        hub.on_message(&h.id(), stats(5040));
+        assert_eq!(hub.ledger.node(&h.id()).tokens_served, 40, "what it serves now counts");
     }
 
     /// ESC-6: route() follows the live count, not the head's 5 s old report.
