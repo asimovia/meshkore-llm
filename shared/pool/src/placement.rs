@@ -740,7 +740,7 @@ mod tests {
     /// holds its reserve on top of its layers, within what it lends.
     #[test]
     fn the_head_holds_its_reserve_on_top_of_its_layers() {
-        let builtin = Catalog::builtin();
+        let builtin = Catalog::with_pending();
         let nodes = pool_2026_11_25();
         let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
         let plan = best_fit(&builtin, &nodes, &policy).expect("a Qwen3.8 quant fits");
@@ -1144,6 +1144,20 @@ mod qwen38_slack {
         ]
     }
 
+    /// The step before Q3_K_XL (2026-11-26): IQ3_XXS with 15 % slack and no
+    /// RAM layers fits the two Macs alone; the PC, which would only slow the
+    /// copy, stays out. Each Mac under 85 % of what it lends.
+    #[test]
+    fn iq3xxs_with_slack_runs_on_the_two_macs() {
+        let c = Catalog::builtin();
+        let id = "qwen3.8-flash-next-iq3xxs";
+        let pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        let p = &decide_clusters(&c, &pool(85, false, id), &[], true, &pol).start[0];
+        assert_eq!(p.members.len(), 2);
+        assert!(!p.contains("pc"));
+        assert!(p.members.iter().all(|m| m.share_bytes * 100 <= 37_580_963_840 * 85));
+    }
+
     /// The operator's three machines, 2026-11-26: with the n-gram table
     /// mapped (not reserved), Q3_K_XL fits the two Macs; with 15 % of each
     /// machine's lent memory kept free and no layers in the PC's RAM it
@@ -1151,7 +1165,7 @@ mod qwen38_slack {
     /// Negative control: without the slack it packs the two Macs fuller.
     #[test]
     fn q3kxl_fits_with_slack_and_the_pc_gpu_only() {
-        let c = Catalog::builtin();
+        let c = Catalog::with_pending();
         let id = "qwen3.8-flash-next-q3kxl";
         let pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
         let d = decide_clusters(&c, &pool(85, false, id), &[], true, &pol);

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const BUILTIN: &str = include_str!("../catalog.toml");
+#[cfg(test)]
+const PENDING: &str = include_str!("../catalog-pending.toml");
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
@@ -166,6 +168,13 @@ impl Catalog {
         Self::parse(BUILTIN).expect("built-in catalog.toml is valid")
     }
 
+    /// The built-in catalog plus the entries waiting for the mirror
+    /// (`catalog-pending.toml`), for tests.
+    #[cfg(test)]
+    pub fn with_pending() -> Self {
+        Self::parse(&format!("{BUILTIN}\n{PENDING}")).expect("catalog plus pending is valid")
+    }
+
     pub fn parse(src: &str) -> Result<Self, CatalogError> {
         let file: CatalogFile = toml::from_str(src)?;
         Self::from_models(file.model)
@@ -235,7 +244,8 @@ mod tests {
         assert_eq!(ranks, sorted);
         // The floor since 2026-11-24: the 35B-A3B at Q6_K, above it the Q8.
         assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q6"));
-        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-q3kxl"));
+        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-iq3xxs"));
+        assert_eq!(Catalog::with_pending().ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-q3kxl"));
     }
 
     /// Qwen3.8-Flash-Next: a split GGUF in four parts whose fourth (the
@@ -243,7 +253,7 @@ mod tests {
     /// once, and whose input layer stays on the head.
     #[test]
     fn qwen38_entries() {
-        let c = Catalog::builtin();
+        let c = Catalog::with_pending();
         for (id, tok) in [("qwen3.8-flash-next-iq3xxs", 521_472_000u64), ("qwen3.8-flash-next-q3kxl", 337_715_200)] {
             let m = c.get(id).unwrap();
             assert_eq!(m.files.len(), 4);
