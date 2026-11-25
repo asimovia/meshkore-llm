@@ -153,6 +153,12 @@ fn authenticate(s: &AppState, headers: &HeaderMap, method: &str, path: &str, bod
     let signed = SignedRequest { node, ts, nonce, sig };
     identity::verify_request(&signed, method, path, body, unix_now())
         .map_err(|e| error(StatusCode::UNAUTHORIZED, &e.to_string()))?;
+    // Only a node in the pool may make the hub remember anything: any key
+    // pair signs, and each signed request took a replay-cache entry for
+    // 240 s (audit ESC-7).
+    if !s.hub.is_known(&signed.node) {
+        return Err(error(StatusCode::FORBIDDEN, "node is not connected; only running nodes can use the pool"));
+    }
     if !s.hub.remember_nonce(&signed.node, &signed.nonce) {
         return Err(error(StatusCode::UNAUTHORIZED, "nonce already used"));
     }
@@ -305,15 +311,29 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
+            // A node that does not read its control socket must not grow
+            // the hub's memory without bound (audit ESC-7): past the cap,
+            // the session ends and the node reconnects.
+            if rx.len() > crate::hub::MAX_PENDING_TO_NODE {
+                warn!(pending = rx.len(), "Pool node reads too slowly; dropping its session");
+                break;
+            }
             if send(&mut sink, &msg).await.is_err() {
                 break;
             }
         }
     });
 
+    let mut writer = writer;
     let mut how = Departure::Closed;
     loop {
-        let msg = match tokio::time::timeout(idle_timeout(), stream.next()).await {
+        let next = tokio::select! {
+            // The writer gave up (socket gone, or the node fell too far
+            // behind): the session is over.
+            _ = &mut writer => break,
+            n = tokio::time::timeout(idle_timeout(), stream.next()) => n,
+        };
+        let msg = match next {
             Ok(Some(Ok(m))) => m,
             Ok(_) => break,
             Err(_) => {

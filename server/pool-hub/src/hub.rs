@@ -37,6 +37,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
+/// Signed-request nonces remembered at once (ESC-7). At the per-node link
+/// rate (2/s, burst 40) over the 240 s window this is hundreds of nodes
+/// opening links flat out.
+pub const MAX_REPLAY: usize = 200_000;
+/// Messages the hub may have queued for one node's control session; a
+/// node that reads slower than that is dropped instead of growing the
+/// hub's memory without bound (ESC-7).
+pub const MAX_PENDING_TO_NODE: usize = 4096;
+
 /// Nodes listed one by one in the public feed; the rest only count.
 pub const PUBLIC_NODES: usize = 50;
 
@@ -687,7 +696,10 @@ impl PoolHub {
                 return Err("pool is full".into());
             }
             if let Some(ip) = ip {
-                let same_ip = inner.nodes.values().filter(|n| n.ip == Some(ip)).count();
+                // IPv6 by /64: one host routes a whole /64, so counting
+                // single addresses limited nothing (audit ESC-7).
+                let group = ip_group(ip);
+                let same_ip = inner.nodes.values().filter(|n| n.ip.map(ip_group) == Some(group)).count();
                 if same_ip >= self.cfg.max_nodes_per_ip {
                     return Err("too many nodes from this address".into());
                 }
@@ -945,10 +957,8 @@ impl PoolHub {
             abandon_adoption(&mut inner, generation);
         }
         inner.links.retain(|_, (at, _)| now.duration_since(*at) < LINK_MEMORY);
-        let before = inner.benched_until.len();
+        // A bench that ends changes the candidates; reconcile notices (ESC-4).
         inner.benched_until.retain(|_, until| *until > now);
-        if inner.benched_until.len() != before {
-        }
 
         let stalled: Vec<String> = inner
             .clusters
@@ -1518,16 +1528,32 @@ impl PoolHub {
     }
 
     /// Record a signed-request nonce. False when it was already used inside
-    /// the replay window.
+    /// the replay window, or when the cache is full of live entries: it
+    /// holds at most [`MAX_REPLAY`] (audit ESC-7), and only nodes with a
+    /// session reach it (see [`PoolHub::is_known`]).
     pub fn remember_nonce(&self, node_id: &str, nonce: &str) -> bool {
         let key = format!("{node_id}:{nonce}");
-        let expires = unix_now() + 2 * MAX_SKEW_SECS;
+        let now = unix_now();
+        let expires = now + 2 * MAX_SKEW_SECS;
         let mut replay = self.replay.lock().unwrap();
         if replay.contains_key(&key) {
             return false;
         }
+        if replay.len() >= MAX_REPLAY {
+            replay.retain(|_, e| *e > now);
+            if replay.len() >= MAX_REPLAY {
+                warn!(entries = replay.len(), "Replay cache full; refusing signed requests until it drains");
+                return false;
+            }
+        }
         replay.insert(key, expires);
         true
+    }
+
+    /// Whether `node_id` has a session or is on its reconnect grace: the
+    /// only signers whose requests the hub looks at (ESC-7).
+    pub fn is_known(&self, node_id: &str) -> bool {
+        self.inner.lock().unwrap().nodes.contains_key(node_id)
     }
 
     /// A node reports the engine it still runs from a cluster of an earlier
@@ -3205,6 +3231,38 @@ mod tests {
             let Some(Role::Head { peers, .. }) = head_role else { panic!("no head") };
             assert_eq!(peers[0].direct.is_some(), used, "{host}");
         }
+    }
+
+    /// ESC-7: the per-address cap counts IPv6 by /64. Negative control: a
+    /// different /64 is another address.
+    #[test]
+    fn ipv6_addresses_count_by_their_64() {
+        let hub = hub_with(PoolConfig { max_nodes_per_ip: 2, ..PoolConfig::default() });
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        join_from(&hub, "a", 0, ip("2001:db8:5:6::1")).unwrap();
+        join_from(&hub, "b", 0, ip("2001:db8:5:6::ffff")).unwrap();
+        assert!(join_from(&hub, "c", 0, ip("2001:db8:5:6:1::9")).is_err(), "same /64");
+        assert!(join_from(&hub, "d", 0, ip("2001:db8:5:7::1")).is_ok(), "another /64");
+        assert_eq!(ip_group("::ffff:1.2.3.4".parse().unwrap()), "1.2.3.4".parse::<IpAddr>().unwrap());
+    }
+
+    /// ESC-7: the replay cache has a cap. Negative control: below it,
+    /// fresh nonces pass and a repeat is still refused.
+    #[test]
+    fn the_replay_cache_is_capped() {
+        let hub = hub(Duration::ZERO);
+        assert!(hub.remember_nonce("n", "a"));
+        assert!(!hub.remember_nonce("n", "a"));
+        {
+            let far = unix_now() + 1000;
+            let mut r = hub.replay.lock().unwrap();
+            for i in 0..MAX_REPLAY {
+                r.insert(format!("x:{i}"), far);
+            }
+        }
+        assert!(!hub.remember_nonce("n", "b"), "full of live entries");
+        hub.replay.lock().unwrap().retain(|k, _| !k.starts_with("x:1"));
+        assert!(hub.remember_nonce("n", "c"), "room again");
     }
 
     /// ESC-6: route() follows the live count, not the head's 5 s old report.

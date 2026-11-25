@@ -62,7 +62,7 @@ fn esc(v: &str) -> String {
 
 pub fn render(s: &Snapshot) -> String {
     let mut o = String::new();
-    let mut gauge = |o: &mut String, name: &str, help: &str| {
+    let gauge = |o: &mut String, name: &str, help: &str| {
         let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} gauge");
     };
     gauge(&mut o, "hyverk_queue_length", "Front-door requests waiting for a slot.");
@@ -118,7 +118,7 @@ pub fn render(s: &Snapshot) -> String {
     }
     gauge(&mut o, "hyverk_tokens_per_second", "Tokens per second over the last minute, all clusters.");
     let _ = writeln!(o, "hyverk_tokens_per_second {}", s.tokens_per_second);
-    let mut counter = |o: &mut String, name: &str, help: &str, v: u64| {
+    let counter = |o: &mut String, name: &str, help: &str, v: u64| {
         let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}");
     };
     counter(&mut o, "hyverk_requests_total", "Requests the heads finished.", s.requests_total);
