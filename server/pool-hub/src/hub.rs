@@ -194,6 +194,8 @@ pub struct PoolHub {
     /// Woken whenever a front-door slot frees or the clusters change
     /// (POOL29), so queued requests look again.
     pub front_notify: tokio::sync::Notify,
+    /// Full replans so far.
+    pub replans: AtomicU64,
 }
 
 struct NodeEntry {
@@ -498,6 +500,7 @@ impl PoolHub {
             started: now,
             relay_bytes: AtomicU64::new(0),
             front_notify: tokio::sync::Notify::new(),
+            replans: AtomicU64::new(0),
         }
     }
 
@@ -635,6 +638,7 @@ impl PoolHub {
                 }
                 g.last_progress = now;
                 let failed = matches!(state, EngineState::Failed { .. } | EngineState::Stopped);
+                let progress_only = matches!(state, EngineState::Downloading { .. } | EngineState::Starting);
                 // A network that refuses our model source will refuse it again
                 // in five minutes, and on managed networks each refusal can
                 // alert the owner: leave that node out for long (POOL27).
@@ -666,6 +670,13 @@ impl PoolHub {
                 if failed {
                     let pause = if blocked { self.cfg.blocked_cooldown } else { self.cfg.failure_cooldown };
                     inner.benched_until.insert(node_id.to_string(), now + pause);
+                }
+                // Download progress and "starting" change nothing placement
+                // reads. A downloading node reports once a second, and a
+                // replan of the whole pool for each report, under the one
+                // lock, is what stopped a large hub (audit ESC-1).
+                if progress_only && !restarted {
+                    return;
                 }
                 self.reconcile(&mut inner, now);
             }
@@ -1148,6 +1159,7 @@ impl PoolHub {
     }
 
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
+        self.replans.fetch_add(1, Ordering::Relaxed);
         let eligible: Vec<&NodeEntry> = inner
             .nodes
             .values()
@@ -1189,8 +1201,9 @@ impl PoolHub {
 
         if decision.keep.len() < inner.clusters.len() || !decision.start.is_empty() {
             let old = std::mem::take(&mut inner.clusters);
+            let keep: std::collections::HashSet<usize> = decision.keep.iter().copied().collect();
             for (i, g) in old.into_iter().enumerate() {
-                if decision.keep.contains(&i) {
+                if keep.contains(&i) {
                     inner.clusters.push(g);
                 } else {
                     release(inner, g);
@@ -2454,5 +2467,32 @@ mod tests {
             off.on_message(&head.id(), head_stats(gen, 1, 40, Some(&worker.id())));
         }
         assert!(off.is_serving());
+    }
+
+    /// Audit ESC-1: download progress, once a second per node, must not
+    /// replan the pool. Negative control: a worker turning ready does, and
+    /// the head gets its assignment.
+    #[test]
+    fn download_progress_does_not_replan_the_pool() {
+        let hub = hub(Duration::ZERO);
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        let gen = hub.status().generation.unwrap();
+        let x_is_worker = in_gen(&x.drain(), gen).is_some();
+        y.drain();
+        let (mut head, worker) = if x_is_worker { (y, x) } else { (x, y) };
+
+        let before = hub.replans.load(Ordering::Relaxed);
+        for done in 0..50u64 {
+            let state = EngineState::Downloading { done_bytes: done * GIB, total_bytes: 50 * GIB };
+            hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state });
+        }
+        hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Starting });
+        assert_eq!(hub.replans.load(Ordering::Relaxed), before, "progress replans nothing");
+        assert!(assignment(&head.drain()).is_none());
+
+        hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        assert_eq!(hub.replans.load(Ordering::Relaxed), before + 1);
+        assert!(matches!(assignment(&head.drain()).unwrap().role, Role::Head { .. }));
     }
 }

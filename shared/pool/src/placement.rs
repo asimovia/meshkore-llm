@@ -20,6 +20,7 @@
 //!    drives its own GPU only.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 
 use crate::catalog::{Catalog, ModelSpec};
 
@@ -264,9 +265,12 @@ pub fn decide_clusters(
     };
     let target_rank = target.rank;
 
+    // One lookup table for every plan: a scan of all candidates per member
+    // made each replan quadratic in the size of the pool (audit ESC-1).
+    let by_id: HashMap<&str, &Candidate> = candidates.iter().map(|c| (c.node_id.as_str(), c)).collect();
     let mut keep = Vec::new();
     for (i, plan) in current.iter().enumerate() {
-        if !still_feasible(plan, candidates) {
+        if !feasible_in(plan, &by_id) {
             continue;
         }
         let rank = catalog.get(&plan.model_id).map_or(0, |m| m.rank);
@@ -281,10 +285,10 @@ pub fn decide_clusters(
     let used: std::collections::HashSet<&str> =
         keep.iter().flat_map(|&i| current[i].members.iter().map(|m| m.node_id.as_str())).collect();
     let free: Vec<&Candidate> = sorted.iter().copied().filter(|c| !used.contains(c.node_id.as_str())).collect();
-    let start = pack(target, free, policy.max_members, policy.floor());
+    let start = pack(target, free.into(), policy.max_members, policy.floor());
 
     if upgrade_allowed {
-        let fresh = pack(target, sorted.clone(), policy.max_members, policy.floor());
+        let fresh = pack(target, sorted.iter().copied().collect(), policy.max_members, policy.floor());
         let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
         if fresh.len() > serving_target + start.len() {
             return ClusterDecision { keep: vec![], start: fresh };
@@ -313,18 +317,27 @@ pub fn decide_clusters(
 /// starts a copy and the smallest machine that covers what is left closes
 /// it. With a floor of `min_members`, a copy that is covered early takes
 /// the smallest remaining machines until it has that many.
-fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize, min_members: usize) -> Vec<Plan> {
+fn pack<'a>(model: &ModelSpec, mut free: VecDeque<&'a Candidate>, max_members: usize, min_members: usize) -> Vec<Plan> {
     let footprint = model.footprint_bytes();
     let mut plans = Vec::new();
+    // `free` stays sorted largest budget first, so the machines that cover
+    // `need` are a prefix of it and the smallest of them is its last entry:
+    // no scan of the whole list per copy (audit ESC-1).
+    let covering = |free: &VecDeque<&Candidate>, need: u64| free.partition_point(|c| c.budget_bytes >= need);
+    // The smallest machine whose GPU covers `need`; one that needs its RAM
+    // for it only when no GPU does (POOL28).
+    let smallest_covering = |free: &VecDeque<&Candidate>, need: u64| -> Option<usize> {
+        let n = covering(free, need);
+        (0..n).rev().find(|&i| free[i].accel_bytes >= need).or(n.checked_sub(1))
+    };
+    let mut left: u128 = free.iter().map(|c| c.budget_bytes as u128).sum();
     loop {
         if min_members <= 1 {
             // A machine whose GPU holds the model alone; RAM only if none.
-            let alone = free
-                .iter()
-                .rposition(|c| c.accel_bytes >= footprint)
-                .or_else(|| free.iter().rposition(|c| c.budget_bytes >= footprint));
+            let alone = smallest_covering(&free, footprint);
             if let Some(i) = alone {
-                let c = free.remove(i);
+                let c = free.remove(i).expect("index from this list");
+                left -= c.budget_bytes as u128;
                 if let Some(p) = plan_for(model, &[c]) {
                     plans.push(p);
                     continue;
@@ -332,31 +345,25 @@ fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize,
                 return plans;
             }
         }
-        let left: u128 = free.iter().map(|c| c.budget_bytes as u128).sum();
         if free.len() < min_members || free.is_empty() || left < footprint as u128 {
             return plans;
         }
-        let mut chosen = vec![free.remove(0)];
+        let mut chosen = vec![free.pop_front().expect("not empty")];
         let mut need = footprint.saturating_sub(chosen[0].budget_bytes);
         while (need > 0 || chosen.len() < min_members) && chosen.len() < max_members && !free.is_empty() {
             let last_slot = chosen.len() + 1 >= min_members;
             if need == 0 {
-                chosen.push(free.pop().expect("not empty"));
-            } else if let Some(i) = free
-                .iter()
-                .rposition(|c| last_slot && c.accel_bytes >= need)
-                .or_else(|| free.iter().rposition(|c| last_slot && c.budget_bytes >= need))
-            {
-                // The smallest machine whose GPU covers the rest; one that
-                // needs its RAM for it only when no GPU does (POOL28).
-                chosen.push(free.remove(i));
+                chosen.push(free.pop_back().expect("not empty"));
+            } else if let Some(i) = last_slot.then(|| smallest_covering(&free, need)).flatten() {
+                chosen.push(free.remove(i).expect("index from this list"));
                 need = 0;
             } else {
-                let c = free.remove(0);
+                let c = free.pop_front().expect("not empty");
                 need = need.saturating_sub(c.budget_bytes);
                 chosen.push(c);
             }
         }
+        left -= chosen.iter().map(|c| c.budget_bytes as u128).sum::<u128>();
         if need > 0 || chosen.len() < min_members {
             return plans;
         }
@@ -369,12 +376,15 @@ fn pack<'a>(model: &ModelSpec, mut free: Vec<&'a Candidate>, max_members: usize,
 }
 
 fn still_feasible(plan: &Plan, candidates: &[Candidate]) -> bool {
+    feasible_in(plan, &candidates.iter().map(|c| (c.node_id.as_str(), c)).collect())
+}
+
+/// Every member still lends what its share needs, on each device.
+fn feasible_in(plan: &Plan, by_id: &HashMap<&str, &Candidate>) -> bool {
     plan.members.iter().all(|m| {
-        candidates.iter().any(|c| {
+        by_id.get(m.node_id.as_str()).is_some_and(|c| {
             let accel = c.accel_bytes.min(c.budget_bytes);
-            c.node_id == m.node_id
-                && accel >= m.share_bytes.saturating_sub(m.ram_bytes)
-                && c.budget_bytes - accel >= m.ram_bytes
+            accel >= m.share_bytes.saturating_sub(m.ram_bytes) && c.budget_bytes - accel >= m.ram_bytes
         })
     })
 }
@@ -747,5 +757,32 @@ mod tests {
         assert_eq!(d.start[0].model_id, "small");
         let d = decide_clusters(&catalog(), &[node("a", 4)], &[], true, &fixed("mid"));
         assert_eq!(d, ClusterDecision::default());
+    }
+
+    /// Audit ESC-1: one replan of a pool that is already placed must not
+    /// cost the square of its size. Four times the nodes cost about four
+    /// times the work; the quadratic version this replaced cost sixteen.
+    #[test]
+    fn replanning_a_placed_pool_is_not_quadratic() {
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2);
+        let cat = catalog();
+        let cost = |n: usize| {
+            let nodes: Vec<Candidate> = (0..n).map(|i| node(&format!("{i:064x}"), 24)).collect();
+            let plans = decide_clusters(&cat, &nodes, &[], false, &policy).start;
+            assert_eq!(plans.len(), n / 2);
+            let refs: Vec<&Plan> = plans.iter().collect();
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let d = decide_clusters(&cat, &nodes, &refs, true, &policy);
+                    assert_eq!((d.keep.len(), d.start.len()), (n / 2, 0));
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (cost(2000), cost(8000));
+        let ratio = large.as_secs_f64() / small.as_secs_f64();
+        assert!(ratio < 9.0, "8000 nodes cost {ratio:.1}x of 2000 ({large:?} vs {small:?})");
     }
 }
