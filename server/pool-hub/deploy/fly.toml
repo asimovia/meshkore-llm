@@ -8,7 +8,9 @@
 app = "hyverk-pool"
 primary_region = "cdg"
 kill_signal = "SIGTERM"
-kill_timeout = "10s"
+# Longer than HYVERK_HUB_DRAIN_SECS (240): on a deploy the hub finishes the
+# front-door requests it holds before it goes.
+kill_timeout = "300s"
 
 [env]
   HYVERK_CLIENT_IP_HEADER = "fly-client-ip"

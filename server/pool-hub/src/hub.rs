@@ -196,6 +196,20 @@ pub struct PoolHub {
     pub front_notify: tokio::sync::Notify,
     /// Full replans so far.
     pub replans: AtomicU64,
+    draining: std::sync::atomic::AtomicBool,
+}
+
+/// 2026-01-01T00:00:00Z.
+const GENERATION_EPOCH: u64 = 1_767_225_600;
+
+/// The first generation id of a hub started at `unix_secs`: seconds since
+/// 2026. Ids used to restart at 1 with every hub, so the same number meant
+/// a different cluster after a restart, and a node compares that number to
+/// decide whether a link or an assignment is for the engine it runs (audit
+/// INT-2). A later start is always past every id an earlier one handed out,
+/// short of one new generation per second for its whole life.
+pub fn first_generation(unix_secs: u64) -> u64 {
+    unix_secs.saturating_sub(GENERATION_EPOCH).max(1)
 }
 
 struct NodeEntry {
@@ -492,7 +506,7 @@ impl PoolHub {
             cfg,
             inner: Mutex::new(Inner {
                 nodes: HashMap::new(),
-                next_generation: 1,
+                next_generation: first_generation(unix_now()),
                 next_session: 1,
                 clusters: Vec::new(),
                 pool_changed_at: now,
@@ -506,6 +520,7 @@ impl PoolHub {
             relay_bytes: AtomicU64::new(0),
             front_notify: tokio::sync::Notify::new(),
             replans: AtomicU64::new(0),
+            draining: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -865,6 +880,21 @@ impl PoolHub {
 
     fn all_trusted(&self, g: &Generation) -> bool {
         g.plan.members.iter().all(|m| self.is_trusted(&m.node_id))
+    }
+
+    /// The hub is about to stop: the front door refuses new requests and
+    /// finishes the ones it holds (audit INT-2).
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Front-door requests holding a slot now.
+    pub fn front_in_flight(&self) -> u32 {
+        self.inner.lock().unwrap().front_active.values().sum()
     }
 
     /// Whether a cluster serves or is forming: requests already accepted
@@ -2523,5 +2553,43 @@ mod tests {
         };
         assert_eq!(report("direct"), 0);
         assert_eq!(report("hub"), 1);
+    }
+
+    /// Audit INT-2: a hub that starts later never reuses a generation id.
+    /// Negative control: the old scheme, every hub from 1, collides.
+    #[test]
+    fn generation_ids_do_not_repeat_across_restarts() {
+        let boot = 1_795_000_000; // some day in 2026
+        let first_life = first_generation(boot);
+        let handed_out = first_life + 500; // 500 generations in a 10 minute life
+        assert!(first_generation(boot + 600) > handed_out);
+        assert_eq!(first_generation(0), 1, "a clock before 2026 still gives a valid id");
+
+        let a = hub(Duration::ZERO);
+        let _n = join(&a, "a", 23);
+        let id = a.status().generation.unwrap();
+        assert!(id >= first_generation(unix_now() - 5), "ids come from the clock, not from 1: {id}");
+        assert_ne!(id, 1);
+    }
+
+    /// Audit INT-2: a stopping hub waits for the requests it holds.
+    /// Negative control: with nothing in flight it is drained at once.
+    #[tokio::test]
+    async fn a_stopping_hub_finishes_what_it_holds() {
+        let hub = hub(Duration::ZERO);
+        let queue = crate::front::Queue::default();
+        let (_head, _worker, _gen) = serving_pair(&hub);
+        assert!(crate::front::drained(&hub, &queue, Duration::ZERO).await);
+
+        let slot = hub.reserve_front_slot().unwrap();
+        hub.begin_drain();
+        assert!(hub.is_draining());
+        assert_eq!(hub.front_in_flight(), 1);
+        assert!(!crate::front::drained(&hub, &queue, Duration::from_millis(150)).await, "still answering");
+        let waiter = queue.join().unwrap();
+        drop(slot);
+        assert!(!crate::front::drained(&hub, &queue, Duration::from_millis(150)).await, "one still queued");
+        drop(waiter);
+        assert!(crate::front::drained(&hub, &queue, Duration::from_secs(2)).await);
     }
 }

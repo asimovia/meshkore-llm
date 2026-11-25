@@ -51,6 +51,7 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
                 _ = tick.tick() => {
                     h.tick();
                     r.sweep();
+                    front::KEYS.refresh();
                 }
                 _ = feed.tick() => {
                     feed_tx.send_replace(snapshot(&h));

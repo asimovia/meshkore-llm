@@ -72,7 +72,71 @@ pub fn retry_elsewhere(status: StatusCode, headers: &HeaderMap) -> bool {
     status.is_server_error() && headers.contains_key(RETRY_HEADER)
 }
 
-static KEYS: LazyLock<Vec<(String, [u8; 32])>> = LazyLock::new(|| parse_keys(include_str!("../api-keys.txt")));
+type Keys = Vec<(String, [u8; 32])>;
+
+/// The keys the door accepts now. They start as `api-keys.txt` compiled
+/// into the binary. When `HYVERK_API_KEYS_FILE` names a file, that file
+/// replaces them and is read again whenever it changes, so issuing or
+/// revoking a key no longer means a deploy, which restarts the hub and
+/// reforms every cluster (audit INT-2).
+pub struct KeyStore {
+    path: Option<std::path::PathBuf>,
+    keys: std::sync::RwLock<Arc<Keys>>,
+    seen: Mutex<Option<std::time::SystemTime>>,
+}
+
+impl KeyStore {
+    pub fn new(builtin: &str, path: Option<std::path::PathBuf>) -> Self {
+        let store = Self { path, keys: std::sync::RwLock::new(Arc::new(parse_keys(builtin))), seen: Mutex::new(None) };
+        store.refresh();
+        store
+    }
+
+    pub fn current(&self) -> Arc<Keys> {
+        self.keys.read().unwrap().clone()
+    }
+
+    /// Read the file again when its modification time moved. A file that
+    /// cannot be read or holds no valid entry changes nothing: a slip of
+    /// the hand must not lock every holder out.
+    pub fn refresh(&self) {
+        let Some(path) = &self.path else { return };
+        let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else { return };
+        let mut seen = self.seen.lock().unwrap();
+        if *seen == Some(modified) {
+            return;
+        }
+        *seen = Some(modified);
+        let keys = std::fs::read_to_string(path).map(|t| parse_keys(&t)).unwrap_or_default();
+        if keys.is_empty() {
+            warn!(path = %path.display(), "Key file has no valid entry; keeping the keys in use");
+            return;
+        }
+        info!(path = %path.display(), keys = keys.len(), "Front-door keys loaded");
+        *self.keys.write().unwrap() = Arc::new(keys);
+    }
+}
+
+pub static KEYS: LazyLock<KeyStore> = LazyLock::new(|| {
+    let path = std::env::var_os("HYVERK_API_KEYS_FILE").filter(|p| !p.is_empty()).map(Into::into);
+    KeyStore::new(include_str!("../api-keys.txt"), path)
+});
+
+/// Wait until no front-door request is queued or running, or `limit`
+/// passes. True when the door is empty. For a clean stop: call
+/// [`PoolHub::begin_drain`] first so nothing new comes in.
+pub async fn drained(hub: &PoolHub, queue: &Queue, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if queue.len() == 0 && hub.front_in_flight() == 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 
 pub fn parse_keys(text: &str) -> Vec<(String, [u8; 32])> {
     text.lines()
@@ -264,7 +328,8 @@ pub fn not_serving() -> Response {
 
 /// `POST /v1/chat/completions`.
 pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(holder) = authorise(&KEYS, &headers) else {
+    let keys = KEYS.current();
+    let Some(holder) = authorise(&keys, &headers) else {
         return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None);
     };
     if body.len() > MAX_BODY {
@@ -275,7 +340,8 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
     };
     let stream = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     drop(parsed);
-    if !s.hub.is_serving() {
+    // A hub that is stopping takes nothing new; what it holds, it finishes.
+    if s.hub.is_draining() || !s.hub.is_serving() {
         return not_serving();
     }
     let Some(ticket) = QUEUE.join() else {
@@ -392,7 +458,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// `GET /v1/models`: what the door serves now.
 pub async fn models(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if authorise(&KEYS, &headers).is_none() {
+    if authorise(&KEYS.current(), &headers).is_none() {
         return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None);
     }
     let st = s.hub.status();
@@ -551,5 +617,40 @@ mod tests {
         drop(r);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// Audit INT-2: keys change without a new build. Negative controls: a
+    /// revoked key stops working, and a broken file changes nothing.
+    #[test]
+    fn keys_reload_from_their_file_when_it_changes() {
+        let line = |name: &str, key: &str| format!("{name} {}\n", hex::encode(Sha256::digest(key.as_bytes())));
+        let path = std::env::temp_dir().join(format!("hyverk-keys-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let write = |text: &str, age_secs: u64| {
+            std::fs::write(&path, text).unwrap();
+            let t = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+        };
+        let _ = std::fs::remove_file(&path);
+        let store = KeyStore::new(&line("builtin", "k0"), Some(path.clone()));
+        let holder = |key: &str| authorise(&store.current(), &bearer(&format!("Bearer {key}"))).map(str::to_string);
+        assert_eq!(holder("k0").as_deref(), Some("builtin"), "no file yet: the compiled keys");
+
+        write(&line("alice", "k1"), 30);
+        store.refresh();
+        assert_eq!(holder("k1").as_deref(), Some("alice"));
+        assert_eq!(holder("k0"), None, "the file replaces the compiled keys");
+
+        write(&(line("alice", "k1") + &line("bob", "k2")), 20);
+        store.refresh();
+        assert_eq!(holder("k2").as_deref(), Some("bob"));
+
+        write(&line("bob", "k2"), 10);
+        store.refresh();
+        assert_eq!(holder("k1"), None, "revoked");
+
+        write("not a key file\n", 0);
+        store.refresh();
+        assert_eq!(holder("k2").as_deref(), Some("bob"), "a broken file keeps the keys in use");
+        let _ = std::fs::remove_file(&path);
     }
 }

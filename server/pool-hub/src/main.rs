@@ -6,6 +6,11 @@
 //! - `HYVERK_CLIENT_IP_HEADER`: header with the real client address when
 //!   behind a proxy (`fly-client-ip` on Fly). Leave unset otherwise.
 //! - `HYVERK_CATALOG`, `HYVERK_POOL_*`: see `scripts/POOL.md`.
+//! - `HYVERK_API_KEYS_FILE`: front-door keys read from this file and again
+//!   whenever it changes, instead of the list compiled in.
+//! - `HYVERK_HUB_DRAIN_SECS`: on SIGTERM, how long the hub keeps answering
+//!   the front-door requests it already holds (default 240). The platform's
+//!   kill timeout must be longer.
 
 use axum::serve::ListenerExt;
 use hyverk_pool_hub::hub::PoolConfig;
@@ -37,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let shutdown = CancellationToken::new();
     let state = hyverk_pool_hub::start(catalog, PoolConfig::from_env(), shutdown.clone());
+    let hub = state.hub.clone();
     let app = hyverk_pool_hub::router(state, true).into_make_service_with_connect_info::<SocketAddr>();
 
     let listener = tokio::net::TcpListener::bind(bind).await?.tap_io(|tcp| {
@@ -44,13 +50,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
     info!(%bind, "Pool hub listening");
 
+    let drain = std::env::var("HYVERK_HUB_DRAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(240);
+    let drain = std::time::Duration::from_secs(drain);
     let stop = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            wait_for_signal().await;
-            stop.cancel();
-        })
-        .await?;
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        wait_for_signal().await;
+        // Refuse new front-door requests, finish the ones accepted, then go.
+        hub.begin_drain();
+        let held = hub.front_in_flight();
+        info!(held, queued = hyverk_pool_hub::front::QUEUE.len(), limit_secs = drain.as_secs(), "Stopping: draining the front door");
+        let clean = hyverk_pool_hub::front::drained(&hub, &hyverk_pool_hub::front::QUEUE, drain).await;
+        info!(clean, "Front door drained; closing");
+        stop.cancel();
+    });
+    // Node sessions and links are WebSockets that never end on their own:
+    // once the door is drained, a few seconds for the rest and out, instead
+    // of waiting to be killed.
+    let closing = shutdown.clone();
+    tokio::select! {
+        r = serve => r?,
+        _ = async move {
+            closing.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        } => {}
+    }
     Ok(())
 }
 

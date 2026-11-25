@@ -27,6 +27,29 @@ curl -s https://hyverk-pool.fly.dev/health
 curl -s https://hyverk-pool.fly.dev/pool/v1/status
 ```
 
+## Keys without a deploy
+
+A deploy restarts the hub, and a restarted hub reforms every cluster. To
+issue or revoke a front-door key without one, set `HYVERK_API_KEYS_FILE`
+once (it needs one deploy) and keep that file on the machine:
+
+```bash
+# fly.toml [env]: HYVERK_API_KEYS_FILE = "/tmp/api-keys.txt"
+fly ssh sftp shell --config server/pool-hub/deploy/fly.toml   # put server/pool-hub/api-keys.txt /tmp/api-keys.txt
+```
+
+The hub reads it within 15 s of a change. Same format as
+`server/pool-hub/api-keys.txt`, which stays the source of truth: the file
+on the machine is lost on the next deploy, and until it is put back the
+hub uses the list compiled in. A file with no valid line is ignored.
+
+## Stopping
+
+On SIGTERM the hub refuses new front-door requests (503 with
+`Retry-After`), finishes the ones it holds for up to
+`HYVERK_HUB_DRAIN_SECS` (240), and exits. `kill_timeout` in `fly.toml` is
+300 s for that reason.
+
 ## Domain
 
 ```bash
