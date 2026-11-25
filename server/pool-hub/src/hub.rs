@@ -186,7 +186,9 @@ impl PoolConfig {
                 std::env::var("HYVERK_POOL_MODEL").ok().filter(|m| !m.is_empty()),
             )
             // Never below two: the operator's rule, not a tunable.
-            .with_min_members(var::<usize>("HYVERK_POOL_MIN_MEMBERS").unwrap_or(2).max(2)),
+            .with_min_members(var::<usize>("HYVERK_POOL_MIN_MEMBERS").unwrap_or(2).max(2))
+            // One copy on every lending machine (HYVERK_POOL_SPREAD=on).
+            .with_spread(std::env::var("HYVERK_POOL_SPREAD").is_ok_and(|v| v == "on")),
             max_nodes: var("HYVERK_POOL_MAX_NODES").unwrap_or(base.max_nodes),
             max_nodes_per_ip: var("HYVERK_POOL_MAX_NODES_PER_IP").unwrap_or(base.max_nodes_per_ip),
             max_api_links_per_node: var("HYVERK_POOL_MAX_API_LINKS").unwrap_or(base.max_api_links_per_node),

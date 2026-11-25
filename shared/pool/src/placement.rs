@@ -176,15 +176,26 @@ pub struct Policy {
     pub fixed_model: Option<String>,
     /// Fewest machines in one copy. 0 and 1 both mean no floor.
     pub min_members: usize,
+    /// Every lending machine joins the one copy, each up to what it lends
+    /// (operator, 2026-11-26: "we only have these machines"), instead of
+    /// the fewest machines that hold it. A machine that leaves shrinks the
+    /// copy; one that comes back grows it once the pool is stable. Link
+    /// speed does not keep a machine out.
+    pub spread: bool,
 }
 
 impl Policy {
     pub fn new(max_members: usize, fixed_model: Option<String>) -> Self {
-        Self { max_members, fixed_model, min_members: 1 }
+        Self { max_members, fixed_model, min_members: 1, spread: false }
     }
 
     pub fn with_min_members(mut self, min_members: usize) -> Self {
         self.min_members = min_members;
+        self
+    }
+
+    pub fn with_spread(mut self, spread: bool) -> Self {
+        self.spread = spread;
         self
     }
 
@@ -374,7 +385,16 @@ pub fn decide_clusters_with(
 ) -> ClusterDecision {
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
-    let slow = slow_nodes(candidates);
+    // Spread: one copy on every lending machine, as many as the cap allows.
+    let spread_floor = sorted.len().min(policy.max_members);
+    let spread_policy;
+    let policy = if policy.spread && spread_floor > policy.floor() {
+        spread_policy = Policy { min_members: spread_floor, ..policy.clone() };
+        &spread_policy
+    } else {
+        policy
+    };
+    let slow = if policy.spread { Default::default() } else { slow_nodes(candidates) };
     let fits_once = |m: &&ModelSpec| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some();
 
     let target = match &policy.fixed_model {
@@ -435,6 +455,17 @@ pub fn decide_clusters_with(
         let fresh = pack_preferring_fast(&sorted, false);
         let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
         if fresh.len() > serving_target + start.len() {
+            return ClusterDecision { keep: vec![], start: fresh };
+        }
+        // Spread: a machine came back, the copy grows to take it once the
+        // pool is stable.
+        if policy.spread
+            && fresh.len() == 1
+            && keep.len() == 1
+            && start.is_empty()
+            && current[keep[0]].model_id == fresh[0].model_id
+            && fresh[0].members.len() > current[keep[0]].members.len()
+        {
             return ClusterDecision { keep: vec![], start: fresh };
         }
         // Same number of copies, but the current layout runs layers on a
@@ -1156,6 +1187,35 @@ mod qwen38_slack {
         assert_eq!(p.members.len(), 2);
         assert!(!p.contains("pc"));
         assert!(p.members.iter().all(|m| m.share_bytes * 100 <= 37_580_963_840 * 85));
+    }
+
+    /// Spread (operator, 2026-11-26): IQ3_XXS on all three machines, the
+    /// PC on its GPU only, each Mac with slack. Without the PC it still
+    /// serves on the two Macs; once the PC is back and the pool stable, the
+    /// copy grows to take it again (negative control: not before).
+    #[test]
+    fn spread_uses_every_machine_and_shrinks_without_one() {
+        let c = Catalog::builtin();
+        let id = "qwen3.8-flash-next-iq3xxs";
+        let mut pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        pol.spread = true;
+        let all = pool(85, false, id);
+        let p = decide_clusters(&c, &all, &[], true, &pol).start.remove(0);
+        eprintln!("spread: {:?}", p);
+        assert_eq!(p.members.len(), 3);
+        assert!(p.members.iter().all(|m| m.ram_bytes == 0));
+        assert!(p.members.iter().all(|m| m.node_id == "pc" || m.share_bytes * 100 <= 37_580_963_840 * 85));
+        let two: Vec<Candidate> = all.iter().filter(|c| c.node_id != "pc").cloned().collect();
+        let small = decide_clusters(&c, &two, &[], true, &pol).start.remove(0);
+        assert_eq!(small.members.len(), 2, "without the PC it serves on the Macs");
+        assert!(decide_clusters(&c, &all, &[&small], false, &pol).start.is_empty(), "not before the pool is stable");
+        let grown = decide_clusters(&c, &all, &[&small], true, &pol);
+        assert!(grown.keep.is_empty() && grown.start[0].members.len() == 3, "then it grows");
+        // A slow link does not keep a machine out when spreading.
+        let mut slow = all.clone();
+        slow[1].link = Some(LinkQuality { path: "direct".into(), rtt_ms: 5, ms_per_wait: 1.0 });
+        slow[2].link = Some(LinkQuality { path: "direct".into(), rtt_ms: 5, ms_per_wait: 80.0 });
+        assert_eq!(decide_clusters(&c, &slow, &[], true, &pol).start[0].members.len(), 3);
     }
 
     /// The operator's three machines, 2026-11-26: with the n-gram table
