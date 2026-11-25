@@ -37,6 +37,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
+/// Nodes listed one by one in the public feed; the rest only count.
+pub const PUBLIC_NODES: usize = 50;
+
 /// Samples kept for the dashboard chart; one per head report.
 const HISTORY_LEN: usize = 120;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -493,7 +496,10 @@ pub struct PoolStats {
     pub nodes_lending: usize,
     pub lent_bytes: u64,
     pub members: usize,
+    /// The first [`PUBLIC_NODES`] nodes: cluster members, then by budget.
     pub nodes: Vec<NodeInfo>,
+    /// All nodes connected, of which `nodes` is the head of the list.
+    pub nodes_total: usize,
     pub traffic: TrafficInfo,
     /// One entry per cluster, strongest model first.
     pub clusters: Vec<ClusterInfo>,
@@ -1301,23 +1307,104 @@ impl PoolHub {
         })
     }
 
+    /// What `/metrics` shows (POOL38). `queue_length` is the front door's.
+    pub fn metrics(&self, queue_length: usize) -> crate::metrics::Snapshot {
+        let now = Instant::now();
+        let inner = self.inner.lock().unwrap();
+        let candidates = self.adoption_candidates_all(&inner);
+        let clusters = inner
+            .clusters
+            .iter()
+            .map(|g| crate::metrics::ClusterMetrics {
+                generation: g.id,
+                model: g.model.id.clone(),
+                state: if g.draining {
+                    "draining"
+                } else if g.serving {
+                    "serving"
+                } else {
+                    "forming"
+                },
+                members: g.plan.members.len(),
+                slots: g.model.parallel.max(1),
+                active: inner.active.get(&g.id).copied().unwrap_or(0),
+                tokens_per_second: g.stats.as_ref().map_or(0.0, |s| s.predicted_tps),
+                estimated_tps: placement::estimated_tps(&g.plan, &candidates),
+                links: g
+                    .stats
+                    .as_ref()
+                    .map(|s| {
+                        s.links
+                            .iter()
+                            .map(|l| {
+                                let per = if l.waits > 0 { l.wait_ms as f64 / l.waits as f64 } else { 0.0 };
+                                (short(&l.node_id).to_string(), l.path.clone(), per, l.rtt_ms)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let t = &inner.traffic;
+        crate::metrics::Snapshot {
+            queue_length,
+            front_in_flight: inner.front_in_flight,
+            nodes_online: inner.nodes.values().filter(|n| n.away_since.is_none()).count(),
+            nodes_lending: inner.nodes.values().filter(|n| n.lending).count(),
+            nodes_away: inner.nodes.values().filter(|n| n.away_since.is_some()).count(),
+            nodes_benched: inner.benched_until.values().filter(|t| **t > now).count(),
+            nodes_memory_paused: inner.nodes.values().filter(|n| n.paused == Some(hyverk_pool::protocol::PAUSE_MEMORY)).count(),
+            clusters,
+            requests_total: t.requests_total,
+            tokens_total: t.tokens_total,
+            prompt_tokens_total: t.prompt_tokens_total,
+            relay_bytes_total: self.relay_bytes.load(Ordering::Relaxed),
+            replans_total: self.replans.load(Ordering::Relaxed),
+            tokens_per_second: t.tokens_per_sec,
+        }
+    }
+
+    /// Every node as placement reads it, links included (metrics).
+    fn adoption_candidates_all(&self, inner: &Inner) -> Vec<Candidate> {
+        inner
+            .nodes
+            .values()
+            .map(|n| Candidate {
+                node_id: n.hello.node_id.clone(),
+                budget_bytes: n.lent_bytes(),
+                accel_bytes: n.budget_bytes,
+                link: inner.links.get(&n.hello.node_id).map(|(_, q)| q.clone()),
+                ..Candidate::default()
+            })
+            .collect()
+    }
+
     pub fn stats(&self) -> PoolStats {
         let now = Instant::now();
         let inner = self.inner.lock().unwrap();
         let g = primary(&inner.clusters);
         let t = &inner.traffic;
+        // One pass over the clusters, not one per node (audit ESC-5).
+        let index: HashMap<&str, (&Generation, usize)> = inner
+            .clusters
+            .iter()
+            .flat_map(|g| g.plan.members.iter().enumerate().map(move |(i, m)| (m.node_id.as_str(), (g, i))))
+            .collect();
         let mut nodes: Vec<NodeInfo> = inner
             .nodes
             .values()
             .map(|n| {
                 let id = &n.hello.node_id;
-                let member = inner
-                    .clusters
-                    .iter()
-                    .find_map(|g| g.plan.members.iter().position(|m| &m.node_id == id).map(|i| (g, i)));
+                let member = index.get(id.as_str()).copied();
                 NodeInfo {
                     id: short(id).to_string(),
-                    name: n.hello.name.clone(),
+                    // A stranger's name is often its host name: the public
+                    // feed shows an alias instead (ESC-5).
+                    name: if self.is_trusted(id) && self.cfg.trusted.is_some() {
+                        n.hello.name.clone()
+                    } else {
+                        format!("node-{}", &short(id)[..6.min(short(id).len())])
+                    },
                     os: n.hello.os.clone(),
                     accelerator: accelerator_label(&n.hello.host.accelerator),
                     ram_bytes: n.hello.host.total_ram_bytes,
@@ -1353,6 +1440,10 @@ impl PoolHub {
                 .then(b.role.cmp(&a.role))
                 .then(b.budget_bytes.cmp(&a.budget_bytes))
         });
+        // The feed goes to every viewer every 2 s: members first, then the
+        // largest lenders, and aggregates for the rest (ESC-5).
+        let nodes_total = nodes.len();
+        nodes.truncate(PUBLIC_NODES);
         let clusters: Vec<ClusterInfo> = inner
             .clusters
             .iter()
@@ -1396,6 +1487,7 @@ impl PoolHub {
             lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
             members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes,
+            nodes_total,
             traffic: TrafficInfo {
                 requests_active: clusters.iter().map(|c| c.requests_active).sum(),
                 requests_per_min: t.requests_per_min,
@@ -3017,6 +3109,47 @@ mod tests {
         assert_eq!(hub.ledger.node(&h.id()).tokens_served, 0, "served before the restart");
         hub.on_message(&h.id(), stats(5040));
         assert_eq!(hub.ledger.node(&h.id()).tokens_served, 40, "what it serves now counts");
+    }
+
+    /// POOL38: /metrics carries slots, live counts, speed and links per
+    /// cluster, and nodes by state.
+    #[test]
+    fn metrics_follow_the_pool() {
+        let hub = hub_with(pair_cfg());
+        let (head, worker, gen) = serving_pair(&hub);
+        let _slot = hub.reserve_front_slot().unwrap();
+        let link = hyverk_pool::protocol::LinkStats { node_id: worker.id(), path: "relay".into(), rtt_ms: 30, waits: 100, wait_ms: 4000 };
+        hub.on_message(&head.id(), ToCoordinator::Stats(HeadStats { generation: gen, predicted_tps: 6.5, links: vec![link], ..Default::default() }));
+        let text = crate::metrics::render(&hub.metrics(2));
+        for line in [
+            "hyverk_queue_length 2".to_string(),
+            "hyverk_front_in_flight 1".to_string(),
+            "hyverk_nodes{state=\"online\"} 2".to_string(),
+            format!("hyverk_cluster_active{{generation=\"{gen}\"}} 1"),
+            format!("hyverk_cluster_tokens_per_second{{generation=\"{gen}\"}} 6.5"),
+            format!("hyverk_link_ms_per_wait{{generation=\"{gen}\",worker=\"{}\",path=\"relay\"}} 40.000", short(&worker.id())),
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line:?}");
+        }
+    }
+
+    /// ESC-5: the public feed lists at most PUBLIC_NODES nodes, members
+    /// first, counts the rest, and shows strangers by alias. Negative
+    /// control: a trusted node keeps its name.
+    #[test]
+    fn the_public_feed_is_capped_and_hides_strangers_names() {
+        let a = NodeKey::generate();
+        let trusted: std::collections::HashSet<String> = [a.node_id()].into_iter().collect();
+        let hub = hub_with(PoolConfig { trusted: Some(trusted), max_nodes_per_ip: 1000, ..pair_cfg() });
+        let (tx, _rx) = unbounded_channel();
+        hub.admit("n", hello(&a, "n", "studio-mac", 23), None, tx).unwrap();
+        let others: Vec<FakeNode> = (0..PUBLIC_NODES + 5).map(|i| join(&hub, &format!("jdoe-laptop-{i}"), 1)).collect();
+        let st = hub.stats();
+        assert_eq!(st.nodes.len(), PUBLIC_NODES);
+        assert_eq!(st.nodes_total, PUBLIC_NODES + 6);
+        assert!(st.nodes.iter().any(|n| n.name == "studio-mac"));
+        assert!(st.nodes.iter().all(|n| !n.name.starts_with("jdoe")), "no stranger's host name is published");
+        drop(others);
     }
 
     /// ESC-6: route() follows the live count, not the head's 5 s old report.

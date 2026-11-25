@@ -34,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
+use hyverk_pool::identity;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -483,6 +484,7 @@ pub async fn wait_turn<'q>(
 }
 
 fn openai_error(code: StatusCode, kind: &str, message: &str, retry_after: Option<u64>) -> Response {
+    crate::metrics::count_rejection(kind);
     let mut r = (code, Json(serde_json::json!({ "error": { "message": message, "type": kind } }))).into_response();
     if let Some(s) = retry_after {
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
@@ -571,17 +573,26 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Body) -> 
         }
     };
     let holder = holder.to_string();
+    // One id per request, in every log line about it and in the header the
+    // head and the client get back (POOL38). Never the prompt or answer.
+    let rid = identity::random_nonce()[..16].to_string();
+    info!(rid, holder, stream, bytes = body.len(), "Front door request accepted");
     if stream {
         // Accepted: the answer starts now, so the wait in the queue and for
         // the first token is not silence to the proxies on the way.
-        return with_keepalive(answer(s, holder, ticket, body, stream), KEEPALIVE_EVERY);
+        let mut r = with_keepalive(answer(s, holder, rid.clone(), ticket, body, stream), KEEPALIVE_EVERY);
+        r.headers_mut().insert("x-request-id", HeaderValue::from_str(&rid).expect("hex"));
+        return r;
     }
-    answer(s, holder, ticket, body, stream).await
+    let mut r = answer(s, holder, rid.clone(), ticket, body, stream).await;
+    r.headers_mut().insert("x-request-id", HeaderValue::from_str(&rid).expect("hex"));
+    r
 }
 
 /// Take an accepted request through the queue to a cluster.
-async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Bytes, stream: bool) -> Response {
+async fn answer(s: AppState, holder: String, rid: String, ticket: Ticket<'static>, body: Bytes, stream: bool) -> Response {
     let holder = holder.as_str();
+    let rid = rid.as_str();
     let accepted = Instant::now();
     let deadline = accepted + MAX_WAIT;
     let mut last_error = String::new();
@@ -594,21 +605,21 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
             tokio::time::sleep(pause).await;
         }
         let Some((slot, running)) = wait_turn(&s.hub, &QUEUE, &ticket, deadline).await else {
-            warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: no slot in time");
+            warn!(rid, holder, waited_s = accepted.elapsed().as_secs(), "Front door: no slot in time");
             return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_timeout", "the pool had no free slot in time", Some(30));
         };
         let generation = slot.generation;
         let Some(budget) = first_byte_budget(stream, accepted.elapsed()) else {
-            warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: request used up its total time");
+            warn!(rid, holder, waited_s = accepted.elapsed().as_secs(), "Front door: request used up its total time");
             return openai_error(StatusCode::GATEWAY_TIMEOUT, "pool_timeout", "the pool did not answer in time", Some(30));
         };
-        match forward(&s, slot, running, holder, body.clone(), budget).await {
+        match forward(&s, slot, running, holder, rid, body.clone(), budget).await {
             Ok(resp) => {
-                info!(holder, generation, attempt, queued_ms = accepted.elapsed().as_millis() as u64, "Front door request dispatched");
+                info!(rid, holder, generation, attempt, queued_ms = accepted.elapsed().as_millis() as u64, "Front door request dispatched");
                 return resp;
             }
             Err(e) => {
-                warn!(holder, generation, attempt, error = %e, "Front door: cluster failed before answering; retrying");
+                warn!(rid, holder, generation, attempt, error = %e, "Front door: cluster failed before answering; retrying");
                 last_error = e;
                 QUEUE.rejoin_first(&ticket);
             }
@@ -626,6 +637,7 @@ async fn forward(
     slot: FrontSlot,
     running: Running<'static>,
     holder: &str,
+    rid: &str,
     body: Bytes,
     first_byte: Duration,
 ) -> Result<Response, String> {
@@ -644,6 +656,7 @@ async fn forward(
     let req = hyper::Request::post("/v1/chat/completions")
         .header("host", "head")
         .header("content-type", "application/json")
+        .header("x-request-id", rid)
         .body(Full::new(body))
         .map_err(|e| e.to_string())?;
     let resp = tokio::time::timeout(first_byte, sender.send_request(req))
@@ -667,7 +680,15 @@ async fn forward(
     // the client hangs up, axum drops it, the link closes and the head
     // cancels the generation.
     let meter = Arc::new(Mutex::new(UsageMeter::default()));
-    let spend = Spend { hub: s.hub.clone(), holder: holder.to_string(), meter: meter.clone() };
+    let spend = Spend {
+        hub: s.hub.clone(),
+        holder: holder.to_string(),
+        rid: rid.to_string(),
+        generation: slot.generation,
+        status: status.as_u16(),
+        started: Instant::now(),
+        meter: meter.clone(),
+    };
     let keep = (slot, running, guard, conn, sender, spend);
     let upstream = resp.into_body().into_data_stream().inspect(move |c| {
         if let Ok(c) = c {
@@ -721,6 +742,10 @@ where
 struct Spend {
     hub: Arc<PoolHub>,
     holder: String,
+    rid: String,
+    generation: u64,
+    status: u16,
+    started: Instant,
     meter: Arc<Mutex<UsageMeter>>,
 }
 
@@ -728,6 +753,17 @@ impl Drop for Spend {
     fn drop(&mut self) {
         let (prompt, completion) = self.meter.lock().unwrap().tokens();
         self.hub.ledger.spend(&self.holder, prompt, completion, crate::hub::unix_now());
+        // One line per request with everything an operator needs (POOL38).
+        info!(
+            rid = %self.rid,
+            holder = %self.holder,
+            generation = self.generation,
+            status = self.status,
+            prompt_tokens = prompt,
+            completion_tokens = completion,
+            answer_ms = self.started.elapsed().as_millis() as u64,
+            "Front door request done"
+        );
     }
 }
 

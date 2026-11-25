@@ -208,9 +208,27 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "power": *rt.power.borrow(),
         "memory_pressure": *rt.pressure.borrow(),
         "engine": view,
+        // As head: each worker's RPC link, path and round trip (POOL38).
+        "links": links_view(rt.head_ctx().as_deref()),
         "pool": rt.pool_status().await,
         "disk": super::models::disk_report(&rt.state_dir.models()),
     }))
+}
+
+/// The head's RPC links for `/status`: path, round trip and wait per
+/// round trip of each worker. Empty when this node is not a head.
+fn links_view(ctx: Option<&super::head::HeadCtx>) -> Vec<serde_json::Value> {
+    ctx.map(|c| {
+        c.links
+            .iter()
+            .map(|(id, m)| {
+                let s = m.snapshot(id);
+                let per = if s.waits > 0 { s.wait_ms as f64 / s.waits as f64 } else { 0.0 };
+                serde_json::json!({ "node_id": s.node_id, "path": s.path, "rtt_ms": s.rtt_ms, "ms_per_wait": per })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Stop engines and exit. The tray app calls this before quitting, since

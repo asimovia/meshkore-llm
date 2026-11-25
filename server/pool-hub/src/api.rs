@@ -69,6 +69,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/models", get(crate::front::models))
         .route("/pool/v1/credits", get(crate::front::credits))
         .route("/pool/v1/status", get(status))
+        .route("/metrics", get(metrics))
         .route("/pool/v1/stats", get(stats))
         .route("/pool/v1/events", get(events))
         .route("/pool/v1/try", post(crate::demo::try_it))
@@ -111,6 +112,16 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let mut resp = Json(s.hub.status()).into_response();
     cors(&headers, &mut resp);
     resp
+}
+
+async fn metrics(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+    let token = TOKEN.get_or_init(|| std::env::var("HYVERK_METRICS_TOKEN").ok());
+    if !crate::metrics::allowed(token.as_deref(), &headers) {
+        return error(StatusCode::UNAUTHORIZED, "metrics need the scrape token");
+    }
+    let text = crate::metrics::render(&s.hub.metrics(crate::front::QUEUE.len()));
+    ([("content-type", "text/plain; version=0.0.4"), ("cache-control", "no-store")], text).into_response()
 }
 
 async fn stats(State(s): State<AppState>, headers: HeaderMap) -> Response {

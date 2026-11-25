@@ -13,6 +13,7 @@ pub mod credits;
 pub mod demo;
 pub mod front;
 pub mod hub;
+pub mod metrics;
 pub mod relay;
 pub mod site;
 
