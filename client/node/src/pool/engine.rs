@@ -29,16 +29,35 @@ pub struct Binaries {
     pub rpc: PathBuf,
 }
 
+/// Beside the engines of a packaged build: `<sha256>  <file name>` per
+/// line, written by the packaging scripts after signing (POOL33).
+pub const PINS_FILE: &str = "SHA256SUMS";
+/// Written by the packaging scripts beside the engines: its presence marks
+/// a packaged build.
+const VERSION_FILE: &str = "VERSION";
+
 impl Binaries {
     /// Look in `dir` when given, otherwise in the folders an installer puts
     /// the engines in (see [`bundled_dirs`]), then on PATH. The RPC server
     /// is called `ggml-rpc-server` in current llama.cpp and `rpc-server` in
     /// older builds.
+    ///
+    /// A packaged build (its bundled engines folder carries `VERSION`) runs
+    /// only the engines it shipped, never one found on PATH, and only when
+    /// their SHA-256 match the pins packaged beside them (POOL33, SEC-3). A
+    /// build from source may use PATH; pins found beside its engines are
+    /// still checked.
     pub fn locate(dir: Option<&Path>) -> Result<Self, String> {
+        let packaged = dir.is_none() && bundled_dirs().iter().any(|d| d.join(VERSION_FILE).is_file());
+        Self::locate_in(dir, &bundled_dirs(), packaged)
+    }
+
+    fn locate_in(dir: Option<&Path>, bundled: &[PathBuf], packaged: bool) -> Result<Self, String> {
         let dirs: Vec<PathBuf> = match dir {
             Some(d) => vec![d.to_path_buf()],
-            None => bundled_dirs(),
+            None => bundled.to_vec(),
         };
+        let use_path = !packaged;
         let find = |names: &[&str]| -> Option<PathBuf> {
             for name in names {
                 let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
@@ -48,7 +67,7 @@ impl Binaries {
                         return Some(p);
                     }
                 }
-                if let Some(paths) = std::env::var_os("PATH") {
+                if let Some(paths) = std::env::var_os("PATH").filter(|_| use_path) {
                     for d in std::env::split_paths(&paths) {
                         let p = d.join(&exe);
                         if p.is_file() {
@@ -62,7 +81,51 @@ impl Binaries {
         let server = find(&["llama-server"]).ok_or("llama-server not found (set node.pool.engine_dir)")?;
         let rpc = find(&["ggml-rpc-server", "rpc-server"])
             .ok_or("ggml-rpc-server not found; build llama.cpp with -DGGML_RPC=ON")?;
+        for exe in [&server, &rpc] {
+            check_pin(exe, packaged)?;
+        }
         Ok(Self { server, rpc })
+    }
+}
+
+/// `exe` matches the pin beside it. Required in a packaged build; from
+/// source, checked only when a pins file is there.
+fn check_pin(exe: &Path, required: bool) -> Result<(), String> {
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let pins = match std::fs::read_to_string(dir.join(PINS_FILE)) {
+        Ok(t) => t,
+        Err(_) if !required => return Ok(()),
+        Err(_) => return Err(format!("{PINS_FILE} missing beside the engines; reinstall the app")),
+    };
+    let pinned = pins.lines().find_map(|l| {
+        let (hash, file) = l.trim().split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
+    });
+    let Some(pinned) = pinned else {
+        return Err(format!("{name} has no pin in {PINS_FILE}; reinstall the app"));
+    };
+    use sha2::Digest;
+    let bytes = std::fs::read(exe).map_err(|e| format!("{name}: {e}"))?;
+    let actual = hex::encode(sha2::Sha256::digest(&bytes));
+    if actual != pinned {
+        warn!(engine = name, "Engine does not match its pin; refusing to run it");
+        return Err(format!("{name} does not match the build this app shipped; reinstall the app"));
+    }
+    Ok(())
+}
+
+/// Engine logs past this size are moved to `<log>.1` before the next start
+/// (SEC-3): they were opened in append mode and grew for the life of the
+/// install.
+pub const LOG_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Keep one previous log of at most [`LOG_MAX_BYTES`] and start a new one.
+pub fn rotate_log(path: &Path, max: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+        let old = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path, &old);
     }
 }
 
@@ -234,6 +297,7 @@ impl Engine {
         env: &[(&str, &std::ffi::OsStr)],
         log_path: &Path,
     ) -> std::io::Result<Self> {
+        rotate_log(log_path, LOG_MAX_BYTES);
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
         let log_err = log.try_clone()?;
         let mut cmd = Command::new(program);
@@ -431,6 +495,71 @@ pub async fn wait_healthy(engine: &Engine, base_url: &str, timeout: Duration) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn engines(dir: &Path, pins: Option<&str>) {
+        std::fs::create_dir_all(dir).unwrap();
+        for n in ["llama-server", "ggml-rpc-server"] {
+            let exe = if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
+            std::fs::write(dir.join(exe), format!("{n} build")).unwrap();
+        }
+        if let Some(p) = pins {
+            std::fs::write(dir.join(PINS_FILE), p).unwrap();
+        }
+    }
+
+    fn pins_for(dir: &Path) -> String {
+        use sha2::Digest;
+        ["llama-server", "ggml-rpc-server"]
+            .iter()
+            .map(|n| {
+                let exe = if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
+                format!("{}  {exe}\n", hex::encode(sha2::Sha256::digest(std::fs::read(dir.join(&exe)).unwrap())))
+            })
+            .collect()
+    }
+
+    /// POOL33: a packaged build runs its engines only when they match the
+    /// pins shipped beside them, and never looks on PATH. Negative
+    /// controls: a tampered engine and a missing pins file are refused; a
+    /// build from source without pins still runs.
+    #[test]
+    fn packaged_engines_must_match_their_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let bundled = root.path().join("engines");
+        engines(&bundled, None);
+        let pins = pins_for(&bundled);
+        std::fs::write(bundled.join(PINS_FILE), &pins).unwrap();
+        let dirs = vec![bundled.clone()];
+        assert!(Binaries::locate_in(None, &dirs, true).is_ok());
+
+        let exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+        std::fs::write(bundled.join(exe), "tampered").unwrap();
+        let e = Binaries::locate_in(None, &dirs, true).unwrap_err();
+        assert!(e.contains("does not match"), "{e}");
+
+        let fresh = root.path().join("fresh");
+        engines(&fresh, None);
+        let e = Binaries::locate_in(None, &[fresh.clone()], true).unwrap_err();
+        assert!(e.contains(PINS_FILE), "{e}");
+        assert!(Binaries::locate_in(Some(&fresh), &[], false).is_ok(), "from source, no pins: runs");
+        let empty = root.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        // Packaged and nothing bundled: PATH is not searched.
+        assert!(Binaries::locate_in(None, &[empty], true).is_err());
+    }
+
+    /// SEC-3: an engine log past its cap moves aside; a small one stays.
+    #[test]
+    fn engine_logs_rotate() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("engine-head.log");
+        std::fs::write(&log, vec![b'x'; 100]).unwrap();
+        rotate_log(&log, 1000);
+        assert!(log.exists() && !dir.path().join("engine-head.log.1").exists(), "under the cap");
+        rotate_log(&log, 50);
+        assert!(!log.exists());
+        assert_eq!(std::fs::metadata(dir.path().join("engine-head.log.1")).unwrap().len(), 100);
+    }
 
     fn head(peers: usize) -> HeadSpec {
         HeadSpec {

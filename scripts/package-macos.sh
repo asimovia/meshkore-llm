@@ -109,6 +109,10 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   done
 fi
 
+# Pins of the engines as shipped (signed): a packaged node runs them only
+# when they match, and never an engine found on PATH (POOL33).
+(cd "$ENGINES" && shasum -a 256 llama-server ggml-rpc-server > SHA256SUMS)
+
 echo "==> MeshKore LLM.app"
 cd "$TRAY"
 npm ci --no-audit --no-fund

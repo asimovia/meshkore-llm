@@ -63,6 +63,13 @@ if ($env:TAURI_WINDOWS_SIGN_COMMAND) {
   }
 }
 
+# Pins of the engines as shipped (signed): a packaged node runs them only
+# when they match, and never an engine found on PATH (POOL33).
+$Pins = foreach ($n in @("llama-server.exe", "ggml-rpc-server.exe")) {
+  "$((Get-FileHash -Algorithm SHA256 (Join-Path $Engines $n)).Hash.ToLower())  $n"
+}
+Set-Content (Join-Path $Engines "SHA256SUMS") $Pins
+
 Write-Host "==> installers"
 Push-Location $Tray
 try {

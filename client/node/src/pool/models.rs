@@ -51,6 +51,39 @@ struct VerifiedEntry {
     size: u64,
     mtime: u64,
     sha256: String,
+    /// When the bytes were last hashed (Unix seconds). A copy that keeps
+    /// its size and mtime can still rot on disk: it is hashed again once
+    /// this is older than [`REVERIFY_AFTER`] (audit SEC-3). 0 in entries
+    /// from older nodes, which are hashed again on first use.
+    #[serde(default)]
+    checked_at: u64,
+}
+
+/// How long a verified model file is trusted on size and mtime alone.
+/// `HYVERK_MODEL_REVERIFY_DAYS` overrides the 7 days.
+pub const REVERIFY_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+
+fn reverify_after() -> u64 {
+    std::env::var("HYVERK_MODEL_REVERIFY_DAYS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(REVERIFY_AFTER.as_secs(), |d| d * 86_400)
+}
+
+/// Whether `entry` still vouches for a file of that size, mtime and hash
+/// at `now`.
+fn still_trusted(entry: Option<&VerifiedEntry>, wanted: &VerifiedEntry, now: u64, max_age: u64) -> bool {
+    entry.is_some_and(|e| {
+        e.size == wanted.size
+            && e.mtime == wanted.mtime
+            && e.sha256 == wanted.sha256
+            && e.checked_at > 0
+            && now.saturating_sub(e.checked_at) < max_age
+    })
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 pub struct ModelStore {
@@ -179,8 +212,9 @@ impl ModelStore {
         let meta = std::fs::metadata(&path)?;
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let key = path.to_string_lossy().to_string();
-        let wanted = VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() };
-        if self.verified.lock().unwrap().get(&key) == Some(&wanted) {
+        let now = unix_secs();
+        let wanted = VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone(), checked_at: now };
+        if still_trusted(self.verified.lock().unwrap().get(&key), &wanted, now, reverify_after()) {
             return Ok(Some(path));
         }
 
@@ -248,7 +282,7 @@ impl ModelStore {
             let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             self.remember(
                 final_path.to_string_lossy().to_string(),
-                VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone() },
+                VerifiedEntry { size: meta.len(), mtime, sha256: file.sha256.clone(), checked_at: unix_secs() },
             );
             info!(file = %file.name, source = %source_label(url), %url, "Model file downloaded and verified");
             return Ok(final_path);
@@ -608,6 +642,45 @@ mod tests {
         // Second call finds the verified file without the network.
         let offline = spec(&body, vec![]);
         assert_eq!(store.ensure(&offline, |_, _| {}).await.unwrap(), path);
+    }
+
+    /// SEC-3: a verified copy is trusted on size and mtime only for a
+    /// while; past it, or from an older node's entry, it is hashed again.
+    /// Negative controls: a fresh entry is trusted, a changed size is not.
+    #[test]
+    fn a_verified_file_is_hashed_again_after_a_while() {
+        let now = 10 * 86_400 * 1000;
+        let e = |checked_at: u64, size: u64| VerifiedEntry { size, mtime: 5, sha256: "ab".into(), checked_at };
+        let wanted = e(now, 100);
+        let week = REVERIFY_AFTER.as_secs();
+        assert!(still_trusted(Some(&e(now - 60, 100)), &wanted, now, week));
+        assert!(!still_trusted(Some(&e(now - week, 100)), &wanted, now, week), "a week old");
+        assert!(!still_trusted(Some(&e(0, 100)), &wanted, now, week), "an older node's entry");
+        assert!(!still_trusted(Some(&e(now, 99)), &wanted, now, week));
+        assert!(!still_trusted(None, &wanted, now, week));
+    }
+
+    /// SEC-3 end to end: bytes that rot on disk under the same size and
+    /// mtime are caught at the next re-verify instead of loading as weights.
+    #[tokio::test]
+    async fn a_file_that_rots_on_disk_is_caught_at_reverify() {
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i % 7) as u8).collect();
+        let url = serve(Arc::new(body.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let model = spec(&body, vec![url]);
+        let path = store.ensure(&model, |_, _| {}).await.unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut bad = body.clone();
+        bad[500] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        let offline = spec(&body, vec![]);
+        assert!(store.ensure(&offline, |_, _| {}).await.is_ok(), "still trusted on size and mtime");
+        for e in store.verified.lock().unwrap().values_mut() {
+            e.checked_at = 1;
+        }
+        assert!(store.ensure(&offline, |_, _| {}).await.is_err(), "re-verify finds the rot and refuses it");
     }
 
     #[tokio::test]
