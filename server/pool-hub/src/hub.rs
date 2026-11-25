@@ -85,6 +85,10 @@ pub struct PoolConfig {
     /// mixes them with other nodes. `None` trusts every node (tests, a
     /// fully open pool).
     pub trusted: Option<std::collections::HashSet<String>>,
+    /// After a restart, how long the hub waits for every member of a live
+    /// cluster to report it before giving up on adopting it (INT-2 phase 3).
+    /// Its members stay out of placement meanwhile.
+    pub adopt_window: Duration,
 }
 
 /// `trusted-nodes.txt`: `<label> <node id hex>` per line.
@@ -116,6 +120,7 @@ impl Default for PoolConfig {
             reconnect_grace: Duration::ZERO,
             hung_after: Duration::from_secs(120),
             trusted: None,
+            adopt_window: Duration::from_secs(45),
         }
     }
 }
@@ -148,6 +153,7 @@ impl PoolConfig {
             reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(90)),
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
             trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
+            adopt_window: secs("HYVERK_POOL_ADOPT_SECS", base.adopt_window),
         }
     }
 }
@@ -298,6 +304,17 @@ struct Inner {
     relay_guests: HashMap<String, Instant>,
     /// Front-door requests running, per generation (POOL29).
     front_active: HashMap<u64, u32>,
+    /// The first generation id of this hub's life: anything below was
+    /// handed out by an earlier hub and may be adopted (INT-2 phase 3).
+    first_generation: u64,
+    /// Clusters from an earlier hub whose members are reporting back.
+    adopting: HashMap<u64, Adoption>,
+}
+
+/// A live cluster from before a restart, as its members report it.
+struct Adoption {
+    since: Instant,
+    reports: HashMap<String, hyverk_pool::protocol::Running>,
 }
 
 struct Bucket {
@@ -510,6 +527,8 @@ impl PoolHub {
             inner: Mutex::new(Inner {
                 nodes: HashMap::new(),
                 next_generation: first_generation(unix_now()),
+                first_generation: first_generation(unix_now()),
+                adopting: HashMap::new(),
                 next_session: 1,
                 clusters: Vec::new(),
                 pool_changed_at: now,
@@ -577,6 +596,7 @@ impl PoolHub {
         let session = inner.next_session;
         inner.next_session += 1;
         let node_id = hello.node_id.clone();
+        let running = hello.running.clone();
         let entry = NodeEntry {
             lending: hello.lending,
             budget_bytes: hello.budget_bytes,
@@ -601,6 +621,9 @@ impl PoolHub {
             // the hub routes to an engine that is not there. A node that
             // kept its engine keeps it on the same assignment.
             resend_assignment(&mut inner, &node_id);
+        }
+        if let Some(r) = running {
+            self.report_running(&mut inner, &node_id, r, now);
         }
         let n = &inner.nodes[&node_id];
         info!(
@@ -760,6 +783,14 @@ impl PoolHub {
         for id in gone {
             inner.nodes.remove(&id);
             info!(node = %short(&id), "Pool node left; it did not come back in time");
+            inner.pool_changed_at = now;
+        }
+        let window = self.cfg.adopt_window;
+        let expired: Vec<u64> =
+            inner.adopting.iter().filter(|(_, a)| now.duration_since(a.since) >= window).map(|(g, _)| *g).collect();
+        for generation in expired {
+            warn!(generation, "Not every member of a live cluster came back; reforming it");
+            abandon_adoption(&mut inner, generation);
             inner.pool_changed_at = now;
         }
         let before = inner.benched_until.len();
@@ -1203,6 +1234,107 @@ impl PoolHub {
         true
     }
 
+    /// A node reports the engine it still runs from a cluster of an earlier
+    /// hub (INT-2 phase 3). Once every member named by the head has
+    /// reported, the cluster is adopted as it runs, if the reports agree;
+    /// otherwise every reporter is released and placement starts afresh.
+    fn report_running(&self, inner: &mut Inner, node_id: &str, r: hyverk_pool::protocol::Running, now: Instant) {
+        let generation = r.assignment.generation;
+        // Ids of this hub's own life that are not running were released
+        // here; an engine that still holds one missed its release.
+        let known = inner.clusters.iter().any(|g| g.id == generation);
+        let member = inner.clusters.iter().any(|g| g.plan.contains(node_id));
+        if known || member {
+            return;
+        }
+        if generation >= inner.first_generation {
+            if let Some(n) = inner.nodes.get(node_id) {
+                let _ = n.tx.send(ToNode::Release { generation });
+            }
+            return;
+        }
+        // A node reports one engine at a time: drop it from any other.
+        let elsewhere: Vec<u64> = inner
+            .adopting
+            .iter()
+            .filter(|(g, a)| **g != generation && a.reports.contains_key(node_id))
+            .map(|(g, _)| *g)
+            .collect();
+        for g in elsewhere {
+            abandon_adoption(inner, g);
+        }
+        inner
+            .adopting
+            .entry(generation)
+            .or_insert_with(|| Adoption { since: now, reports: HashMap::new() })
+            .reports
+            .insert(node_id.to_string(), r);
+        let a = &inner.adopting[&generation];
+        let Some(plan) = adoptable(a, &self.catalog) else { return };
+        let plan = match plan {
+            Ok(p) => p,
+            Err(why) => {
+                warn!(generation, %why, "Members of a live cluster disagree; reforming it");
+                abandon_adoption(inner, generation);
+                return;
+            }
+        };
+        let trusted: Vec<bool> = plan.members.iter().map(|m| self.is_trusted(&m.node_id)).collect();
+        let fits = plan.members.iter().all(|m| {
+            inner.nodes.get(&m.node_id).is_some_and(|n| {
+                n.lending
+                    && n.hello.host.accelerator != Accelerator::None
+                    && !inner.benched_until.get(&m.node_id).is_some_and(|t| *t > now)
+            })
+        }) && placement::still_feasible(&plan, &self.adoption_candidates(inner, &plan));
+        if trusted.iter().any(|t| *t != trusted[0]) || !fits {
+            warn!(generation, "A live cluster no longer fits its members or mixes trust; reforming it");
+            abandon_adoption(inner, generation);
+            return;
+        }
+        let a = inner.adopting.remove(&generation).expect("checked above");
+        let model = self.catalog.get(&plan.model_id).cloned().expect("checked in adoptable");
+        for (id, r) in &a.reports {
+            if let Some(n) = inner.nodes.get(id) {
+                // The same assignment back: the node keeps its engine and
+                // reports its state.
+                let _ = n.tx.send(ToNode::Assign(r.assignment.clone()));
+            }
+        }
+        info!(generation, model = %model.id, members = plan.members.len(), head = %short(plan.head()), "Adopted a live cluster after a restart");
+        inner.next_generation = inner.next_generation.max(generation + 1);
+        inner.clusters.push(Generation {
+            id: generation,
+            states: plan.members.iter().map(|m| (m.node_id.clone(), EngineState::Ready)).collect(),
+            plan,
+            model,
+            head_sent: true,
+            serving: true,
+            last_progress: now,
+            stats: None,
+            activity: 0,
+            idle_since: None,
+            hub_path_logged: false,
+            draining: false,
+        });
+        inner.clusters.sort_by(|a, b| b.model.rank.cmp(&a.model.rank).then(a.id.cmp(&b.id)));
+        inner.pool_changed_at = now;
+    }
+
+    /// What the members of `plan` lend now, as placement reads it.
+    fn adoption_candidates(&self, inner: &Inner, plan: &Plan) -> Vec<Candidate> {
+        plan.members
+            .iter()
+            .filter_map(|m| inner.nodes.get(&m.node_id))
+            .map(|n| Candidate {
+                node_id: n.hello.node_id.clone(),
+                budget_bytes: n.budget_bytes + n.ram_budget_bytes.unwrap_or(0),
+                accel_bytes: n.budget_bytes,
+                cached_models: n.hello.cached_models.clone(),
+            })
+            .collect()
+    }
+
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
         self.replans.fetch_add(1, Ordering::Relaxed);
         let eligible: Vec<&NodeEntry> = inner
@@ -1210,6 +1342,7 @@ impl PoolHub {
             .values()
             .filter(|n| n.lending && n.hello.host.accelerator != Accelerator::None)
             .filter(|n| !inner.benched_until.get(&n.hello.node_id).is_some_and(|t| *t > now))
+            .filter(|n| !inner.adopting.values().any(|a| a.reports.contains_key(&n.hello.node_id)))
             .collect();
         // RAM shares need a head that numbers two-device workers right, and
         // any lending node may become head: RAM counts only once every one
@@ -1444,6 +1577,67 @@ fn routable(g: &Generation, nodes: &HashMap<String, NodeEntry>) -> bool {
     g.serving
         && !g.draining
         && g.plan.members.iter().all(|m| nodes.get(&m.node_id).is_some_and(|n| n.away_since.is_none()))
+}
+
+/// Give up on adopting `generation`: every member that reported it stops
+/// its engine, and placement may use them again.
+fn abandon_adoption(inner: &mut Inner, generation: u64) {
+    let Some(a) = inner.adopting.remove(&generation) else { return };
+    for id in a.reports.keys() {
+        if let Some(n) = inner.nodes.get(id) {
+            let _ = n.tx.send(ToNode::Release { generation });
+        }
+    }
+}
+
+/// The plan a set of reports describes. `None` while members named by the
+/// head (or the head itself) have not reported yet; `Err` when they
+/// disagree: another model, a member the head does not drive, a share that
+/// is not the head's split, or an engine that is not ready.
+fn adoptable(a: &Adoption, catalog: &Catalog) -> Option<Result<hyverk_pool::placement::Plan, String>> {
+    use hyverk_pool::placement::Member;
+    let (head_id, head) = a.reports.iter().find(|(_, r)| matches!(r.assignment.role, Role::Head { .. }))?;
+    let Role::Head { peers, split_bytes } = &head.assignment.role else { unreachable!() };
+    if !peers.iter().all(|p| a.reports.contains_key(&p.node_id)) {
+        return None;
+    }
+    let check = || -> Result<Plan, String> {
+        let model = &head.assignment.model;
+        if catalog.get(&model.id) != Some(model) {
+            return Err(format!("model {} is not this hub's", model.id));
+        }
+        if a.reports.len() != peers.len() + 1 {
+            return Err("a member reports a cluster its head does not drive".into());
+        }
+        let devices: usize = 1 + peers.iter().map(|p| p.devices.max(1) as usize).sum::<usize>();
+        if split_bytes.len() != devices {
+            return Err("split does not match the head's devices".into());
+        }
+        let mut members = vec![Member { node_id: head_id.clone(), share_bytes: split_bytes[0], ram_bytes: 0 }];
+        let mut at = 1;
+        for p in peers {
+            let r = &a.reports[&p.node_id];
+            if r.assignment.model != *model {
+                return Err("members run different models".into());
+            }
+            let Role::Worker { mem_limit_bytes, ram_bytes, .. } = r.assignment.role else {
+                return Err("two heads".into());
+            };
+            let d = p.devices.max(1) as usize;
+            let parts = &split_bytes[at..at + d];
+            at += d;
+            let want_ram = if d == 2 { parts[1] } else { 0 };
+            if parts.iter().sum::<u64>() != mem_limit_bytes || ram_bytes != want_ram {
+                return Err("a worker's share is not the head's split".into());
+            }
+            members.push(Member { node_id: p.node_id.clone(), share_bytes: mem_limit_bytes, ram_bytes });
+        }
+        if !a.reports.values().all(|r| r.ready) {
+            return Err("an engine is not ready".into());
+        }
+        Ok(Plan { model_id: model.id.clone(), members })
+    };
+    Some(check())
 }
 
 fn release(inner: &mut Inner, g: Generation) {
@@ -2049,6 +2243,135 @@ mod tests {
                 hub.on_message(&h, ToCoordinator::Engine { generation: g, state: EngineState::Ready });
             }
         }
+    }
+
+    /// A serving pair on one hub: each node's key and the assignment its
+    /// engine runs, as it would report them to the next hub.
+    fn pair_cfg() -> PoolConfig {
+        PoolConfig {
+            upgrade_after: Duration::from_secs(3600),
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+            ..PoolConfig::default()
+        }
+    }
+
+    fn live_pair() -> (NodeKey, Assignment, NodeKey, Assignment) {
+        let hub = hub_with(pair_cfg());
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        let gen = hub.status().generation.unwrap();
+        let (xm, ym) = (x.drain(), y.drain());
+        let (mut head, worker, wa) = match in_gen(&xm, gen) {
+            Some(a) => (y, x, a.clone()),
+            None => (x, y, in_gen(&ym, gen).unwrap().clone()),
+        };
+        hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        let ha = in_gen(&head.drain(), gen).unwrap().clone();
+        assert!(matches!(ha.role, Role::Head { .. }));
+        (head.key, ha, worker.key, wa)
+    }
+
+    /// A hub restarted after the one that handed `generation` out.
+    fn restarted_hub(cfg: PoolConfig, generation: u64) -> Arc<PoolHub> {
+        let hub = hub_with(cfg);
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.first_generation = generation + 1;
+            inner.next_generation = generation + 1;
+        }
+        hub
+    }
+
+    fn rejoin(hub: &PoolHub, key: NodeKey, name: &str, running: Option<Assignment>) -> FakeNode {
+        let (tx, rx) = unbounded_channel();
+        let mut h = hello(&key, "nonce-r", name, 23);
+        h.running = running.map(|assignment| hyverk_pool::protocol::Running { assignment, ready: true });
+        let session = hub.admit("nonce-r", h, None, tx).expect("admitted");
+        FakeNode { key, rx, session }
+    }
+
+    fn released(msgs: &[ToNode], gen: u64) -> bool {
+        msgs.iter().any(|m| matches!(m, ToNode::Release { generation } if *generation == gen))
+    }
+
+    /// INT-2 phase 3: after a restart the hub adopts the cluster its members
+    /// still run, as it runs: same generation, same assignment back (the
+    /// nodes keep their engines), serving at once, and new ids above it.
+    #[test]
+    fn a_restarted_hub_adopts_a_live_cluster() {
+        let (hk, ha, wk, wa) = live_pair();
+        let gen = ha.generation;
+        let hub = restarted_hub(pair_cfg(), gen);
+        let mut w = rejoin(&hub, wk, "w", Some(wa.clone()));
+        assert!(!hub.has_clusters(), "the worker alone is not a cluster, and it waits out of placement");
+        assert!(assignment(&w.drain()).is_none_or(|a| *a == wa));
+        let mut h = rejoin(&hub, hk, "h", Some(ha.clone()));
+        assert!(hub.is_serving(), "adopted: serving without a reload");
+        assert_eq!(hub.status().generation, Some(gen));
+        assert_eq!(assignment(&h.drain()), Some(&ha), "the head gets its own assignment back");
+        assert_eq!(assignment(&w.drain()), Some(&wa));
+        // New copies get ids above the adopted one.
+        let mut more = vec![join(&hub, "c", 23), join(&hub, "d", 23)];
+        bring_up_all(&hub, &mut more);
+        let ids: Vec<u64> = hub.inner.lock().unwrap().clusters.iter().map(|g| g.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|&g| g >= gen) && ids.iter().any(|&g| g > gen), "{ids:?}");
+    }
+
+    /// Negative controls: reports that disagree (a worker share that is not
+    /// the head's split, an engine not ready), or an id this hub handed out
+    /// itself, are not adopted: the reporters are released and the pool
+    /// forms a new generation.
+    #[test]
+    fn inconsistent_reports_are_not_adopted() {
+        for case in ["share", "not_ready", "own_id"] {
+            let (hk, ha, wk, mut wa) = live_pair();
+            let gen = ha.generation;
+            let cfg = pair_cfg();
+            let hub = if case == "own_id" { hub_with(cfg) } else { restarted_hub(cfg, gen) };
+            if case == "own_id" {
+                let mut inner = hub.inner.lock().unwrap();
+                inner.first_generation = gen;
+                inner.next_generation = gen + 1;
+            }
+            if case == "share" {
+                if let Role::Worker { mem_limit_bytes, .. } = &mut wa.role {
+                    *mem_limit_bytes += 1;
+                }
+            }
+            let (tx, rx) = unbounded_channel();
+            let mut hw = hello(&wk, "n", "w", 23);
+            hw.running = Some(hyverk_pool::protocol::Running { assignment: wa.clone(), ready: case != "not_ready" });
+            let s = hub.admit("n", hw, None, tx).unwrap();
+            let mut w = FakeNode { key: wk, rx, session: s };
+            let mut h = rejoin(&hub, hk, "h", Some(ha.clone()));
+            let (hm, wm) = (h.drain(), w.drain());
+            assert!(released(&hm, gen) && released(&wm, gen), "{case}: both stop the old engine");
+            let now = hub.status().generation;
+            assert!(now.is_some() && now != Some(gen), "{case}: a new generation forms instead");
+        }
+    }
+
+    /// While a live cluster waits for its members, they stay out of
+    /// placement; once the window runs out they are released and placed
+    /// again. Negative control: before the window, no new copy takes them.
+    #[test]
+    fn an_adoption_that_never_completes_gives_its_members_back() {
+        let (hk, ha, _wk, _wa) = live_pair();
+        let gen = ha.generation;
+        let hub = restarted_hub(
+            PoolConfig { adopt_window: Duration::from_secs(3600), ..pair_cfg() },
+            gen,
+        );
+        let mut h = rejoin(&hub, hk, "h", Some(ha.clone()));
+        let _z = join(&hub, "z", 23);
+        hub.tick();
+        assert!(!hub.has_clusters(), "the head waits for its worker and is not placed");
+        assert!(!released(&h.drain(), gen));
+        hub.inner.lock().unwrap().adopting.get_mut(&gen).unwrap().since = Instant::now() - Duration::from_secs(3601);
+        hub.tick();
+        assert!(released(&h.drain(), gen), "window over: the old engine stops");
+        assert!(hub.has_clusters(), "and the head is placed again");
     }
 
     /// POOL30, the operator's churn rules with three machines (two hold a

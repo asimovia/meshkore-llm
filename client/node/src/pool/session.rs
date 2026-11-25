@@ -30,6 +30,7 @@ use hyverk_pool::protocol::{
     Assignment, DirectRpc, EngineState, HeadStats, Hello, LinkOffer, LinkPurpose, Role, ToCoordinator, ToNode,
     PROTOCOL_VERSION, WS_PATH,
 };
+use hyverk_pool::protocol::Running as RunningReport;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -181,7 +182,7 @@ impl Session {
             peer: self.p2p.as_ref().and_then(|p| p.addr_json()),
             paused: self.rt.paused().map(Into::into),
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
-            running: None,
+            running: self.running_report(),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -310,8 +311,10 @@ impl Session {
 
         let kept = match running.take() {
             // The session dropped but the node keeps running: hold the engine
-            // for the hub to hand it back, and stop it if it does not.
-            Some(r) if result.is_err() && !shutdown.is_cancelled() => {
+            // for the hub to hand it back, and stop it if it does not. Also
+            // when the hub closed cleanly: a hub that restarts closes every
+            // session, and the new one adopts what still runs (INT-2).
+            Some(r) if !shutdown.is_cancelled() => {
                 let generation = r.generation;
                 self.keep.lock().unwrap().running = Some(r);
                 let me = self.clone();
@@ -350,6 +353,17 @@ impl Session {
             *self.rt.view.write().unwrap() = super::EngineView::default();
         }
         result
+    }
+
+    /// The engine kept from the last session, as the next hello reports it
+    /// (INT-2 phase 3): a hub that restarted adopts the cluster instead of
+    /// reloading the model on every member.
+    fn running_report(&self) -> Option<RunningReport> {
+        let keep = self.keep.lock().unwrap();
+        let r = keep.running.as_ref()?;
+        let v = self.rt.view.read().unwrap();
+        let state = (v.generation == Some(r.generation)).then_some(v.state.as_ref()).flatten();
+        running_report(&r.assignment, state)
     }
 
     /// Another member opened a link here. The hub already checked that the
@@ -643,6 +657,19 @@ impl Session {
     }
 }
 
+/// What a node reports about an engine it still runs. A head only once it
+/// answers: a head still loading has nothing a new hub can route to. A
+/// worker once its RPC server is starting or up; the hub adopts only when
+/// every member is ready.
+fn running_report(a: &Assignment, state: Option<&EngineState>) -> Option<RunningReport> {
+    let ready = state == Some(&EngineState::Ready);
+    let report = match a.role {
+        Role::Head { .. } => ready,
+        Role::Worker { .. } => ready || state == Some(&EngineState::Starting),
+    };
+    report.then(|| RunningReport { assignment: a.clone(), ready })
+}
+
 /// A worker share fits what this node lends: the GPU part in its GPU
 /// budget, the RAM part in its RAM budget (POOL28).
 fn check_worker_share(share: u64, ram: u64, gpu_budget: u64, ram_budget: u64) -> Result<(), String> {
@@ -727,6 +754,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assignment(head: bool) -> Assignment {
+        let model = Catalog::builtin().ranked()[0].clone();
+        let role = if head {
+            Role::Head { peers: vec![], split_bytes: vec![1] }
+        } else {
+            Role::Worker { mem_limit_bytes: 1, ram_bytes: 0, head_peer: None }
+        };
+        Assignment { generation: 7, model, role }
+    }
+
+    /// INT-2 phase 3: the hello reports a ready head, and a worker that is
+    /// starting or ready. Negative controls: a head that is still loading,
+    /// a failed or stopped engine and no engine state report nothing.
+    #[test]
+    fn hello_reports_only_engines_a_new_hub_can_adopt() {
+        let (head, worker) = (assignment(true), assignment(false));
+        let r = running_report(&head, Some(&EngineState::Ready)).expect("ready head");
+        assert!(r.ready);
+        assert_eq!(r.assignment, head);
+        assert!(running_report(&head, Some(&EngineState::Starting)).is_none());
+        assert!(running_report(&head, None).is_none());
+        assert!(running_report(&worker, Some(&EngineState::Ready)).is_some_and(|r| r.ready));
+        assert!(running_report(&worker, Some(&EngineState::Starting)).is_some_and(|r| !r.ready));
+        for s in [EngineState::Stopped, EngineState::Failed { detail: "x".into() }, EngineState::Downloading { done_bytes: 0, total_bytes: 1 }] {
+            assert!(running_report(&worker, Some(&s)).is_none(), "{s:?}");
+            assert!(running_report(&head, Some(&s)).is_none(), "{s:?}");
+        }
+    }
 
     #[test]
     fn worker_share_must_fit_each_device_budget() {
