@@ -155,6 +155,75 @@ impl Drop for Ticket<'_> {
 
 pub static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::default);
 
+/// How often a waiting streamed request sends a comment to its client.
+/// Proxies cut a response that stays silent (Fly's after about a minute).
+pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(15);
+const KEEPALIVE: &[u8] = b": keepalive\n\n";
+
+/// A streamed answer that starts at once: `: keepalive` comments every
+/// `every` until `work` yields its first byte, then `work`'s own stream.
+/// SSE clients ignore comment lines. Since the 200 is already sent, a
+/// refusal from `work` (no slot in time, pool error) arrives as an error
+/// event with the same JSON it would have had as a body. When the client
+/// hangs up, `work` is dropped, which frees its place in the queue, its
+/// slot and its link (audit INT-4).
+pub fn with_keepalive<F>(work: F, every: Duration) -> Response
+where
+    F: std::future::Future<Output = Response> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    tokio::spawn(async move {
+        tokio::pin!(work);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        let resp = loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                r = &mut work => break r,
+                _ = tick.tick() => {
+                    if tx.send(Ok(Bytes::from_static(KEEPALIVE))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let sse = resp.status().is_success()
+            && resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
+        if !sse {
+            let json = http_body_util::Limited::new(resp.into_body(), 64 * 1024).collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+            let json = String::from_utf8_lossy(&json).replace(['\n', '\r'], " ");
+            let _ = tx.send(Ok(Bytes::from(format!("data: {json}\n\n")))).await;
+            return;
+        }
+        let mut body = resp.into_body().into_data_stream();
+        let mut started = false;
+        loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                chunk = body.next() => {
+                    let Some(chunk) = chunk else { return };
+                    started = true;
+                    let failed = chunk.is_err();
+                    if tx.send(chunk.map_err(std::io::Error::other)).await.is_err() || failed {
+                        return;
+                    }
+                }
+                _ = tick.tick(), if !started => {
+                    if tx.send(Ok(Bytes::from_static(KEEPALIVE))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        .expect("static response parts")
+}
+
 /// Wait until `ticket` is first and a slot is free. `None` after
 /// [`MAX_WAIT`].
 pub async fn wait_turn(hub: &Arc<PoolHub>, queue: &Queue, ticket: &Ticket<'_>, deadline: Instant) -> Option<FrontSlot> {
@@ -212,6 +281,18 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
     let Some(ticket) = QUEUE.join() else {
         return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_busy", "the pool queue is full; try again shortly", Some(10));
     };
+    let holder = holder.to_string();
+    if stream {
+        // Accepted: the answer starts now, so the wait in the queue and for
+        // the first token is not silence to the proxies on the way.
+        return with_keepalive(answer(s, holder, ticket, body, stream), KEEPALIVE_EVERY);
+    }
+    answer(s, holder, ticket, body, stream).await
+}
+
+/// Take an accepted request through the queue to a cluster.
+async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Bytes, stream: bool) -> Response {
+    let holder = holder.as_str();
     let accepted = Instant::now();
     let deadline = accepted + MAX_WAIT;
     for attempt in 1..=ATTEMPTS {
@@ -405,5 +486,70 @@ mod tests {
         assert!(q.join().is_none(), "full queue refuses");
         drop(held);
         assert_eq!(q.len(), 0);
+    }
+
+    fn sse(after: Duration) -> impl std::future::Future<Output = Response> + Send + 'static {
+        async move {
+            tokio::time::sleep(after).await;
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from("data: token\n\n"))
+                .unwrap()
+        }
+    }
+
+    async fn text(r: Response) -> String {
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    /// Audit INT-4: a streamed request that waits is not silent. Negative
+    /// control: one that is answered before the first interval gets no
+    /// comment at all.
+    #[tokio::test]
+    async fn a_waiting_stream_sends_keepalives_until_its_first_byte() {
+        let r = with_keepalive(sse(Duration::from_millis(350)), Duration::from_millis(100));
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let body = text(r).await;
+        let beats = body.matches(": keepalive\n\n").count();
+        assert!((2..=4).contains(&beats), "{body:?}");
+        assert!(body.ends_with("data: token\n\n"), "{body:?}");
+
+        let quick = text(with_keepalive(sse(Duration::ZERO), Duration::from_millis(100))).await;
+        assert_eq!(quick, "data: token\n\n");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_wait_is_an_error_event_and_a_hang_up_stops_the_work() {
+        let refused = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_timeout", "the pool had no free slot in time", Some(30))
+        };
+        let body = text(with_keepalive(refused, Duration::from_secs(10))).await;
+        let event: serde_json::Value = serde_json::from_str(body.strip_prefix("data: ").unwrap().trim()).unwrap();
+        assert_eq!(event["error"]["type"], "pool_timeout");
+
+        // The client hangs up while waiting: the work (queue ticket, slot,
+        // link) is dropped instead of running on.
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let r = with_keepalive(
+            async move {
+                let _held = flag;
+                std::future::pending::<Response>().await
+            },
+            Duration::from_secs(10),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!dropped.load(Ordering::SeqCst), "still waiting while the client listens");
+        drop(r);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

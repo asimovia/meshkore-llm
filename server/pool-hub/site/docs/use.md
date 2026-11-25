@@ -17,6 +17,10 @@ GET  https://llm.meshkore.com/v1/models
 - While no cluster serves, the answer is 503 `pool_unavailable` with
   `Retry-After`; nothing is queued while the pool is down.
 - Requests wait in one queue (64 at most) and go out as engine slots free.
+- A streamed request that was accepted answers `200` at once and sends
+  `: keepalive` comment lines every 15 s while it waits for a slot or for
+  its first token, so no proxy cuts it for being silent. If the pool then
+  cannot serve it, the stream carries one `data: {"error": ...}` event.
   An accepted request is answered unless the caller hangs up; if its
   cluster fails before answering, another one takes it. A stream broken
   in the middle ends with an `error` event.
