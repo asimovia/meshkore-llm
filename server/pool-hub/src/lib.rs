@@ -12,6 +12,7 @@ pub mod api;
 pub mod credits;
 pub mod demo;
 pub mod front;
+pub mod history;
 pub mod hub;
 pub mod linkbook;
 pub mod metrics;
@@ -59,8 +60,10 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
                     front::QUEUE.set_uncapped(front::KEYS.internal_holders());
                     h.ledger.flush();
                     h.flush_links();
+                    h.history.flush();
                 }
                 _ = feed.tick() => {
+                    h.sample_history(front::QUEUE.len());
                     feed_tx.send_replace(snapshot(&h));
                 }
             }

@@ -114,6 +114,8 @@ pub struct PoolConfig {
     /// Where the link history is kept across restarts (ESC-2); `None`:
     /// memory only. See [`crate::linkbook`].
     pub links_file: Option<std::path::PathBuf>,
+    /// Where the dashboard history is kept (see [`crate::history`]).
+    pub history_file: Option<std::path::PathBuf>,
 }
 
 /// `trusted-nodes.txt`: `<label> <node id hex>` per line.
@@ -149,6 +151,7 @@ impl Default for PoolConfig {
             adopt_window: Duration::from_secs(45),
             credits_file: None,
             links_file: None,
+            history_file: None,
         }
     }
 }
@@ -190,6 +193,7 @@ impl PoolConfig {
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", base.adopt_window),
             credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
             links_file: crate::linkbook::path_from_env(),
+            history_file: crate::history::path_from_env(),
         }
     }
 }
@@ -243,6 +247,8 @@ pub struct PoolHub {
     pub relay: Arc<crate::relay::Relay>,
     /// What keys spend and lending nodes earn (POOL37).
     pub ledger: crate::credits::Ledger,
+    /// What the pool did over the last hours and days (dashboard).
+    pub history: crate::history::History,
 }
 
 /// How long a link measurement counts for placement. A node kept out for
@@ -662,6 +668,7 @@ impl PoolHub {
     pub fn new(catalog: Catalog, cfg: PoolConfig) -> Self {
         let now = Instant::now();
         let ledger = crate::credits::Ledger::open(cfg.credits_file.clone());
+        let cfg_history = cfg.history_file.clone();
         let (links, tried) =
             cfg.links_file.as_deref().map(|p| crate::linkbook::load(p, now, LINK_MEMORY)).unwrap_or_default();
         Self {
@@ -698,6 +705,7 @@ impl PoolHub {
             draining: std::sync::atomic::AtomicBool::new(false),
             relay: Arc::new(crate::relay::Relay::default()),
             ledger,
+            history: crate::history::History::open(cfg_history, unix_now()),
         }
     }
 
@@ -951,7 +959,12 @@ impl PoolHub {
                 if node_id != g.plan.head() {
                     return;
                 }
-                let (served, first) = traffic.record(now, &s);
+                let (served, first, (d_req, d_in, d_out)) = traffic.record(now, &s);
+                // Same rule as the credits: an adopted cluster's first report
+                // carries what it did under the earlier hub.
+                if !(first && g.id < first_gen) {
+                    self.history.record_heads(unix_now(), d_req, d_in, d_out);
+                }
                 // Earnings from the head's own counters. A cluster adopted
                 // after a restart reports what it served before it: that
                 // was credited by the earlier hub.
@@ -1017,6 +1030,25 @@ impl PoolHub {
         } else if inner.queued_since.is_none() {
             inner.queued_since = Some(now);
         }
+    }
+
+    /// Feed the dashboard history with what is true now; the hub's feed
+    /// loop calls this every couple of seconds.
+    pub fn sample_history(&self, queue: usize) {
+        let g = {
+            let inner = self.inner.lock().unwrap();
+            let serving: Vec<&Generation> =
+                inner.clusters.iter().filter(|g| g.serving && !g.draining && inner.nodes.contains_key(g.plan.head())).collect();
+            crate::history::Gauges {
+                tokens_per_sec: inner.traffic.tokens_per_sec,
+                queue: queue as u64,
+                lending: inner.nodes.values().filter(|n| n.lending && n.away_since.is_none()).count() as u64,
+                clusters_serving: serving.len() as u64,
+                members_serving: serving.iter().map(|g| g.plan.members.len() as u64).sum(),
+                model: primary(&inner.clusters).map(|g| g.model.id.clone()),
+            }
+        };
+        self.history.sample(unix_now(), &g);
     }
 
     /// Save the link history when it changed (ESC-2). The hub's tick loop
@@ -2030,9 +2062,10 @@ impl Traffic {
     /// Take a head's report. Returns the tokens (prompt and generated) it
     /// added since the last one, and whether it is the first of its
     /// generation (then the whole count so far).
-    fn record(&mut self, now: Instant, s: &HeadStats) -> (u64, bool) {
+    fn record(&mut self, now: Instant, s: &HeadStats) -> (u64, bool, (u64, u64, u64)) {
         let served;
         let first;
+        let deltas;
         if let Some((at, prev)) = self.last.get(&s.generation) {
             let dt = now.duration_since(*at).as_secs_f64();
             // Counters only grow within a generation; a smaller value means
@@ -2045,6 +2078,7 @@ impl Traffic {
             self.tokens_total += tokens;
             self.requests_total += requests;
             self.prompt_tokens_total += delta(s.prompt_tokens_total, prev.prompt_tokens_total);
+            deltas = (requests, delta(s.prompt_tokens_total, prev.prompt_tokens_total), tokens);
             // llama.cpp adds a request's tokens when it finishes, so a 5 s
             // delta is a burst. A minute-long window shows the real rate.
             self.window.push_back((now, dt, tokens, requests));
@@ -2066,6 +2100,7 @@ impl Traffic {
             self.prompt_tokens_total += s.prompt_tokens_total;
             served = s.predicted_tokens_total + s.prompt_tokens_total;
             first = true;
+            deltas = (s.requests_total, s.prompt_tokens_total, s.predicted_tokens_total);
         }
         self.last.insert(s.generation, (now, s.clone()));
         if self.history.len() == HISTORY_LEN {
@@ -2077,7 +2112,7 @@ impl Traffic {
             requests_per_min: self.requests_per_min,
             active: s.requests_active,
         });
-        (served, first)
+        (served, first, deltas)
     }
 }
 

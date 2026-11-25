@@ -498,9 +498,38 @@ pub async fn wait_turn<'q>(
     }
 }
 
+/// The error type of a refusal, kept on the response for the history
+/// (never sent: extensions stay in the hub).
+#[derive(Clone)]
+struct ErrorKind(String);
+
+/// Marks a response whose outcome is already in the history.
+#[derive(Clone)]
+struct Recorded;
+
+/// A plan as the history names it.
+fn plan_name(plan: &crate::credits::KeyPlan) -> &'static str {
+    match plan.plan {
+        crate::credits::Plan::Internal => "internal",
+        crate::credits::Plan::Metered => "metered",
+        crate::credits::Plan::Demo => "demo",
+    }
+}
+
+fn record_outcome(hub: &PoolHub, plan: &str, r: &mut Response, ttfb_ms: Option<u64>) {
+    if r.extensions().get::<Recorded>().is_some() {
+        return;
+    }
+    let kind = r.extensions().get::<ErrorKind>().map(|k| k.0.as_str()).unwrap_or("");
+    let outcome = crate::history::outcome(r.status().as_u16(), kind);
+    hub.history.record_request(crate::hub::unix_now(), plan, outcome, ttfb_ms);
+    r.extensions_mut().insert(Recorded);
+}
+
 fn openai_error(code: StatusCode, kind: &str, message: &str, retry_after: Option<u64>) -> Response {
     crate::metrics::count_rejection(kind);
     let mut r = (code, Json(serde_json::json!({ "error": { "message": message, "type": kind } }))).into_response();
+    r.extensions_mut().insert(ErrorKind(kind.to_string()));
     if let Some(s) = retry_after {
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
     }
@@ -602,8 +631,26 @@ pub fn demo_admit(recent: &Mutex<HashMap<std::net::IpAddr, Vec<Instant>>>, ip: O
     true
 }
 
-/// `POST /v1/chat/completions`.
-pub async fn chat(State(s): State<AppState>, crate::api::ClientIp(ip): crate::api::ClientIp, headers: HeaderMap, body: Body) -> Response {
+/// `POST /v1/chat/completions`. Each answer lands in the dashboard
+/// history once: refusals here, failures after the queue in [`answer`],
+/// dispatched answers when they end ([`Spend`]).
+pub async fn chat(State(s): State<AppState>, ip: crate::api::ClientIp, headers: HeaderMap, body: Body) -> Response {
+    let hub = s.hub.clone();
+    let (mut r, plan) = chat_inner(s, ip, headers, body).await;
+    // A streamed answer was accepted (200 plus keepalives): its outcome is
+    // recorded when it ends.
+    if r.extensions().get::<ErrorKind>().is_some() || r.status() != StatusCode::OK {
+        record_outcome(&hub, plan, &mut r, None);
+    }
+    r
+}
+
+async fn chat_inner(
+    s: AppState,
+    crate::api::ClientIp(ip): crate::api::ClientIp,
+    headers: HeaderMap,
+    body: Body,
+) -> (Response, &'static str) {
     let keys = KEYS.current();
     let open = demo_open(std::env::var("HYVERK_DEMO_OPEN_UNTIL").ok().as_deref(), crate::hub::unix_now());
     let holder = match authorise(&keys, &headers) {
@@ -612,27 +659,28 @@ pub async fn chat(State(s): State<AppState>, crate::api::ClientIp(ip): crate::ap
         // per-address rate. A wrong key is still refused.
         None if open && !headers.contains_key(header::AUTHORIZATION) => {
             if !demo_admit(&DEMO_RECENT, ip, DEMO_PER_IP_HOUR, Instant::now()) {
-                return openai_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "demo limit reached for your address; try again later", Some(600));
+                return (openai_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "demo limit reached for your address; try again later", Some(600)), "demo");
             }
             DEMO_HOLDER
         }
-        None => return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None),
+        None => return (openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None), "none"),
     };
     let plan = KEYS.plan(holder);
+    let label = plan_name(&plan);
     if let Err(q) = s.hub.ledger.allow(holder, &plan, crate::hub::unix_now()) {
-        return openai_error(
+        return (openai_error(
             StatusCode::TOO_MANY_REQUESTS,
             "insufficient_quota",
             &format!("this key used its {} tokens for today; it resets at 00:00 UTC", q.quota),
             Some(3600),
-        );
+        ), label);
     }
     let body = match read_body(body).await {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return (r, label),
     };
     let Ok(serde_json::Value::Object(mut parsed)) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None);
+        return (openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None), label);
     };
     let stream = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     // Only the fields we know go to a head (SEC-2).
@@ -642,24 +690,27 @@ pub async fn chat(State(s): State<AppState>, crate::api::ClientIp(ip): crate::ap
     }
     let body = match serde_json::to_vec(&parsed) {
         Ok(b) => Bytes::from(b),
-        Err(_) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None),
+        Err(_) => return (openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None), label),
     };
     drop(parsed);
     // A hub that is stopping takes nothing new; what it holds, it finishes.
     if s.hub.is_draining() || !s.hub.is_serving() {
-        return not_serving();
+        return (not_serving(), label);
     }
     let ticket = match QUEUE.join(holder) {
         Ok(t) => t,
         Err(QueueFull::Pool) => {
-            return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_busy", "the pool queue is full; try again shortly", Some(10))
+            return (openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_busy", "the pool queue is full; try again shortly", Some(10)), label)
         }
         Err(QueueFull::Key) => {
-            return openai_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_exceeded",
-                "this key has too many requests waiting; wait for some to finish",
-                Some(10),
+            return (
+                openai_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_exceeded",
+                    "this key has too many requests waiting; wait for some to finish",
+                    Some(10),
+                ),
+                label,
             )
         }
     };
@@ -671,17 +722,27 @@ pub async fn chat(State(s): State<AppState>, crate::api::ClientIp(ip): crate::ap
     if stream {
         // Accepted: the answer starts now, so the wait in the queue and for
         // the first token is not silence to the proxies on the way.
-        let mut r = with_keepalive(answer(s, holder, rid.clone(), ticket, body, stream), KEEPALIVE_EVERY);
+        let mut r = with_keepalive(answer(s, holder, label, rid.clone(), ticket, body, stream), KEEPALIVE_EVERY);
         r.headers_mut().insert("x-request-id", HeaderValue::from_str(&rid).expect("hex"));
-        return r;
+        return (r, label);
     }
-    let mut r = answer(s, holder, rid.clone(), ticket, body, stream).await;
+    let mut r = answer(s, holder, label, rid.clone(), ticket, body, stream).await;
     r.headers_mut().insert("x-request-id", HeaderValue::from_str(&rid).expect("hex"));
-    r
+    (r, label)
 }
 
 /// Take an accepted request through the queue to a cluster.
-async fn answer(s: AppState, holder: String, rid: String, ticket: Ticket<'static>, body: Bytes, stream: bool) -> Response {
+async fn answer(s: AppState, holder: String, plan: &'static str, rid: String, ticket: Ticket<'static>, body: Bytes, stream: bool) -> Response {
+    let hub = s.hub.clone();
+    let mut r = answer_inner(s, holder, plan, rid, ticket, body, stream).await;
+    // Failures after the queue; a dispatched answer is recorded by its Spend.
+    if r.extensions().get::<ErrorKind>().is_some() {
+        record_outcome(&hub, plan, &mut r, None);
+    }
+    r
+}
+
+async fn answer_inner(s: AppState, holder: String, plan: &'static str, rid: String, ticket: Ticket<'static>, body: Bytes, stream: bool) -> Response {
     let holder = holder.as_str();
     let rid = rid.as_str();
     let accepted = Instant::now();
@@ -704,8 +765,9 @@ async fn answer(s: AppState, holder: String, rid: String, ticket: Ticket<'static
             warn!(rid, holder, waited_s = accepted.elapsed().as_secs(), "Front door: request used up its total time");
             return openai_error(StatusCode::GATEWAY_TIMEOUT, "pool_timeout", "the pool did not answer in time", Some(30));
         };
-        match forward(&s, slot, running, holder, rid, body.clone(), budget).await {
-            Ok(resp) => {
+        match forward(&s, slot, running, holder, plan, rid, body.clone(), budget, accepted).await {
+            Ok(mut resp) => {
+                resp.extensions_mut().insert(Recorded);
                 info!(rid, holder, generation, attempt, queued_ms = accepted.elapsed().as_millis() as u64, "Front door request dispatched");
                 return resp;
             }
@@ -728,9 +790,11 @@ async fn forward(
     slot: FrontSlot,
     running: Running<'static>,
     holder: &str,
+    plan: &'static str,
     rid: &str,
     body: Bytes,
     first_byte: Duration,
+    queued_at: Instant,
 ) -> Result<Response, String> {
     let (stream, _head, mut guard) = s.hub.open_front_link(slot.generation).map_err(|e: LinkError| e.as_str().to_string())?;
     let accepted = guard.take_accepted();
@@ -779,6 +843,8 @@ async fn forward(
         status: status.as_u16(),
         started: Instant::now(),
         meter: meter.clone(),
+        plan,
+        ttfb_ms: queued_at.elapsed().as_millis() as u64,
     };
     let keep = (slot, running, guard, conn, sender, spend);
     let upstream = resp.into_body().into_data_stream().inspect(move |c| {
@@ -838,12 +904,17 @@ struct Spend {
     status: u16,
     started: Instant,
     meter: Arc<Mutex<UsageMeter>>,
+    plan: &'static str,
+    /// From acceptance to the head's response headers.
+    ttfb_ms: u64,
 }
 
 impl Drop for Spend {
     fn drop(&mut self) {
         let (prompt, completion) = self.meter.lock().unwrap().tokens();
         self.hub.ledger.spend(&self.holder, prompt, completion, crate::hub::unix_now());
+        let outcome = crate::history::outcome(self.status, "");
+        self.hub.history.record_request(crate::hub::unix_now(), self.plan, outcome, Some(self.ttfb_ms));
         // One line per request with everything an operator needs (POOL38).
         info!(
             rid = %self.rid,

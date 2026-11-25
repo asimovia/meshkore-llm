@@ -7,7 +7,10 @@
 //! - `POST /pool/v1/route`: a node asks which head serves its owner's
 //!   request. Signed per call.
 //! - `GET  /pool/v1/status`, `/pool/v1/stats`: public state, no addresses.
-//! - `GET  /pool/v1/events`: the stats as server-sent events.
+//! - `GET  /pool/v1/events`: the stats as server-sent events, a frame at
+//!   least every [`EVENTS_EVERY`] even when nothing changed.
+//! - `GET  /pool/v1/history?window=6h|24h|7d`: public aggregates over time
+//!   (see [`crate::history`]).
 
 use crate::hub::{unix_now, Departure, LinkError, RouteError};
 use crate::relay::{self, AcceptError};
@@ -21,7 +24,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use hyverk_pool::identity::{self, SignedRequest};
 use hyverk_pool::protocol::{LinkPurpose, RelayGuest, ToCoordinator, ToNode, LINK_PATH, RELAY_GUEST_PATH, ROUTE_PATH, WS_PATH};
 use serde::Deserialize;
@@ -30,7 +33,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio_stream::wrappers::WatchStream;
 use tracing::{debug, warn};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -72,6 +74,7 @@ pub fn router() -> Router<AppState> {
         .route("/metrics", get(metrics))
         .route("/pool/v1/stats", get(stats))
         .route("/pool/v1/events", get(events))
+        .route("/pool/v1/history", get(history))
         .route("/pool/v1/try", post(crate::demo::try_it))
 }
 
@@ -132,9 +135,65 @@ async fn stats(State(s): State<AppState>, headers: HeaderMap) -> Response {
     resp
 }
 
-async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = WatchStream::new(s.feed.clone()).map(|json| Ok(Event::default().event("stats").data(&*json)));
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+/// A stats frame at least this often, changed or not: the dashboard takes
+/// a silent stream for a dead one (a half-open connection after a laptop
+/// sleeps or a proxy restarts) and reconnects; comments alone do not reach
+/// its code.
+pub const EVENTS_EVERY: Duration = Duration::from_secs(5);
+
+/// The feed as frames: the current one at once, then each change, and the
+/// last one again whenever `every` passes without a change. Ends when the
+/// hub stops.
+pub fn feed_frames(
+    mut rx: tokio::sync::watch::Receiver<std::sync::Arc<str>>,
+    every: Duration,
+) -> impl futures_util::Stream<Item = std::sync::Arc<str>> {
+    let first = rx.borrow_and_update().clone();
+    futures_util::stream::unfold((rx, Some(first)), move |(mut rx, pending)| async move {
+        if let Some(json) = pending {
+            return Some((json.clone(), (rx, None)));
+        }
+        let json = match tokio::time::timeout(every, rx.changed()).await {
+            Ok(Ok(())) => rx.borrow_and_update().clone(),
+            Ok(Err(_)) => return None,
+            Err(_) => rx.borrow().clone(),
+        };
+        Some((json, (rx, None)))
+    })
+}
+
+async fn events(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let mut first = true;
+    let stream = feed_frames(s.feed.clone(), EVENTS_EVERY).map(move |json| {
+        let mut ev = Event::default().event("stats").data(&*json);
+        if std::mem::take(&mut first) {
+            // Reconnect quickly after a drop.
+            ev = ev.retry(Duration::from_secs(3));
+        }
+        Ok::<_, Infallible>(ev)
+    });
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
+    // Proxies on the way (Caddy, nginx) must pass each frame at once.
+    resp.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
+    resp.headers_mut().insert("cache-control", "no-cache, no-transform".parse().unwrap());
+    cors(&headers, &mut resp);
+    resp
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    window: Option<String>,
+}
+
+/// `GET /pool/v1/history`: aggregates only, no key, holder or prompt.
+async fn history(State(s): State<AppState>, Query(q): Query<HistoryQuery>, headers: HeaderMap) -> Response {
+    let window = q.window.as_deref().unwrap_or("6h");
+    let Some(view) = s.hub.history.view(window, unix_now()) else {
+        return error(StatusCode::BAD_REQUEST, "window must be 6h, 24h or 7d");
+    };
+    let mut resp = ([("cache-control", "public, max-age=30")], Json(view)).into_response();
+    cors(&headers, &mut resp);
+    resp
 }
 
 /// Check the four signature headers against `method` and `path`, then the
@@ -362,4 +421,30 @@ where
 {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
     sink.send(Message::Text(text.into())).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use std::time::Duration;
+
+    /// A quiet feed still sends a frame every period, so a client can tell
+    /// a live stream from a dead one; a change goes out at once; the stream
+    /// ends with the hub. Negative control: before the period, nothing.
+    #[tokio::test]
+    async fn the_feed_repeats_itself_when_nothing_changes() {
+        use futures_util::StreamExt;
+        let (tx, rx) = tokio::sync::watch::channel::<std::sync::Arc<str>>("a".into());
+        let every = Duration::from_millis(80);
+        let mut frames = Box::pin(super::feed_frames(rx, every));
+        assert_eq!(&*frames.next().await.unwrap(), "a", "current frame at once");
+        let quiet = tokio::time::timeout(Duration::from_millis(40), frames.next()).await;
+        assert!(quiet.is_err(), "nothing before the period");
+        assert_eq!(&*frames.next().await.unwrap(), "a", "repeated after the period");
+        tx.send_replace("b".into());
+        let t = std::time::Instant::now();
+        assert_eq!(&*frames.next().await.unwrap(), "b");
+        assert!(t.elapsed() < every, "a change goes out at once");
+        drop(tx);
+        assert!(frames.next().await.is_none());
+    }
 }

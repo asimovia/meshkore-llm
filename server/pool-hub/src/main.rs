@@ -63,6 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!(held, queued = hyverk_pool_hub::front::QUEUE.len(), limit_secs = drain.as_secs(), "Stopping: draining the front door");
         let clean = hyverk_pool_hub::front::drained(&hub, &hyverk_pool_hub::front::QUEUE, drain).await;
         info!(clean, "Front door drained; closing");
+        hub.history.flush();
+        hub.ledger.flush();
         stop.cancel();
     });
     // Node sessions and links are WebSockets that never end on their own:
