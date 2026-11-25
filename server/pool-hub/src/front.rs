@@ -44,9 +44,21 @@ pub const MAX_QUEUE: usize = 64;
 pub const MAX_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Attempts on a cluster that failed before answering.
 const ATTEMPTS: usize = 3;
-/// How long a head may take to start answering (a non-streamed answer
-/// starts only when it is complete).
-const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long a head may take to start a streamed answer.
+const FIRST_BYTE_STREAM: Duration = Duration::from_secs(20 * 60);
+/// A non-streamed answer starts only when it is complete: the head's gate
+/// gives it 60 minutes (the node's `head::NON_STREAM_TOTAL`).
+const FIRST_BYTE_WHOLE: Duration = Duration::from_secs(60 * 60);
+
+/// How long the next attempt may wait for the head's first byte, or `None`
+/// when the request has used up its total: [`MAX_WAIT`] in the queue plus
+/// one first-byte allowance, whatever the number of attempts. Without the
+/// total, a hung head held a request for three full allowances (audit INT-3).
+pub fn first_byte_budget(stream: bool, since_accepted: Duration) -> Option<Duration> {
+    let one = if stream { FIRST_BYTE_STREAM } else { FIRST_BYTE_WHOLE };
+    let left = (MAX_WAIT + one).checked_sub(since_accepted)?;
+    (!left.is_zero()).then(|| left.min(one))
+}
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// A head's gate sets this on the one failure worth another cluster: its
 /// engine could not be reached at all (the node's `head::RETRY_HEADER`).
@@ -189,9 +201,11 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
     if body.len() > MAX_BODY {
         return openai_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request body too large", None);
     }
-    let Ok(serde_json::Value::Object(_)) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(serde_json::Value::Object(parsed)) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None);
     };
+    let stream = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    drop(parsed);
     if !s.hub.is_serving() {
         return not_serving();
     }
@@ -206,7 +220,11 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
             return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_timeout", "the pool had no free slot in time", Some(30));
         };
         let generation = slot.generation;
-        match forward(&s, slot, body.clone()).await {
+        let Some(budget) = first_byte_budget(stream, accepted.elapsed()) else {
+            warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: request used up its total time");
+            return openai_error(StatusCode::GATEWAY_TIMEOUT, "pool_timeout", "the pool did not answer in time", Some(30));
+        };
+        match forward(&s, slot, body.clone(), budget).await {
             Ok(resp) => {
                 info!(holder, generation, attempt, queued_ms = accepted.elapsed().as_millis() as u64, "Front door request dispatched");
                 return resp;
@@ -222,7 +240,7 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
 
 /// Send the request to the slot's cluster. `Err` means nothing reached the
 /// client yet, so the caller may try another cluster.
-async fn forward(s: &AppState, slot: FrontSlot, body: Bytes) -> Result<Response, String> {
+async fn forward(s: &AppState, slot: FrontSlot, body: Bytes, first_byte: Duration) -> Result<Response, String> {
     let (stream, head, guard) = s.hub.open_front_link(slot.generation).map_err(|e: LinkError| e.as_str().to_string())?;
     let accepted = s.relay.expect(stream.clone(), head);
     let socket = match tokio::time::timeout(ACCEPT_TIMEOUT, accepted).await {
@@ -240,7 +258,7 @@ async fn forward(s: &AppState, slot: FrontSlot, body: Bytes) -> Result<Response,
         .header("content-type", "application/json")
         .body(Full::new(body))
         .map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(FIRST_BYTE_TIMEOUT, sender.send_request(req))
+    let resp = tokio::time::timeout(first_byte, sender.send_request(req))
         .await
         .map_err(|_| "the head took too long to answer".to_string())?
         .map_err(|e| e.to_string())?;
@@ -344,6 +362,21 @@ mod tests {
         assert!(!retry_elsewhere(StatusCode::BAD_GATEWAY, &HeaderMap::new()));
         assert!(!retry_elsewhere(StatusCode::INTERNAL_SERVER_ERROR, &HeaderMap::new()));
         assert!(!retry_elsewhere(StatusCode::OK, &marked));
+    }
+
+    #[test]
+    fn a_request_has_one_total_however_many_attempts() {
+        let m = |n: u64| Duration::from_secs(n * 60);
+        assert_eq!(first_byte_budget(true, Duration::ZERO), Some(m(20)));
+        assert_eq!(first_byte_budget(false, Duration::ZERO), Some(m(60)));
+        // A second attempt after 15 min in the queue and 20 min on a hung
+        // head has nothing left; a third never runs.
+        assert_eq!(first_byte_budget(true, m(30)), Some(m(5)));
+        assert_eq!(first_byte_budget(true, m(35)), None);
+        assert_eq!(first_byte_budget(true, m(90)), None);
+        assert_eq!(first_byte_budget(false, m(70)), Some(m(5)));
+        // Negative control: a request fresh out of a long queue keeps a full allowance.
+        assert_eq!(first_byte_budget(true, m(15)), Some(m(20)));
     }
 
     #[test]

@@ -76,6 +76,10 @@ pub struct PoolConfig {
     /// it to reconnect. Company proxies reset long sockets every few
     /// minutes; the member's engine keeps running meanwhile.
     pub reconnect_grace: Duration,
+    /// A serving cluster whose head reports requests in flight and no work
+    /// on its RPC links for this long is hung and gets reformed (audit
+    /// INT-3). Zero turns the check off.
+    pub hung_after: Duration,
     /// Node ids the operator trusts (SEC-1, audit 2026-11-25). Only copies
     /// made entirely of them take front-door traffic, and placement never
     /// mixes them with other nodes. `None` trusts every node (tests, a
@@ -110,6 +114,7 @@ impl Default for PoolConfig {
             p2p_links: true,
             // Off by default (and in tests); `from_env` turns it on.
             reconnect_grace: Duration::ZERO,
+            hung_after: Duration::from_secs(120),
             trusted: None,
         }
     }
@@ -141,6 +146,7 @@ impl PoolConfig {
             link_burst: base.link_burst,
             p2p_links: std::env::var("HYVERK_POOL_P2P").map(|v| v != "off").unwrap_or(base.p2p_links),
             reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(90)),
+            hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
             trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
         }
     }
@@ -229,6 +235,10 @@ struct Generation {
     serving: bool,
     last_progress: Instant,
     stats: Option<HeadStats>,
+    /// Work the head last reported (see [`head_activity`]) and since when
+    /// it has not moved while requests were in flight.
+    activity: u64,
+    idle_since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -666,7 +676,32 @@ impl PoolHub {
                     return;
                 }
                 traffic.record(now, &s);
+                // A head that holds requests does RPC round trips for every
+                // token. None at all for `hung_after` means its engine is
+                // stuck (a worker that vanished without closing its socket
+                // blocks llama.cpp for good) while its node keeps pinging.
+                // Heads that report no links give no signal and are left alone.
+                let activity = head_activity(&s);
+                let working = s.requests_active > 0 && !s.links.is_empty();
+                if !working || activity != g.activity {
+                    g.idle_since = None;
+                } else if g.idle_since.is_none() {
+                    g.idle_since = Some(now);
+                }
+                g.activity = activity;
+                let hung = !self.cfg.hung_after.is_zero()
+                    && g.serving
+                    && g.idle_since.is_some_and(|t| now.duration_since(t) >= self.cfg.hung_after);
                 g.stats = Some(s);
+                if hung {
+                    let generation = g.id;
+                    warn!(generation, secs = self.cfg.hung_after.as_secs(), "Head holds requests and its engine does no work; reforming the cluster");
+                    if let Some(i) = inner.clusters.iter().position(|g| g.id == generation) {
+                        let g = inner.clusters.remove(i);
+                        release(&mut inner, g);
+                    }
+                    self.reconcile(&mut inner, now);
+                }
             }
         }
     }
@@ -1209,6 +1244,8 @@ impl PoolHub {
             serving: false,
             last_progress: now,
             stats: None,
+            activity: 0,
+            idle_since: None,
         });
     }
 }
@@ -1256,6 +1293,13 @@ impl Traffic {
             active: s.requests_active,
         });
     }
+}
+
+/// What a head's engine has done so far: RPC round trips with its workers
+/// plus tokens of finished requests. llama.cpp counts a request's tokens
+/// only when it ends, so the round trips are what moves during one.
+fn head_activity(s: &HeadStats) -> u64 {
+    s.links.iter().map(|l| l.waits).sum::<u64>().wrapping_add(s.predicted_tokens_total)
 }
 
 fn validate_hello(h: &Hello) -> Result<(), String> {
@@ -2363,5 +2407,52 @@ mod tests {
         let s = hub.stats();
         assert_eq!(s.clusters.len(), 1);
         assert_eq!(s.clusters[0].generation, busy);
+    }
+
+    fn head_stats(generation: u64, active: u32, waits: u64, worker: Option<&str>) -> ToCoordinator {
+        ToCoordinator::Stats(HeadStats {
+            generation,
+            requests_active: active,
+            links: worker
+                .map(|w| hyverk_pool::protocol::LinkStats { node_id: w.into(), path: "direct".into(), waits, ..Default::default() })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Audit INT-3: a head with requests in flight and no RPC work is hung;
+    /// its cluster is reformed. Negative controls: work that advances, no
+    /// request in flight, and a head that reports no links all keep it.
+    #[test]
+    fn a_head_that_holds_requests_and_does_no_work_is_reformed() {
+        let cfg = || PoolConfig { upgrade_after: Duration::ZERO, hung_after: Duration::from_nanos(1), ..PoolConfig::default() };
+        let hub = hub_with(cfg());
+        let (head, worker, gen) = serving_pair(&hub);
+        let w = worker.id();
+        hub.on_message(&head.id(), head_stats(gen, 1, 10, Some(&w)));
+        hub.on_message(&head.id(), head_stats(gen, 1, 25, Some(&w)));
+        hub.on_message(&head.id(), head_stats(gen, 0, 25, Some(&w)));
+        hub.on_message(&head.id(), head_stats(gen, 0, 25, Some(&w)));
+        hub.on_message(&head.id(), head_stats(gen, 1, 25, None));
+        hub.on_message(&head.id(), head_stats(gen, 1, 25, None));
+        assert_eq!(hub.status().generation, Some(gen), "working, idle or unmeasured: kept");
+        assert!(hub.is_serving());
+
+        hub.on_message(&head.id(), head_stats(gen, 1, 40, Some(&w)));
+        std::thread::sleep(Duration::from_millis(2));
+        hub.on_message(&head.id(), head_stats(gen, 1, 40, Some(&w)));
+        std::thread::sleep(Duration::from_millis(2));
+        hub.on_message(&head.id(), head_stats(gen, 1, 40, Some(&w)));
+        assert!(!hub.is_serving(), "the hung cluster no longer takes requests");
+        assert_eq!(hub.status().generation, Some(gen + 1), "and the same machines form again");
+
+        // The check can be turned off.
+        let off = hub_with(PoolConfig { hung_after: Duration::ZERO, ..cfg() });
+        let (head, worker, gen) = serving_pair(&off);
+        for _ in 0..3 {
+            off.on_message(&head.id(), head_stats(gen, 1, 40, Some(&worker.id())));
+        }
+        assert!(off.is_serving());
     }
 }
