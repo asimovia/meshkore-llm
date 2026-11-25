@@ -20,6 +20,8 @@ Public endpoints show the first 12 characters of node ids and no IP
 addresses. A node's `name` in `/pool/v1/stats` is always an alias,
 `node-` and the first six characters of its id: the name a node sends in
 its hello is often its host name and never leaves the hub.
+While a member downloads its model, its entry carries `download`
+(`done_bytes`, `total_bytes`), as the node reports them.
 
 `lent_bytes` in the status is memory **offered**: the sum of the
 `budget_bytes` and `ram_budget_bytes` of the nodes that are lending (or,

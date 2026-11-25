@@ -250,7 +250,7 @@ test("the hero sentence says what the network is doing, from the data", () => {
   const two = { clusters: [serving.clusters[0], { ...serving.clusters[0], machines: 3 }], traffic: {} };
   assert.match(heroSentence(two), /^5 machines holding Qwen3.6 35B-A3B between them in 2 clusters, answering at 3\.4 tok\/s per request\.$/);
   const waiting = { clusters: [], waiting: { nodes_lending: 1, lent_bytes: 48 * 2 ** 30, model_name: "Big (Q4_K_M)", footprint_bytes: 120 * 2 ** 30, min_members: 2 } };
-  assert.strictEqual(heroSentence(waiting), "1 machine lending 48.0 GiB. Big needs 120 GiB on at least 2.");
+  assert.strictEqual(heroSentence(waiting), "1 machine lending 48.0 GiB. Big needs 120 GiB on at least 2 machines.");
   assert.strictEqual(heroSentence({ clusters: [], nodes_total: 0 }), "No machine is connected yet.");
   // Negative control: a host name in the feed never reaches the sentence.
   assert.ok(!heroSentence({ ...serving, nodes: [{ name: "DESKTOP-X" }] }).includes("DESKTOP"));
@@ -293,4 +293,42 @@ test("update line: how a node keeps current and when it last checked", () => {
     updateLine({ update: { mode: "source", checked_secs_ago: 7200, state: "" } }),
     "source build, updated by hand · checked 2 h ago",
   );
+});
+
+test("page states: serving, loading, idle", () => {
+  const { pageState } = require("../app.js");
+  assert.strictEqual(pageState({ clusters: [{ state: "serving" }, { state: "forming" }] }), "serving");
+  assert.strictEqual(pageState({ clusters: [{ state: "forming" }] }), "loading");
+  assert.strictEqual(pageState({ clusters: [], waiting: {} }), "idle");
+  assert.strictEqual(pageState(null), "idle");
+});
+
+test("load progress adds what each member reports; ready members count as done", () => {
+  const { loadProgress } = require("../app.js");
+  const g = 2 ** 30;
+  const s = {
+    clusters: [{ generation: 7, state: "forming" }, { generation: 9, state: "serving" }],
+    nodes: [
+      { id: "a", cluster: 7, engine: "downloading", download: { done_bytes: 10 * g, total_bytes: 40 * g }, share_bytes: 40 * g },
+      { id: "b", cluster: 7, engine: "ready", share_bytes: 14 * g },
+      { id: "c", cluster: 9, engine: "ready", share_bytes: 30 * g },
+      { id: "d", engine: null },
+    ],
+  };
+  const p = loadProgress(s);
+  assert.deepStrictEqual(p.rows.map((r) => [r.id, r.phase]), [["a", "downloading"], ["b", "ready"]], "only members of a forming copy");
+  assert.strictEqual(p.done, 24 * g);
+  assert.strictEqual(p.total, 54 * g);
+  // Negative control: an older hub without byte counts reports no total.
+  assert.strictEqual(loadProgress({ clusters: [{ generation: 7, state: "forming" }], nodes: [{ id: "a", cluster: 7, engine: "downloading" }] }).total, null);
+});
+
+test("'no cluster serving' while nothing served is expected, not a failure", () => {
+  const { errorSplit } = require("../app.js");
+  const loading = { clusters: 0, observed_secs: 60, serving_secs: 0, requests: { demo: { not_serving: 34 } } };
+  const serving = { clusters: 1, observed_secs: 60, serving_secs: 60, requests: { internal: { not_serving: 2, "5xx": 1, "4xx": 3 } } };
+  const e = errorSplit([loading, serving]);
+  assert.strictEqual(e.expected, 34);
+  assert.strictEqual(e.failed, 3, "5xx plus not_serving while a copy was serving");
+  assert.strictEqual(e.rejected, 3);
 });

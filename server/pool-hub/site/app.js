@@ -453,7 +453,7 @@ function heroParts(s) {
   if (s && s.waiting) {
     const w = s.waiting;
     const have = w.nodes_lending ? `${machines(w.nodes_lending)} lending ${fmtGib(w.lent_bytes)} GiB. ` : "No machine is lending yet. ";
-    return [P(have), P(splitModel(w.model_name).name, true), P(` needs ${fmtGib(w.footprint_bytes)} GiB on at least ${w.min_members}.`)];
+    return [P(have), P(splitModel(w.model_name).name, true), P(` needs ${fmtGib(w.footprint_bytes)} GiB on at least ${w.min_members} machines.`)];
   }
   return [P(nodes ? `${machines(nodes)} connected. No model is loaded yet.` : "No machine is connected yet.")];
 }
@@ -535,15 +535,66 @@ const AGENT_PROMPT =
 const SVG_NS = "http://www.w3.org/2000/svg";
 const LIVE_SECS = 600;
 
-// Small line icons: hardware and operating system, no brand marks.
-const ICONS = {
-  apple: '<path d="M7 3h10v18H7z"/><path d="M10 7h4M10 17h4"/>',
-  cuda: '<rect x="3" y="7" width="18" height="10" rx="1"/><circle cx="9" cy="12" r="2.2"/><circle cx="15.5" cy="12" r="2.2"/><path d="M5 17v2M19 17v2"/>',
-  cpu: '<rect x="6" y="6" width="12" height="12" rx="1"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
-  macos: '<rect x="4" y="5" width="16" height="11" rx="1"/><path d="M2 19h20"/>',
-  windows: '<rect x="4" y="4" width="7" height="7"/><rect x="13" y="4" width="7" height="7"/><rect x="4" y="13" width="7" height="7"/><rect x="13" y="13" width="7" height="7"/>',
-  linux: '<path d="M4 6l5 5-5 5"/><path d="M12 18h8"/>',
-};
+
+/** Which of the three page states the Now view shows: `serving` (a copy
+ *  answers), `loading` (a copy is forming: download and start-up), or
+ *  `idle` (no copy: waiting for machines, or nothing to run). */
+function pageState(s) {
+  const clusters = (s && s.clusters) || [];
+  if (clusters.some((c) => c.state === "serving")) return "serving";
+  if (clusters.length) return "loading";
+  return "idle";
+}
+
+/** Download progress of the forming copies, from what each member reports.
+ *  `total` is null when no member reports byte counts (an older hub). */
+function loadProgress(s) {
+  const forming = new Set(((s && s.clusters) || []).filter((c) => c.state !== "serving").map((c) => c.generation));
+  const rows = [];
+  let done = 0, total = 0, counted = false;
+  for (const n of (s && s.nodes) || []) {
+    if (!forming.has(n.cluster)) continue;
+    const d = n.download;
+    const share = n.share_bytes || 0;
+    let row;
+    if (d && d.total_bytes > 0) {
+      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: "downloading", done: d.done_bytes, total: d.total_bytes };
+    } else if (n.engine === "ready") {
+      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: "ready", done: share, total: share };
+    } else if (n.engine === "starting") {
+      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: "starting", done: share, total: share };
+    } else {
+      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: n.engine || "waiting", done: 0, total: 0 };
+    }
+    if (row.total > 0) {
+      counted = true;
+      done += Math.min(row.done, row.total);
+      total += row.total;
+    }
+    rows.push(row);
+  }
+  return { rows, done, total: counted ? total : null };
+}
+
+/** Front-door failures over buckets, with "no cluster serving" while the
+ *  network had no copy serving kept apart: that is expected while a model
+ *  loads, not a failure. */
+function errorSplit(points) {
+  const out = { failed: 0, expected: 0, rejected: 0, server: 0, queue: 0, notServing: 0 };
+  for (const b of points || []) {
+    const quiet = !(b.clusters > 0) || (b.observed_secs > 0 && b.serving_secs < b.observed_secs);
+    for (const plan of Object.values(b.requests || {})) {
+      out.server += plan["5xx"] || 0;
+      out.queue += plan.queue_full || 0;
+      out.rejected += plan["4xx"] || 0;
+      const ns = plan.not_serving || 0;
+      if (quiet) out.expected += ns;
+      else out.notServing += ns;
+    }
+  }
+  out.failed = out.server + out.queue + out.notServing;
+  return out;
+}
 
 function boot() {
   const $ = (id) => document.getElementById(id);
@@ -563,17 +614,7 @@ function boot() {
     for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
     return e;
   };
-  const icon = (key, label) => {
-    const span = el("span", "ic");
-    span.title = label;
-    span.setAttribute("role", "img");
-    span.setAttribute("aria-label", label);
-    const svg = svgEl("svg", { viewBox: "0 0 24 24" });
-    // Fixed markup from ICONS above, never from data.
-    svg.innerHTML = ICONS[key] || ICONS.cpu;
-    span.append(svg);
-    return span;
-  };
+  const show = (id, on) => $(id).classList.toggle("hidden", !on);
 
   // Numbers tween to their new value (~400 ms, ease-out) instead of jumping.
   const tweens = new Map();
@@ -608,10 +649,28 @@ function boot() {
 
   let view = null;
   let hist = null;
+  let hour = null;
   let feedStatus = "connecting";
   let lastReqs = null;
 
-  // --- header ------------------------------------------------------------------
+  // --- tabs -------------------------------------------------------------------------
+  let tab = "now";
+  function setTab(name) {
+    tab = ["now", "history", "details"].includes(name) ? name : "now";
+    for (const v of document.querySelectorAll(".view")) v.classList.toggle("hidden", v.dataset.view !== tab);
+    for (const a of document.querySelectorAll("[data-tab]")) {
+      if (a.dataset.tab === tab) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    if (tab === "history") {
+      loadHistory();
+      requestAnimationFrame(moveSeg);
+    }
+    if (view) render(view);
+  }
+  window.addEventListener("hashchange", () => setTab(location.hash.slice(1)));
+
+  // --- header -------------------------------------------------------------------------
   for (const b of document.querySelectorAll("[data-copy]")) {
     b.addEventListener("click", async () => {
       const text = b.dataset.copy === "url" ? $("agent-url").textContent : AGENT_PROMPT;
@@ -630,7 +689,7 @@ function boot() {
     if (m.open && !m.contains(e.target)) m.open = false;
   });
 
-  // --- A. state -------------------------------------------------------------------
+  // --- 1. state ----------------------------------------------------------------------------
   function status(s) {
     if (feedStatus === "offline") return { cls: "bad", text: "Hub unreachable" };
     const clusters = s.clusters || [];
@@ -638,7 +697,7 @@ function boot() {
     if (serving && serving === clusters.length) return { cls: "ok", text: "Operational" };
     if (serving) return { cls: "ok", text: `${serving} of ${clusters.length} clusters serving` };
     if (clusters.length) return { cls: "warn", text: "Loading a model" };
-    if (s.waiting) return { cls: "warn", text: "Forming" };
+    if (s.waiting) return { cls: "warn", text: "Waiting for machines" };
     return { cls: "", text: "Idle" };
   }
 
@@ -646,10 +705,10 @@ function boot() {
     const t = s.traffic || {};
     const clusters = s.clusters || [];
     const st = status(s);
+    const state = pageState(s);
     const box = $("status");
     box.className = `status ${st.cls}`;
     setText("status-text", st.text);
-    // A request came in or finished: one soft pulse, from the data itself.
     const reqs = (t.requests_total || 0) + (t.requests_active || 0) * 1e-3;
     if (lastReqs !== null && reqs > lastReqs && st.cls === "ok" && !reduce) {
       box.classList.remove("pulse");
@@ -665,37 +724,221 @@ function boot() {
     }
     setText("note", [s._note, FEED_TEXT[feedStatus] || ""].filter(Boolean).join(" "));
 
-    const speeds = clusters.filter((c) => c.single_stream_tps > 0).map((c) => c.single_stream_tps);
-    tween("f-speed", speeds.length ? Math.max(...speeds) : NaN, fmt.rate);
-    tween("f-mem", (s.lent_bytes || 0) / GIB, (v) => fmt.num(v, v >= 100 ? 0 : 1));
-    const used = clusters.reduce((a, c) => a + (c.footprint_bytes || 0), 0);
-    setText("f-mem-sub", `${fmt.gib(used)} GiB holding models now`);
-    tween("f-nodes", s.nodes_total || s.nodes_online || 0, (v) => fmt.num(v));
-    setText("f-nodes-sub", `${fmt.num(s.nodes_lending)} lending · ${fmt.num(s.members)} in clusters`);
-    renderServed();
+    // The one figure: speed per request, only while a copy serves and has measured it.
+    const speeds = clusters.filter((c) => c.state === "serving" && c.single_stream_tps > 0).map((c) => c.single_stream_tps);
+    const hasSpeed = state === "serving" && speeds.length > 0;
+    show("speed", hasSpeed);
+    if (hasSpeed) tween("f-speed", Math.max(...speeds), fmt.rate);
+    let why = "";
+    if (state === "serving" && !hasSpeed) why = "The speed shows after the first answer.";
+    else if (state === "idle" && s.waiting) why = waitingWhy(s.waiting);
+    else if (state === "idle") why = "Machines that lend memory form a copy of a model on their own; nothing is needed from you.";
+    setText("speed-why", why);
+    show("speed-why", !!why);
 
-    renderLive(s);
-    renderSide(s, clusters);
-    renderModels(clusters, s.nodes || [], s);
+    show("loading", state === "loading");
+    show("model", state === "serving");
+    show("activity", state === "serving");
+    if (state === "loading") renderLoading(s);
+    if (state === "serving") {
+      renderModels(clusters, s.nodes || [], s);
+      drawActivity();
+    }
     renderNodes();
+    if (tab === "details") renderDetails(s);
     if (s.hub) setText("hub", `hub ${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
   }
 
-  /** The one place the page shows total tokens: the history's all-time
-   *  totals (kept across hub restarts), else the hub's own counters. */
-  function renderServed() {
-    const a = hist && hist.totals_all;
-    if (a && a.since) {
-      tween("f-tok", (a.tokens_in || 0) + (a.tokens_out || 0), fmt.compact);
-      setText("f-tok-sub", `${fmt.compact(a.tokens_in)} in · ${fmt.compact(a.tokens_out)} out · since ${fmt.day(a.since)}`);
-    } else if (view) {
-      const t = view.traffic || {};
-      tween("f-tok", (t.tokens_total || 0) + (t.prompt_tokens_total || 0), fmt.compact);
-      setText("f-tok-sub", `${fmt.compact(t.prompt_tokens_total)} in · ${fmt.compact(t.tokens_total)} out · since the hub started`);
-    }
+  function waitingWhy(w) {
+    const missing = Math.max(0, (w.footprint_bytes || 0) - (w.lent_bytes || 0));
+    const more = missing > 0 ? `${fmt.gib(missing)} GiB more lent memory` : `${Math.max(0, w.min_members - w.nodes_lending)} more lending machines`;
+    return `To serve again the network needs ${more}. It forms the copy on its own once it has it.`;
   }
 
-  // --- B. right now ---------------------------------------------------------------------
+  // --- loading -------------------------------------------------------------------------
+  const PHASE_TEXT = { downloading: "downloading", ready: "has the model", starting: "loading into memory", waiting: "waiting", stopped: "stopped", failed: "failed" };
+  function renderLoading(s) {
+    const p = loadProgress(s);
+    if (p.total) {
+      setText("load-done", fmt.gib(p.done));
+      setText("load-of", `of ${fmt.gib(p.total)} GiB in place · ${fmt.num((100 * p.done) / p.total, 0)}%`);
+      $("load-bar").style.width = `${Math.min(100, (100 * p.done) / p.total)}%`;
+    } else {
+      // TODO(stats-api): older hubs do not publish download bytes.
+      setText("load-done", "");
+      setText("load-of", "Download progress is not published by this hub yet.");
+      $("load-bar").style.width = "0";
+    }
+    const rows = p.rows.map((r) => {
+      const li = el("li", `load-row ${r.phase === "ready" ? "done" : ""}`);
+      const who = el("span", "who", publicAlias(r.id));
+      who.append(el("small", "", `${r.role || "member"} · ${HW_TEXT[r.accelerator] || r.accelerator || ""}`));
+      const m = el("div", "meter");
+      const i = el("i");
+      i.style.width = r.total ? `${Math.min(100, (100 * r.done) / r.total)}%` : "0";
+      m.append(i);
+      const what = el("span", "what", r.phase === "downloading" ? `${fmt.gib(r.done)} / ${fmt.gib(r.total)} GiB` : PHASE_TEXT[r.phase] || r.phase);
+      li.append(who, m, what);
+      return li;
+    });
+    $("load-rows").replaceChildren(...rows);
+  }
+
+  // --- 2. the model ------------------------------------------------------------------------
+  function renderModels(clusters, nodes, s) {
+    const serving = clusters.filter((c) => c.state === "serving");
+    const byCluster = new Map();
+    for (const n of nodes) {
+      if (!n.cluster) continue;
+      if (!byCluster.has(n.cluster)) byCluster.set(n.cluster, []);
+      byCluster.get(n.cluster).push(n);
+    }
+    const byModel = new Map();
+    for (const c of serving) {
+      if (!byModel.has(c.model_id)) byModel.set(c.model_id, []);
+      byModel.get(c.model_id).push(c);
+    }
+    const primary = s.model || null;
+    const cards = [];
+    for (const [modelId, list] of byModel) {
+      const m = splitModel(list[0].model_name || modelId);
+      const card = el("article", "card model");
+      const top = el("div", "model-top");
+      const id = el("div");
+      id.append(el("h3", "model-name", m.name));
+      const q = el("p", "model-quant");
+      if (m.quant) q.append(el("code", "", m.quant));
+      q.append(document.createTextNode(quantNote(m.quant)));
+      id.append(q);
+      top.append(id);
+      const qual = qualityFor(modelId);
+      if (qual) {
+        const ql = el("div", "quality");
+        ql.append(el("span", "qv", `${qual.matched}/${qual.of}`));
+        const p = el("p", "", `${qual.what}, on real tasks.`);
+        p.append(el("br"));
+        const a = el("a", "", "How it was measured");
+        a.href = qual.source;
+        p.append(a);
+        ql.append(p);
+        top.append(ql);
+      }
+      const facts = el("dl", "model-facts two");
+      const fact = (k, v, unit, tip) => {
+        const d = el("div");
+        const dt = el("dt");
+        const label = el("span", "tip", k);
+        label.dataset.tip = tip;
+        label.tabIndex = 0;
+        dt.append(label);
+        const dd = el("dd");
+        dd.append(el("span", "num", v));
+        if (unit) dd.append(el("span", "unit", unit));
+        d.append(dt, dd);
+        facts.append(d);
+      };
+      const info = primary && primary.id === modelId ? primary : null;
+      // TODO(stats-api): context is published for the main model only.
+      if (info) fact("Context", fmt.compact(info.context), "tokens", "How much text the model can read at once, question and answer together.");
+      fact("Memory per copy", fmt.gib(list[0].footprint_bytes), "GiB", "What one complete copy of the model takes across its machines.");
+      const reps = el("div", `replicas ${list.length > 3 ? "many" : ""}`);
+      for (const c of list) reps.append(replica(c, (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : (b.share_bytes || 0) - (a.share_bytes || 0)))));
+      card.append(top, facts, reps);
+      cards.push(card);
+    }
+    $("model-cards").replaceChildren(...cards);
+  }
+
+  /** One copy of the model: the landing's "split by layers across machines". */
+  function replica(c, members) {
+    const rep = el("div", "replica");
+    const head = el("p", "replica-head");
+    head.append(el("span", "rid", clusterLabel(c.generation)), document.createTextNode(`${c.machines} machines, one copy of the model`));
+    const bar = el("div", "split-bar");
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", `The model's layers split over ${c.machines} machines`);
+    const wires = el("div", "wires");
+    wires.setAttribute("aria-hidden", "true");
+    const cardsRow = el("div", "split-nodes");
+    const colour = (x, i) => (x.role === "head" ? "var(--amber)" : i % 2 ? "var(--blue-2)" : "var(--blue)");
+    const add = (flex, colourValue, title, b, sub, cls) => {
+      const seg = el("i");
+      seg.style.flex = flex;
+      seg.style.background = colourValue;
+      if (title) seg.title = title;
+      bar.append(seg);
+      const w = el("span");
+      w.style.flex = flex;
+      wires.append(w);
+      const card = el("div", `split-node ${cls || ""}`);
+      card.style.setProperty("--c", colourValue);
+      card.style.flex = flex;
+      card.append(el("b", "", b), el("span", "", sub));
+      if (title) card.title = title;
+      cardsRow.append(card);
+    };
+    members.forEach((x, i) => {
+      const lat = x.link && x.link.ms_per_wait ? ` · ${fmt.num(x.link.ms_per_wait, 0)} ms per round trip (${x.link.path})` : "";
+      add(`${Math.max(1, x.share_bytes || 1)} 1 0`, colour(x, i), `${publicAlias(x.id)} · ${fmt.gib(x.share_bytes)} GiB of the model${lat}`, `${fmt.gib(x.share_bytes)} GiB`, `${x.role === "head" ? "Head" : "Worker"} · ${HW_TEXT[x.accelerator] || x.accelerator}`);
+    });
+    const missing = (c.machines || 0) - members.length;
+    if (missing > 0) {
+      const avg = members.length ? members.reduce((a, x) => a + (x.share_bytes || 0), 0) / members.length : 1;
+      add(`${Math.max(1, avg * missing)} 1 0`, "var(--line-2)", "", `+${missing}`, "beyond the public list", "more");
+    }
+    rep.append(head, bar, wires, cardsRow);
+    return rep;
+  }
+
+  // --- 3. activity ------------------------------------------------------------------------
+  const charts = {};
+  function chartOf(name, root) {
+    if (!charts[name]) {
+      const box = root.querySelector(".plot-box");
+      charts[name] = { svg: root.querySelector("svg"), tip: root.querySelector(".ctip"), data: null };
+      box.addEventListener("pointermove", (e) => hover(name, e));
+      box.addEventListener("pointerleave", () => hover(name, null));
+    }
+    return charts[name];
+  }
+
+  /** Output tokens per minute over the last hour: one series, one colour,
+   *  two reference lines. */
+  function drawActivity() {
+    const c = chartOf("act", $("activity"));
+    const pts = (hour && hour.points) || [];
+    const done = pts.filter((b) => b.t + b.secs <= hour.now);
+    const W = Math.max(200, c.svg.clientWidth || 800), H = 200, top = 18;
+    c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const values = done.map((b) => (b.tokens_out || 0) / Math.max(1, b.secs / 60));
+    const kids = [];
+    if (!values.some((v) => v > 0)) {
+      const e = svgEl("text", { x: W / 2, y: H / 2, class: "empty", "text-anchor": "middle" });
+      e.textContent = done.length ? "No answers in the last hour." : "Collecting the first minutes.";
+      kids.push(e);
+      c.svg.replaceChildren(...kids);
+      c.data = null;
+      setText("act-from", "");
+      return;
+    }
+    const max = niceMax(Math.max(...values) * 1.02);
+    for (const f of [1, 0.5]) {
+      const y = top + (H - top - 1) * (1 - f);
+      kids.push(svgEl("line", { x1: 0, x2: W, y1: y + 0.5, y2: y + 0.5, class: "ref" }));
+      const t = svgEl("text", { x: 0, y: y - 4, class: "ref-t" });
+      t.textContent = `${fmt.compact(max * f)}${f === 1 ? " tokens/min" : ""}`;
+      kids.push(t);
+    }
+    kids.push(svgEl("line", { x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, class: "zero" }));
+    const d = linePath(values, W, H - top - 1, max).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + top).toFixed(1)}`);
+    kids.push(svgEl("path", { d: areaTo(d, H), class: "a-out" }), svgEl("path", { d, class: "l-out" }));
+    const cursor = svgEl("line", { x1: 0, x2: 0, y1: 0, y2: H, class: "cursor", visibility: "hidden" });
+    kids.push(cursor);
+    c.svg.replaceChildren(...kids);
+    c.data = { ts: done.map((b) => b.t), W, bars: false, cursor, rows: (i) => [[`${fmt.compact(values[i])} out`, "t-out"], ["tokens per minute", ""]] };
+    setText("act-from", done.length ? fmt.clock(done[0].t) : "");
+  }
+
   function areaTo(line, y) {
     if (!line) return "";
     return line
@@ -708,96 +951,80 @@ function boot() {
       })
       .join(" ");
   }
-  function lastPoint(line) {
-    const m = (line || "").match(/([\d.]+),([\d.]+)\s*$/);
-    return m ? [Number(m[1]), Number(m[2])] : null;
-  }
 
-  /** Faint reference lines with their value at the start of the line. */
-  function refs(g, W, lines, cls) {
-    const kids = [];
-    for (const r of lines) {
-      kids.push(svgEl("line", { x1: 0, x2: W, y1: r.y + 0.5, y2: r.y + 0.5, class: "ref" }));
-      const t = svgEl("text", { x: 0, y: r.y - 4, class: cls || "ref-t" });
-      t.textContent = r.label;
-      kids.push(t);
+  /** The value under the pointer, in a tooltip; nothing stays drawn after. */
+  function hover(name, e) {
+    const c = charts[name];
+    const d = c && c.data;
+    if (!d || !d.ts.length || !e) {
+      if (c) c.tip.classList.remove("on");
+      if (d) d.cursor.setAttribute("visibility", "hidden");
+      return;
     }
-    g.replaceChildren(...kids);
+    const r = c.svg.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * d.W;
+    const n = d.ts.length;
+    const i = d.bars ? Math.max(0, Math.min(n - 1, Math.floor(x / (d.W / n)))) : Math.max(0, Math.min(n - 1, Math.round(x / (n > 1 ? d.W / (n - 1) : d.W))));
+    const cx = d.bars ? (i + 0.5) * (d.W / n) : i * (n > 1 ? d.W / (n - 1) : d.W);
+    d.cursor.setAttribute("x1", cx);
+    d.cursor.setAttribute("x2", cx);
+    d.cursor.setAttribute("visibility", "visible");
+    const kids = [el("span", "w", whenOf(d.ts[i]))];
+    for (const [text, cls] of d.rows(i)) kids.push(el("span", cls, text), document.createTextNode(" "));
+    c.tip.replaceChildren(...kids);
+    c.tip.classList.add("on");
+    const px = (cx / d.W) * r.width;
+    const w = c.tip.offsetWidth;
+    c.tip.style.transform = `translate(${Math.round(px + 14 + w > r.width ? px - w - 14 : px + 14)}px, 8px)`;
   }
 
-  function renderLive(s) {
-    const t = s.traffic || {};
-    const svg = $("live");
-    const W = Math.max(200, svg.clientWidth || 800), H = 240, mid = 150, top = 16, bottom = H - 6;
-    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    const samples = (s.history || []).filter((h) => Number.isFinite(h.t));
-    const end = samples.length ? Math.max(...samples.map((h) => h.t)) : Math.floor(Date.now() / 1000);
-    const t0 = end - LIVE_SECS;
-    const recent = samples.filter((h) => h.t >= t0);
-    const out = recent.map((h) => ({ t: h.t, v: h.tokens_per_sec }));
-    const hasIn = recent.some((h) => Number.isFinite(h.prompt_tokens_per_sec));
-    const inp = hasIn ? recent.map((h) => ({ t: h.t, v: h.prompt_tokens_per_sec })) : [];
-    const outMax = niceMax(Math.max(1, ...out.map((p) => p.v || 0)) * 1.05);
-    const inMax = niceMax(Math.max(1, ...inp.map((p) => p.v || 0)) * 1.05);
-    const labW = 120;
-    const plotW = W - labW;
-    const upH = mid - top, downH = bottom - mid;
-    // Output grows up from the zero line, input down from it; each its own scale.
-    const lo = timePath(out, t0, end, plotW, upH, outMax, 30).replace(/([ML])([\d.]+),([\d.]+)/g, (_, c, x, y) => `${c}${x},${(Number(y) + top).toFixed(1)}`);
-    const li = hasIn ? timePath(inp, t0, end, plotW, downH, inMax, 30).replace(/([ML])([\d.]+),([\d.]+)/g, (_, c, x, y) => `${c}${x},${(mid + downH - Number(y)).toFixed(1)}`) : "";
-    $("live-out").setAttribute("d", lo);
-    $("live-out-a").setAttribute("d", areaTo(lo, mid));
-    $("live-in").setAttribute("d", li);
-    $("live-in-a").setAttribute("d", areaTo(li, mid));
-    refs($("live-ref"), plotW, [
-      { y: top, label: `${fmt.compact(outMax)} tok/s out` },
-      { y: top + upH / 2, label: fmt.compact(outMax / 2) },
-      ...(hasIn ? [{ y: bottom, label: `${fmt.compact(inMax)} tok/s in` }] : []),
-    ]);
-    const z = $("live-zero");
-    z.setAttribute("x1", 0);
-    z.setAttribute("x2", plotW);
-    z.setAttribute("y1", mid + 0.5);
-    z.setAttribute("y2", mid + 0.5);
-    const po = lastPoint(lo) || [plotW, mid];
-    const pi = lastPoint(li) || [plotW, mid];
-    const lab = (id, y, text) => {
-      const e = $(id);
-      e.setAttribute("x", W);
-      e.setAttribute("y", Math.max(12, Math.min(H - 2, y)));
-      setText(e, text);
-    };
-    lab("live-out-t", Math.min(po[1], mid) - 6, `${fmt.rate(t.tokens_per_sec)} tok/s out`);
-    lab("live-in-t", Math.max(pi[1], mid) + 16, hasIn ? `${fmt.rate(t.prompt_tokens_per_sec)} tok/s in` : "");
-    // Context for a quiet stretch: no samples (the hub had just started), or no traffic.
-    const gap = $("live-gap");
-    const first = recent.length ? recent[0].t : null;
-    const firstBusy = recent.find((h) => (h.tokens_per_sec || 0) > 0 || (h.prompt_tokens_per_sec || 0) > 0);
-    let text = "";
-    if (!recent.length) text = "No measurements yet.";
-    else if (first - t0 > 90) text = `No data before ${fmt.clock(first)}`;
-    else if (!firstBusy) text = "No traffic in the last 10 minutes";
-    else if (firstBusy.t - t0 > 120) text = `No traffic before ${fmt.clock(firstBusy.t)}`;
-    gap.setAttribute("x", 8);
-    gap.setAttribute("y", mid - 10);
-    setText(gap, text);
+  // --- 4. machines ------------------------------------------------------------------------
+  $("node-filter").addEventListener("input", () => renderNodes());
+
+  function renderNodes() {
+    if (!view) return;
+    const all = view.nodes || [];
+    const clusters = view.clusters || [];
+    const total = view.nodes_total || all.length;
+    show("node-filter", all.length > 12);
+    const filtered = all.length > 12 ? filterNodes(all, $("node-filter").value, "", clusters) : all;
+    const shown = sortNodes(filtered, "status", 1, clusters);
+    const td = (cls, text) => el("td", cls, text);
+    const rows = shown.map((n) => {
+      const st = nodeStatus(n, clusters);
+      const tr = el("tr", `s-${st.group}`);
+      const id = td("nid", publicAlias(n.id));
+      const upd = updateLine(n);
+      id.title = `version ${shortVersion(n.version) || "unknown"}` + (upd ? `\n${upd}` : "");
+      const role = td("role");
+      role.append(el("span", `chip-role ${n.role || "standby"}`, n.role || "standby"));
+      const state = td("st");
+      const sp = el("span", `state ${st.group}`);
+      sp.append(el("i"), document.createTextNode(st.text));
+      state.append(sp);
+      tr.append(
+        id,
+        td("hw", HW_TEXT[n.accelerator] || n.accelerator || "–"),
+        td("mem r num", n.lending ? `${fmt.gib(sharedBytes(n))} GiB` : "–"),
+        role,
+        td("up r num", fmt.duration(n.online_secs)),
+        state,
+      );
+      return tr;
+    });
+    $("node-rows").replaceChildren(...rows);
+    $("node-scroll").classList.toggle("tall", shown.length > 14);
+    setText("node-count", all.length < total ? `${fmt.num(all.length)} of ${fmt.num(total)}` : fmt.num(total));
+    show("empty", all.length === 0);
+    show("node-scroll", all.length > 0);
   }
 
-  function renderSide(s, clusters) {
+  // --- details ------------------------------------------------------------------------------
+  function renderDetails(s) {
     const t = s.traffic || {};
+    const clusters = s.clusters || [];
     const slots = clusters.reduce((a, c) => a + (c.slots || 0), 0);
     const busy = clusters.reduce((a, c) => a + (c.requests_active || 0), 0);
-    setText("n-slots", `${busy}/${slots}`);
-    const pips = $("n-pips");
-    if (slots <= 24) {
-      const kids = [];
-      for (let i = 0; i < slots; i++) kids.push(el("i", i < busy ? "on" : ""));
-      pips.replaceChildren(...kids);
-    } else pips.replaceChildren();
-    tween("n-out", t.tokens_per_sec || 0, fmt.rate);
-    tween("n-cap", t.capacity_tps || 0, fmt.rate);
-    tween("n-rpm", t.requests_per_min || 0, (v) => fmt.num(v, v && v < 10 ? 1 : 0));
-    // Transport details.
     const paths = {};
     let waits = 0, waitMs = 0;
     for (const n of s.nodes || []) {
@@ -806,249 +1033,79 @@ function boot() {
       waits += n.link.waits || 0;
       waitMs += n.link.wait_ms || 0;
     }
-    setText("t-links", ["direct", "relay", "hub"].filter((p) => paths[p]).map((p) => `${paths[p]} ${p}`).join(" · ") || "–");
-    setText("t-wait", waits ? `${fmt.num(waitMs / waits, 0)} ms` : "–");
-    setText("t-relay", `${fmt.bytes(t.relay_bytes)} · ${fmt.num(t.links_active)} open`);
-    setText("t-reqs", fmt.num(t.requests_total));
-    if (s.hub) setText("t-hub", `${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
-  }
-
-  // --- C. the model ------------------------------------------------------------------------
-  function renderModels(clusters, nodes, s) {
-    const box = $("model-cards");
-    if (!clusters.length) {
-      const w = s.waiting;
-      const card = el("div", "card waiting");
-      if (w) {
-        card.append(
-          el("h3", "", `Next: ${splitModel(w.model_name).name}`),
-          el("p", "", `It needs ${fmt.gib(w.footprint_bytes)} GiB on at least ${w.min_members} machines. ${w.nodes_lending} machine${w.nodes_lending === 1 ? "" : "s"} lend ${fmt.gib(w.lent_bytes)} GiB now. The network forms the cluster on its own once the memory is there.`),
-        );
-        const m = el("div", "meter");
-        const i = el("i");
-        i.style.width = `${w.footprint_bytes ? Math.min(100, (100 * w.lent_bytes) / w.footprint_bytes) : 0}%`;
-        m.append(i);
-        card.append(m);
-      } else {
-        card.append(el("h3", "", "No model is loaded"), el("p", "", "The network loads one when enough machines lend memory for it."));
-      }
-      box.replaceChildren(card);
-      return;
-    }
-    const byCluster = new Map();
-    for (const n of nodes) {
-      if (!n.cluster) continue;
-      if (!byCluster.has(n.cluster)) byCluster.set(n.cluster, []);
-      byCluster.get(n.cluster).push(n);
-    }
-    const byModel = new Map();
-    for (const c of clusters) {
-      if (!byModel.has(c.model_id)) byModel.set(c.model_id, []);
-      byModel.get(c.model_id).push(c);
-    }
-    const primary = s.model || null;
-    const cards = [];
-    for (const [modelId, list] of byModel) {
-      const m = splitModel(list[0].model_name || modelId);
-      const card = el("article", "card model");
-      // Top: identity on the left, the quality check on the right.
-      const top = el("div", "model-top");
-      const id = el("div");
-      id.append(el("h3", "model-name", m.name));
-      const q = el("p", "model-quant");
-      if (m.quant) q.append(el("code", "", m.quant));
-      q.append(document.createTextNode(quantNote(m.quant)));
-      id.append(q);
-      const qual = qualityFor(modelId);
-      const ql = el("div", `quality ${qual ? "" : "none"}`);
-      if (qual) {
-        ql.append(el("span", "qv", `${qual.matched}/${qual.of}`));
-        const p = el("p", "", `${qual.what}, on real tasks.`);
-        p.append(el("br"));
-        const a = el("a", "", "How it was measured");
-        a.href = qual.source;
-        p.append(a);
-        ql.append(p);
-      } else {
-        ql.append(el("p", "", "No published quality check for this model yet."));
-      }
-      top.append(id, ql);
-      // One row of four facts, on one baseline.
-      const facts = el("dl", "model-facts");
-      const fact = (k, v, unit, tip) => {
-        const d = el("div", "tip");
-        d.dataset.tip = tip;
-        d.tabIndex = 0;
-        const dd = el("dd");
-        dd.append(el("span", "num", v));
-        if (unit) dd.append(el("span", "unit", unit));
+    const m = s.model;
+    const items = [
+      ["Output now", `${fmt.rate(t.tokens_per_sec)}`, "tok/s"],
+      ["Input now", Number.isFinite(t.prompt_tokens_per_sec) ? fmt.rate(t.prompt_tokens_per_sec) : "–", "tok/s"],
+      ["Capacity, estimated", fmt.rate(t.capacity_tps), "tok/s"],
+      ["Requests", fmt.num(t.requests_per_min, t.requests_per_min && t.requests_per_min < 10 ? 1 : 0), "/min"],
+      ["Slots busy", `${busy}/${slots}`, ""],
+      ["Network memory", fmt.gib(s.lent_bytes), "GiB lent"],
+      ["Machines", `${fmt.num(s.nodes_total || s.nodes_online)}`, `${fmt.num(s.nodes_lending)} lending`],
+      ["Parameters", m ? fmt.num(m.params_total_b) : "–", m ? (m.params_active_b && m.params_active_b < m.params_total_b ? `B, ${fmt.num(m.params_active_b)}B active` : "B") : ""],
+      ["Copies", String(clusters.length), clusters.length === 1 ? "cluster" : "clusters"],
+      ["Model links", ["direct", "relay", "hub"].filter((p) => paths[p]).map((p) => `${paths[p]} ${p}`).join(" · ") || "–", ""],
+      ["Wait per round trip", waits ? fmt.num(waitMs / waits, 0) : "–", waits ? "ms" : ""],
+      ["Hub relay traffic", fmt.bytes(t.relay_bytes), `${fmt.num(t.links_active)} open`],
+      ["Requests since the hub started", fmt.num(t.requests_total), ""],
+      // TODO(stats-api): the queue length is only in the authenticated /metrics.
+      ["Queue at the front door", "not published", ""],
+      ["Hub", s.hub ? `${s.hub.version}` : "–", s.hub ? `protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}` : ""],
+    ];
+    $("details").replaceChildren(
+      ...items.map(([k, v, u]) => {
+        const d = el("div");
+        const dd = el("dd", v === "not published" ? "txt" : "", v);
+        if (u) dd.append(el("span", "unit", u));
         d.append(el("dt", "", k), dd);
-        facts.append(d);
-      };
-      const info = primary && primary.id === modelId ? primary : null;
-      // TODO(stats-api): context and parameters are published for the main model only.
-      fact("Context", info ? fmt.compact(info.context) : "–", info ? "tokens" : "", "How much text the model can read at once, question and answer together.");
-      fact("Parameters", info ? fmt.num(info.params_total_b) : "–", info ? (info.params_active_b && info.params_active_b < info.params_total_b ? `B, ${fmt.num(info.params_active_b)}B active` : "B") : "", "The model's size. Mixture-of-experts models use only part of it per token.");
-      fact("Memory per copy", fmt.gib(list[0].footprint_bytes), "GiB", "What one complete copy of the model takes across its machines.");
-      fact("Copies", String(list.length), list.length === 1 ? "cluster" : "clusters", "Each copy is a cluster: the whole model split over several machines. More copies answer more requests at once.");
-
-      const reps = el("div", `replicas ${list.length > 4 ? "many" : ""}`);
-      for (const c of list) reps.append(replica(c, (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : (b.share_bytes || 0) - (a.share_bytes || 0)))));
-      card.append(top, facts, reps);
-      cards.push(card);
-    }
-    box.replaceChildren(...cards);
-  }
-
-  /** One copy of the model: the landing's "split by layers across machines"
-   *  (a bar, dashed wires, a card per machine), from the real split. */
-  function replica(c, members) {
-    const rep = el("div", "replica");
-    const head = el("div", "replica-head");
-    const left = el("span");
-    left.append(el("span", "rid", clusterLabel(c.generation)), el("span", `rstate ${c.state === "serving" ? "ok" : ""}`, `${c.state === "serving" ? "● " : "○ "}${STATE_TEXT[c.state] || c.state}`), document.createTextNode(`${c.machines} machines`));
-    const stats = el("span", "rstats");
-    const stat = (label, value, cls) => {
-      const sp = el("span");
-      sp.append(el("b", cls || "", value), document.createTextNode(` ${label}`));
-      return sp;
-    };
-    stats.append(
-      stat("slots busy", `${c.requests_active || 0}/${c.slots || 0}`),
-      stat("tok/s out now", Number.isFinite(c.tokens_per_sec) ? fmt.rate(c.tokens_per_sec) : "–", "t-out"),
-      stat("tok/s per request", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "–"),
+        return d;
+      }),
     );
-    head.append(left, stats);
-    const bar = el("div", "split-bar");
-    bar.setAttribute("role", "img");
-    bar.setAttribute("aria-label", `The model's layers split over ${c.machines} machines`);
-    const wires = el("div", "wires");
-    wires.setAttribute("aria-hidden", "true");
-    const cardsRow = el("div", "split-nodes");
-    const colour = (x, i) => (x.role === "head" ? "var(--amber)" : i % 2 ? "var(--blue-2)" : "var(--blue)");
-    members.forEach((x, i) => {
-      const flex = `${Math.max(1, x.share_bytes || 1)} 1 0`;
-      const seg = el("i");
-      seg.style.flex = flex;
-      seg.style.background = colour(x, i);
-      seg.title = `${publicAlias(x.id)} · ${fmt.gib(x.share_bytes)} GiB of layers`;
-      bar.append(seg);
-      const w = el("span");
-      w.style.flex = flex;
-      wires.append(w);
-      const card = el("div", "split-node");
-      card.style.setProperty("--c", colour(x, i));
-      card.style.flex = flex;
-      const lat = x.role === "head" ? "runs the engine" : x.link && x.link.ms_per_wait ? `${fmt.num(x.link.ms_per_wait, 0)} ms per round trip` : x.link ? `${x.link.path} link` : "holds layers";
-      card.append(el("b", "", `${publicAlias(x.id)} · ${fmt.gib(x.share_bytes)} GiB`), el("span", "", `${x.role === "head" ? "Head" : "Worker"}, ${HW_TEXT[x.accelerator] || x.accelerator}; ${lat}`));
-      card.title = `${publicAlias(x.id)} · ${x.role} · ${HW_TEXT[x.accelerator] || x.accelerator} · ${fmt.gib(x.share_bytes)} GiB of the model${x.link ? ` · ${x.link.path} link` : ""}`;
-      cardsRow.append(card);
-    });
-    const missing = (c.machines || 0) - members.length;
-    if (missing > 0) {
-      const avg = members.length ? members.reduce((a, x) => a + (x.share_bytes || 0), 0) / members.length : 1;
-      const flex = `${Math.max(1, avg * missing)} 1 0`;
-      const seg = el("i");
-      seg.style.flex = flex;
-      seg.style.background = "var(--line-2)";
-      bar.append(seg);
-      const w = el("span");
-      w.style.flex = flex;
-      wires.append(w);
-      const card = el("div", "split-node more");
-      card.style.flex = flex;
-      card.append(el("b", "", `+${missing} machine${missing === 1 ? "" : "s"}`), el("span", "", "beyond the public list"));
-      cardsRow.append(card);
-    }
-    rep.append(head, bar, wires, cardsRow);
-    return rep;
+    $("detail-clusters").replaceChildren(
+      ...(clusters.length
+        ? clusters.map((c) => {
+            const r = el("div", "cl-row");
+            const kv = (k, v) => {
+              const sp = el("span");
+              sp.append(el("b", "", v), document.createTextNode(` ${k}`));
+              return sp;
+            };
+            r.append(
+              el("b", "", clusterLabel(c.generation)),
+              el("span", "", `${splitModel(c.model_name).name} · ${STATE_TEXT[c.state] || c.state}`),
+              kv("machines", String(c.machines)),
+              kv("slots busy", `${c.requests_active || 0}/${c.slots || 0}`),
+              kv("tok/s out now", Number.isFinite(c.tokens_per_sec) ? fmt.rate(c.tokens_per_sec) : "–"),
+              kv("tok/s per request", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "–"),
+              kv("GiB used of", `${fmt.gib(c.footprint_bytes)}`),
+              kv("GiB lent", fmt.gib(c.lent_bytes)),
+            );
+            return r;
+          })
+        : [el("p", "note", "No cluster is running.")]),
+    );
+    $("detail-nodes").replaceChildren(
+      ...(s.nodes || []).map((n) => {
+        const tr = el("tr");
+        const td = (cls, text) => el("td", cls, text);
+        tr.append(
+          td("nid", publicAlias(n.id)),
+          td("os", OS_TEXT[n.os] || n.os || "–"),
+          td("r num", `${fmt.gib(n.ram_bytes)} GiB`),
+          td("r num", n.lending ? `${fmt.gib(sharedBytes(n))} GiB` : "–"),
+          td("r num", n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB` : "–"),
+          td("clu", n.cluster ? clusterLabel(n.cluster) : "–"),
+          td("", n.link ? `${n.link.path}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms` : ""}` : n.role === "head" ? "engine" : "–"),
+          td("num", shortVersion(n.version) || "–"),
+        );
+        return tr;
+      }),
+    );
   }
 
-  // --- E. machines ----------------------------------------------------------------------------
-  let sortKey = "contrib";
-  for (const b of document.querySelectorAll("[data-sort]")) {
-    b.addEventListener("click", () => {
-      sortKey = b.dataset.sort;
-      for (const o of document.querySelectorAll("[data-sort]")) o.setAttribute("aria-pressed", String(o === b));
-      renderNodes();
-    });
-  }
-  $("node-filter").addEventListener("input", () => renderNodes());
-
-  function renderNodes() {
-    if (!view) return;
-    const all = view.nodes || [];
-    const clusters = view.clusters || [];
-    const total = view.nodes_total || all.length;
-    const newest = newestVersion(all);
-    $("node-filter").classList.toggle("hidden", all.length <= 12);
-    const filtered = all.length > 12 ? filterNodes(all, $("node-filter").value, "", clusters) : all;
-    const shown = sortNodes(filtered, sortKey, -1, clusters);
-    const maxShared = Math.max(1, ...all.map((n) => (n.lending ? sharedBytes(n) : 0)));
-    const td = (cls, text) => el("td", cls, text);
-    const rows = shown.map((n, i) => {
-      const st = nodeStatus(n, clusters);
-      const tr = el("tr", `s-${st.group}`);
-      const id = td("nid", publicAlias(n.id));
-      const upd = updateLine(n);
-      id.title = `version ${shortVersion(n.version) || "unknown"}` + (upd ? `\n${upd}` : "");
-      if (updatePending(n, newest)) {
-        const chip = el("span", "upd", "update");
-        chip.title = `Runs ${shortVersion(n.version)}; the network runs ${shortVersion(newest)}`;
-        id.append(chip);
-      }
-      const shared = n.lending ? sharedBytes(n) : 0;
-      const memc = td("memc");
-      const mc = el("div", "memcell");
-      const mv = el("span", "mv");
-      mv.append(el("b", "", fmt.gib(n.share_bytes || 0)), document.createTextNode(` / ${fmt.gib(shared)} GiB`));
-      const bar = el("span", "bar");
-      const lent = el("i");
-      lent.style.width = `${(100 * shared) / maxShared}%`;
-      const alloc = el("i", "alloc");
-      alloc.style.width = `${(100 * (n.share_bytes || 0)) / maxShared}%`;
-      bar.append(lent, alloc);
-      mc.append(mv, bar);
-      mc.title = `${fmt.gib(n.ram_bytes)} GiB in the machine · ${fmt.gib(shared)} GiB lent · ${fmt.gib(n.share_bytes || 0)} GiB holding model layers`;
-      memc.append(mc);
-      const role = td("role");
-      role.append(el("span", `chip-role ${n.role || "standby"}`, n.role || "standby"));
-      const c = contribution(n);
-      const state = td("st");
-      const sp = el("span", `state ${st.group}`);
-      sp.append(el("i"), document.createTextNode(st.text));
-      state.append(sp);
-      tr.append(
-        td("rank r", String(i + 1)),
-        id,
-        td("hw", HW_TEXT[n.accelerator] || n.accelerator || "–"),
-        td("os", OS_TEXT[n.os] || n.os || "–"),
-        memc,
-        role,
-        td("clu", n.cluster ? clusterLabel(n.cluster) : "–"),
-        // TODO(stats-api): cumulative uptime per node; the feed only has this session's.
-        td("up r num", fmt.duration(n.online_secs)),
-        // TODO(stats-api): tokens served per node, cumulative.
-        td(`contrib r num ${c ? "" : "dim"}`, c ? fmt.num(c, c < 10 ? 1 : 0) : "–"),
-        state,
-      );
-      return tr;
-    });
-    $("node-rows").replaceChildren(...rows);
-    $("node-scroll").classList.toggle("tall", shown.length > 14);
-    setText("node-count", all.length < total ? `${fmt.num(all.length)} of ${fmt.num(total)}` : fmt.num(total));
-    $("empty").classList.toggle("hidden", all.length > 0);
-  }
-
-  // --- D. history ----------------------------------------------------------------------------
+  // --- history tab ------------------------------------------------------------------------
   let windowName = "6h";
-  const big = {};
-  for (const f of document.querySelectorAll("[data-chart]")) {
-    const box = f.querySelector(".plot-box");
-    big[f.dataset.chart] = { fig: f, svg: f.querySelector("svg"), tip: f.querySelector(".ctip"), from: f.querySelector(".from"), data: null };
-    box.addEventListener("pointermove", (e) => hoverBig(f.dataset.chart, e));
-    box.addEventListener("pointerleave", () => hoverBig(f.dataset.chart, null));
-  }
+  const whenOf = (t) => (windowName === "1h" || windowName === "6h" || tab === "now" ? fmt.clock(t) : fmt.dayTime(t));
 
   function moveSeg() {
     const on = document.querySelector('#seg [aria-pressed="true"]');
@@ -1058,12 +1115,8 @@ function boot() {
     bg.style.transform = `translateX(${on.offsetLeft - 3}px)`;
   }
 
-  const whenOf = (t) => (windowName === "1h" || windowName === "6h" ? fmt.clock(t) : fmt.dayTime(t));
-
-  /** Tokens per minute as bars: output above the zero line, input below,
-   *  each half with its own scale and reference lines. */
   function drawTokens(ts, up, down) {
-    const c = big.tokens;
+    const c = chartOf("tokens", document.querySelector('[data-chart="tokens"]'));
     const W = Math.max(200, c.svg.clientWidth || 600), H = 240, mid = 132, top = 18, bottom = H - 4;
     c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const upH = mid - top, downH = bottom - mid;
@@ -1102,12 +1155,11 @@ function boot() {
     kids.push(svgEl("line", { x1: 0, x2: W, y1: mid + 0.5, y2: mid + 0.5, class: "zero" }));
     const z = svgEl("text", { x: W, y: mid + 4, class: "ref-t", "text-anchor": "end", dy: "0.35em" });
     z.textContent = "0";
-    kids.push(z);
     const a1 = svgEl("text", { x: W, y: top - 4, class: "axis-out", "text-anchor": "end" });
     a1.textContent = "OUTPUT ↑";
     const a2 = svgEl("text", { x: W, y: bottom - 6, class: "axis-in", "text-anchor": "end" });
     a2.textContent = "INPUT ↓";
-    kids.push(a1, a2);
+    kids.push(z, a1, a2);
     if (!anyTok) {
       const e = svgEl("text", { x: W / 2, y: mid - 24, class: "empty", "text-anchor": "middle" });
       e.textContent = "No tokens in this window.";
@@ -1120,7 +1172,7 @@ function boot() {
   }
 
   function drawRate(ts, mean, median) {
-    const c = big.rate;
+    const c = chartOf("rate", document.querySelector('[data-chart="rate"]'));
     const W = Math.max(200, c.svg.clientWidth || 400), H = 240, top = 18;
     c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const max = niceMax(Math.max(1, ...mean.filter(Number.isFinite), ...median.filter(Number.isFinite)) * 1.02);
@@ -1151,76 +1203,44 @@ function boot() {
     c.data = { ts, W, bars: false, cursor, rows: (i) => [[`${Number.isFinite(mean[i]) ? fmt.rate(mean[i]) : "–"} mean`, "t-out"], [`${Number.isFinite(median[i]) ? fmt.rate(median[i]) : "–"} median`, ""], ["tok/s while serving", ""]] };
   }
 
-  /** The value under the pointer, in a tooltip; nothing stays drawn after. */
-  function hoverBig(name, e) {
-    const c = big[name];
-    const d = c.data;
-    if (!d || !d.ts.length || !e) {
-      c.tip.classList.remove("on");
-      if (d) d.cursor.setAttribute("visibility", "hidden");
-      return;
-    }
-    const r = c.svg.getBoundingClientRect();
-    const x = ((e.clientX - r.left) / r.width) * d.W;
-    const n = d.ts.length;
-    const i = d.bars ? Math.max(0, Math.min(n - 1, Math.floor(x / (d.W / n)))) : Math.max(0, Math.min(n - 1, Math.round(x / (n > 1 ? d.W / (n - 1) : d.W))));
-    const cx = d.bars ? (i + 0.5) * (d.W / n) : i * (n > 1 ? d.W / (n - 1) : d.W);
-    d.cursor.setAttribute("x1", cx);
-    d.cursor.setAttribute("x2", cx);
-    d.cursor.setAttribute("visibility", "visible");
-    const kids = [el("span", "w", whenOf(d.ts[i]))];
-    for (const [text, cls] of d.rows(i)) {
-      const s = el("span", cls, text);
-      kids.push(s, document.createTextNode(" "));
-    }
-    c.tip.replaceChildren(...kids);
-    c.tip.classList.add("on");
-    const px = (cx / d.W) * r.width;
-    const w = c.tip.offsetWidth;
-    c.tip.style.transform = `translate(${Math.round(px + 14 + w > r.width ? px - w - 14 : px + 14)}px, 8px)`;
-  }
-
-  /** A step series across the whole tile, from the first bucket to now. */
+  /** A step series inside its tile, from the first bucket to now. */
   function spark(key, pts, values, cls, t1) {
     const svg = document.querySelector(`.spark[data-key="${key}"] svg`);
     const W = Math.max(100, svg.clientWidth || 200), H = 56;
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const series = pts.map((b, i) => ({ t: b.t, v: values[i] })).filter((p) => Number.isFinite(p.v));
     if (series.length < 2) {
-      const t = svgEl("text", { x: 20, y: H / 2, class: "empty" });
+      const t = svgEl("text", { x: 0, y: H / 2, class: "empty" });
       t.textContent = "Not enough data yet.";
       svg.replaceChildren(t);
       return;
     }
     const t0 = series[0].t;
     const lo = Math.min(...series.map((p) => p.v)), hi = Math.max(...series.map((p) => p.v));
-    const pad = 10;
+    const pad = 8;
     let d;
-    if (hi === lo) {
-      // Constant: a straight line across, at mid height.
-      d = `M0,${H / 2} L${W},${H / 2}`;
-    } else {
+    if (hi === lo) d = `M0,${H / 2} L${W},${H / 2}`;
+    else {
       const pathPts = series.concat([{ t: t1, v: series[series.length - 1].v }]).map((p) => ({ t: p.t, v: p.v - lo }));
-      d = timePath(pathPts, t0, t1, W, H - 2 * pad, hi - lo, Infinity).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + pad).toFixed(1)}`);
+      d = timePath(pathPts, t0, t1, W - 2, H - 2 * pad, hi - lo, Infinity).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${(Number(x) + 1).toFixed(1)},${(Number(y) + pad).toFixed(1)}`);
     }
     svg.replaceChildren(svgEl("path", { d, class: `s-${cls}` }));
   }
 
   function renderHistory(h) {
     hist = h;
+    renderServedNote();
+    if (tab !== "history") return;
     const pts = h.points || [];
     const ts = pts.map((b) => b.t);
     const done = (b) => b.t + b.secs <= h.now;
     const perMin = (b, v) => (done(b) ? (v || 0) / Math.max(1, (b.secs || 60) / 60) : null);
     const seen = (b, v) => (b.observed_secs > 0 ? v : null);
     for (const e of document.querySelectorAll("[data-wlabel]")) setText(e, WINDOW_TEXT[windowName] || windowName);
-
     drawTokens(ts, pts.map((b) => perMin(b, b.tokens_out)), pts.map((b) => perMin(b, b.tokens_in)));
     drawRate(ts, pts.map((b) => (b.tps_n ? b.tps_avg : null)), pts.map((b) => (b.tps_n ? b.tps_p50 : null)));
     const from = ts.length ? whenOf(ts[0]) : "";
-    for (const c of Object.values(big)) c.from.textContent = from;
-
-    // The window's totals from the hub; summed from the points for an older hub.
+    for (const e of document.querySelectorAll("#view-history .from")) e.textContent = from;
     const t = h.totals || sumPoints(pts);
     setText("h-out", fmt.compact(t.tokens_out));
     setText("h-in", fmt.compact(t.tokens_in));
@@ -1250,12 +1270,7 @@ function boot() {
     spark("up", pts, upV, "ok", h.now);
     setText("spark-range", ts.length ? `· from ${whenOf(ts[0])} to now, change over that span` : "");
 
-    // Incidents: the front door's failures by cause.
-    const count = (outcomes) => pts.reduce((a, b) => {
-      for (const plan of Object.values(b.requests || {})) for (const o of outcomes) a += plan[o] || 0;
-      return a;
-    }, 0);
-    const c5 = count(["5xx"]), cns = count(["not_serving"]), cq = count(["queue_full"]), c4 = count(["4xx"]);
+    const e = errorSplit(pts);
     const box = $("incidents");
     const kids = [el("span", "k", `Errors · ${WINDOW_TEXT[windowName] || windowName}`)];
     const item = (n, label, isErr) => {
@@ -1263,16 +1278,26 @@ function boot() {
       sp.append(el("b", "", fmt.num(n)), document.createTextNode(` ${label}`));
       return sp;
     };
-    if (c5 + cns + cq + c4 === 0) kids.push(el("span", "none", "No failed or rejected requests."));
+    if (e.failed + e.rejected === 0) kids.push(el("span", "none", "No failed or rejected requests."));
     else {
-      kids.push(
-        item(c5 + cns + cq, "failed", true),
-        el("span", "", `${fmt.num(c5)} server error · ${fmt.num(cns)} no cluster serving · ${fmt.num(cq)} queue full`),
-        item(c4, "rejected", false),
-        el("span", "", "bad request or key"),
-      );
+      kids.push(item(e.failed, "failed", true));
+      if (e.failed) kids.push(el("span", "", `${fmt.num(e.server)} server error · ${fmt.num(e.notServing)} no cluster serving · ${fmt.num(e.queue)} queue full`));
+      kids.push(item(e.rejected, "rejected (bad request or key)", false));
     }
+    if (e.expected) kids.push(el("span", "exp", `${fmt.num(e.expected)} turned away while no copy was serving (expected while a model loads)`));
     box.replaceChildren(...kids);
+
+    const a = h.totals_all || {};
+    const tot = $("totals");
+    if (a.since) {
+      tot.replaceChildren(
+        document.createTextNode(`Since ${fmt.day(a.since)}: `),
+        el("b", "", fmt.compact((a.tokens_in || 0) + (a.tokens_out || 0))),
+        document.createTextNode(" tokens served, "),
+        el("b", "", fmt.compact(a.head_requests)),
+        document.createTextNode(" requests."),
+      );
+    } else tot.replaceChildren();
 
     const avail = availableWindows(h);
     for (const b of document.querySelectorAll("[data-window]")) {
@@ -1280,8 +1305,8 @@ function boot() {
       b.title = b.disabled ? "Not enough history yet" : "";
     }
     moveSeg();
-    renderServed();
   }
+  function renderServedNote() {}
 
   function sumPoints(pts) {
     const t = { head_requests: 0, tokens_in: 0, tokens_out: 0, observed_secs: 0, serving_secs: 0, tps_n: 0, avg_tps: 0, uptime_pct: 0 };
@@ -1300,16 +1325,39 @@ function boot() {
     return t;
   }
 
-  async function loadHistory() {
+  async function fetchHistory(w) {
+    const r = await fetch(`/pool/v1/history?window=${w}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(String(r.status));
+    return r.json();
+  }
+  async function loadHour() {
     try {
-      let r = await fetch(`/pool/v1/history?window=${windowName}`, { cache: "no-store" });
-      if (r.status === 400 && windowName !== "6h") {
+      hour = await fetchHistory("1h");
+    } catch {
+      try {
+        // An older hub has no 1h window: the last hour of its 6h one.
+        const h = await fetchHistory("6h");
+        h.points = (h.points || []).filter((b) => b.t >= h.now - 3600);
+        hour = h;
+      } catch {
+        return;
+      }
+    }
+    if (view && pageState(view) === "serving") drawActivity();
+  }
+  async function loadHistory() {
+    if (tab !== "history") return;
+    try {
+      let h;
+      try {
+        h = await fetchHistory(windowName);
+      } catch (e) {
+        if (windowName === "6h") throw e;
         windowName = "6h";
         press();
-        r = await fetch(`/pool/v1/history?window=6h`, { cache: "no-store" });
+        h = await fetchHistory("6h");
       }
-      if (!r.ok) throw new Error(String(r.status));
-      renderHistory(await r.json());
+      renderHistory(h);
       setText("history-note", "");
     } catch {
       setText("history-note", "History unavailable. Showing the last loaded.");
@@ -1327,16 +1375,18 @@ function boot() {
       loadHistory();
     });
   }
-  press();
-  loadHistory();
-  setInterval(loadHistory, 60000);
+  loadHour();
+  setInterval(() => {
+    loadHour();
+    loadHistory();
+  }, 60000);
 
   let resizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (view) render(view);
-      if (hist) renderHistory(hist);
+      if (hist && tab === "history") renderHistory(hist);
     }, 150);
   });
 
@@ -1375,10 +1425,12 @@ function boot() {
       }
     },
   });
+  setTab(location.hash.slice(1));
   feed.start();
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       feed.wake();
+      loadHour();
       loadHistory();
     }
   });
@@ -1389,7 +1441,7 @@ if (typeof module === "object" && module.exports) {
   module.exports = {
     mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
-    heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta,
+    heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta, pageState, loadProgress, errorSplit,
   };
 } else {
   boot();
