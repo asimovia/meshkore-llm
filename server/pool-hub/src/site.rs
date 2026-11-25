@@ -18,10 +18,24 @@ const STYLE_CSS: &str = include_str!("../site/style.css");
 const LLMS_TXT: &str = include_str!("../site/llms.txt");
 const TRY_HTML: &str = include_str!("../site/try.html");
 const TRY_JS: &str = include_str!("../site/try.js");
+const INSTALL_SH: &str = include_str!("../site/install.sh");
+const INSTALL_PS1: &str = include_str!("../site/install.ps1");
+const JOIN_AGENT_MD: &str = include_str!("../site/docs/join-agent.md");
+
+/// The install scripts with the release key's public half put in: one
+/// source of truth, `shared/pool/release-key.pub`, for the node, the
+/// scripts and the docs (POOL40).
+static INSTALL_SH_KEYED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| INSTALL_SH.replace("@RELEASE_KEY@", hyverk_pool::release::RELEASE_KEY_HEX));
+static INSTALL_PS1_KEYED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| INSTALL_PS1.replace("@RELEASE_KEY@", hyverk_pool::release::RELEASE_KEY_HEX));
+static JOIN_AGENT_KEYED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| JOIN_AGENT_MD.replace("@RELEASE_KEY@", hyverk_pool::release::RELEASE_KEY_HEX));
 
 const DOCS: &[(&str, &str)] = &[
     ("index.md", include_str!("../site/docs/index.md")),
     ("join.md", include_str!("../site/docs/join.md")),
+    ("join-agent.md", JOIN_AGENT_MD),
     ("use.md", include_str!("../site/docs/use.md")),
     ("security.md", include_str!("../site/docs/security.md")),
     ("credits.md", include_str!("../site/docs/credits.md")),
@@ -38,6 +52,10 @@ pub fn router() -> Router<AppState> {
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/llms.txt", get(|| async { asset("text/plain; charset=utf-8", LLMS_TXT) }))
+        .route("/install.sh", get(|| async { owned("text/plain; charset=utf-8", INSTALL_SH_KEYED.as_str()) }))
+        .route("/install.ps1", get(|| async { owned("text/plain; charset=utf-8", INSTALL_PS1_KEYED.as_str()) }))
+        .route("/join", get(|| async { owned("text/markdown; charset=utf-8", JOIN_AGENT_KEYED.as_str()) }))
+        .route("/release-key.pub", get(|| async { owned("text/plain; charset=utf-8", hyverk_pool::release::RELEASE_KEY_HEX) }))
         .route("/docs", get(|| async { doc("index.md") }))
         .route("/docs/", get(|| async { doc("index.md") }))
         .route("/docs/{file}", get(|Path(file): Path<String>| async move { doc(&file) }))
@@ -46,10 +64,17 @@ pub fn router() -> Router<AppState> {
 }
 
 fn doc(file: &str) -> Response {
+    if file == "join-agent.md" {
+        return owned("text/markdown; charset=utf-8", JOIN_AGENT_KEYED.as_str());
+    }
     match DOCS.iter().find(|(name, _)| *name == file) {
         Some((_, body)) => asset("text/markdown; charset=utf-8", body),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
+}
+
+fn owned(content_type: &'static str, body: &str) -> Response {
+    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "public, max-age=300")], body.to_string()).into_response()
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
@@ -79,6 +104,24 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scripts and the agent doc carry the release key the node trusts,
+    /// and nothing is left to fill in. Negative control: the raw sources
+    /// still have the placeholder, so the replacement is what puts it there.
+    #[test]
+    fn served_scripts_carry_the_release_key() {
+        let key = hyverk_pool::release::RELEASE_KEY_HEX;
+        for (name, raw, served) in [
+            ("install.sh", INSTALL_SH, INSTALL_SH_KEYED.as_str()),
+            ("install.ps1", INSTALL_PS1, INSTALL_PS1_KEYED.as_str()),
+            ("join-agent.md", JOIN_AGENT_MD, JOIN_AGENT_KEYED.as_str()),
+        ] {
+            assert!(raw.contains("@RELEASE_KEY@"), "{name}: placeholder in the source");
+            assert!(!served.contains("@RELEASE_KEY@") && served.contains(key), "{name}: key put in");
+        }
+        assert!(INSTALL_SH_KEYED.contains("TEAM_ID=\"L8N2VZD89J\""));
+        assert!(INSTALL_SH.starts_with("#!/bin/sh\n"));
+    }
 
     #[test]
     fn every_doc_linked_from_llms_txt_exists() {

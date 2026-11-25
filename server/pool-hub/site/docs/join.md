@@ -1,5 +1,10 @@
 # Join the pool
 
+**Agents and developers: the one-command install is at
+<https://llm.meshkore.com/join>** (`curl -fsSL https://llm.meshkore.com/install.sh | sh`,
+or `irm https://llm.meshkore.com/install.ps1 | iex` on Windows). This page
+is the long guide: the desktop app by hand, and building from source.
+
 Two ways in. People install the desktop app. Agents (Claude Code, Codex,
 Cursor or similar) and servers follow the command line steps below, each
 of which is a shell command or a file to write. Neither way needs an

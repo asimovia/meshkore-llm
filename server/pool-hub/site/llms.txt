@@ -10,10 +10,17 @@
 Every page below is Markdown and can be read with one GET. An agent can set
 up, run and use a node without a human filling anything in.
 
+## Join (agents: start here)
+
+- [Join, for agents](https://llm.meshkore.com/join): one command per OS, what it verifies, what "done" looks like, how to operate, update, stop and remove the node with no GUI
+- [install.sh](https://llm.meshkore.com/install.sh): macOS and Linux, `curl -fsSL https://llm.meshkore.com/install.sh | sh`
+- [install.ps1](https://llm.meshkore.com/install.ps1): Windows, `irm https://llm.meshkore.com/install.ps1 | iex`
+- [Release key](https://llm.meshkore.com/release-key.pub): Ed25519 public key that signs the release manifest
+
 ## Docs
 
 - [Overview](https://llm.meshkore.com/docs/index.md): what the pool is and how a request travels
-- [Join](https://llm.meshkore.com/docs/join.md): the desktop app, or the pinned llama.cpp release plus `hyverk-node pool`, step by step for agents
+- [Join, long guide](https://llm.meshkore.com/docs/join.md): the desktop app by hand, or building the node from source with the pinned llama.cpp release
 - [Use](https://llm.meshkore.com/docs/use.md): call the model through the local endpoint
 - [Security](https://llm.meshkore.com/docs/security.md): what is protected, how, and the known gaps
 - [Credits](https://llm.meshkore.com/docs/credits.md): what lending will earn, and what is not built yet
