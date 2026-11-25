@@ -43,9 +43,14 @@ fn available_is_low() -> bool {
     sys.available_memory() < floor
 }
 
-/// For tests: `HYVERK_FAKE_MEMORY_FILE` holds `pressure` or `ok`.
+/// For tests and forced-pressure runs on a real host:
+/// `HYVERK_FAKE_MEMORY_FILE` holds `pressure` or `ok` (anything else, or
+/// no file, reads the host).
 fn fake() -> Option<bool> {
-    let path = std::env::var_os("HYVERK_FAKE_MEMORY_FILE")?;
+    fake_at(std::path::Path::new(&std::env::var_os("HYVERK_FAKE_MEMORY_FILE")?))
+}
+
+fn fake_at(path: &std::path::Path) -> Option<bool> {
     match std::fs::read_to_string(path).ok()?.trim() {
         "pressure" => Some(true),
         "ok" => Some(false),
@@ -85,13 +90,23 @@ impl Hysteresis {
 
 /// Poll the host into `tx` (true = under pressure) until `shutdown`.
 pub async fn watch_memory(tx: &watch::Sender<bool>, shutdown: CancellationToken) {
-    let mut h = Hysteresis::new(PAUSE_AFTER, RESUME_AFTER);
+    watch_with(tx, shutdown, POLL_EVERY, Hysteresis::new(PAUSE_AFTER, RESUME_AFTER), under_pressure_now).await
+}
+
+async fn watch_with(
+    tx: &watch::Sender<bool>,
+    shutdown: CancellationToken,
+    poll: Duration,
+    mut h: Hysteresis,
+    read: impl Fn() -> bool + Send + Sync + Clone + 'static,
+) {
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(POLL_EVERY) => {}
+            _ = tokio::time::sleep(poll) => {}
         }
-        let raw = tokio::task::spawn_blocking(under_pressure_now).await.unwrap_or(false);
+        let r = read.clone();
+        let raw = tokio::task::spawn_blocking(move || r()).await.unwrap_or(false);
         let next = h.step(raw, Instant::now());
         tx.send_if_modified(|cur| {
             if *cur == next {
@@ -158,6 +173,43 @@ mod tests {
         assert!(h.step(false, s(660)));
         assert!(h.step(false, s(1200)), "only 540 s of relief since the last spike");
         assert!(!h.step(false, s(1260)), "10 min of relief resumes");
+    }
+
+    /// POOL31 forced-pressure run, as on a real host with
+    /// `HYVERK_FAKE_MEMORY_FILE`: the watch pauses lending once pressure
+    /// lasts, and resumes after relief lasts. Negative control: a host that
+    /// stays fine never pauses.
+    #[tokio::test]
+    async fn forced_pressure_pauses_lending_and_relief_resumes_it() {
+        let dir = std::env::temp_dir().join(format!("hyverk-mem-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("memory");
+        for forced in [true, false] {
+            std::fs::write(&file, "ok").unwrap();
+            let (tx, mut rx) = watch::channel(false);
+            let stop = CancellationToken::new();
+            let path = file.clone();
+            let read = move || fake_at(&path).unwrap_or(false);
+            let h = Hysteresis::new(Duration::from_millis(60), Duration::from_millis(150));
+            let task = {
+                let stop = stop.clone();
+                tokio::spawn(async move { watch_with(&tx, stop, Duration::from_millis(10), h, read).await })
+            };
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if forced {
+                std::fs::write(&file, "pressure").unwrap();
+            }
+            let paused = tokio::time::timeout(Duration::from_millis(600), rx.wait_for(|p| *p)).await.is_ok();
+            assert_eq!(paused, forced, "forced={forced}");
+            if forced {
+                std::fs::write(&file, "ok").unwrap();
+                let resumed = tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|p| !*p)).await.is_ok();
+                assert!(resumed, "relief resumes lending");
+            }
+            stop.cancel();
+            let _ = task.await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

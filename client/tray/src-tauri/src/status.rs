@@ -40,6 +40,9 @@ pub fn summarize(s: Option<&Value>) -> View {
         "Paused: on battery".to_string()
     } else if s["paused"].as_str() == Some("low_power") {
         "Paused: Low Power Mode".to_string()
+    } else if s["paused"].as_str() == Some("memory_pressure") {
+        // POOL31: the node stepped back so the owner's machine stays usable.
+        "Paused: protecting this machine's memory".to_string()
     } else {
         match engine["state"].as_str() {
             Some("downloading") => {
@@ -122,6 +125,17 @@ mod tests {
         let s = json!({ "lending": false, "memory_fraction": 0.25, "pool": { "state": "idle", "lent_bytes": 0 } });
         let v = summarize(Some(&s));
         assert_eq!((v.this_machine.as_str(), v.pool.as_str()), ("Not lending", "Pool: idle, 0 GB offered"));
+    }
+
+    #[test]
+    fn paused_by_memory_pressure() {
+        let s = json!({ "lending": true, "paused": "memory_pressure", "memory_pressure": true, "pool": null });
+        let v = summarize(Some(&s));
+        assert_eq!(v.this_machine, "Paused: protecting this machine's memory");
+        assert!(v.lending, "the owner's choice stays checked");
+        // Negative control: no pause, the engine state shows.
+        let fine = json!({ "lending": true, "engine": { "state": { "state": "ready" } }, "budget_bytes": 1, "pool": null });
+        assert!(!summarize(Some(&fine)).this_machine.starts_with("Paused"));
     }
 
     #[test]
