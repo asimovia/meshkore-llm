@@ -216,7 +216,10 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
 }
 
 /// The head's RPC links for `/status`: path, round trip and wait per
-/// round trip of each worker. Empty when this node is not a head.
+/// round trip of each worker. Empty when this node is not a head, by
+/// design: the head is the one that waits on these links, so it is the
+/// one that measures them and reports them to the hub (ESC-2). A worker
+/// only answers; its side of the link has nothing to time.
 fn links_view(ctx: Option<&super::head::HeadCtx>) -> Vec<serde_json::Value> {
     ctx.map(|c| {
         c.links

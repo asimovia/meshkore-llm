@@ -112,7 +112,9 @@ The binary is `target/release/hyverk-node`.
 That joins <https://llm.meshkore.com> under this machine's host name and
 lends half of its memory. `hyverk-node pool --help` lists the options
 (`--hub`, `--name`, `--state-dir`, `--api-port`, `--pause-on-battery`).
-Without `--lend` the node starts with lending off.
+`--lend` switches lending on and `--no-lend` off; either is saved and
+wins over the choice saved before (from the app or `/control/settings`).
+With neither, the saved choice stands, and a first start does not lend.
 
 On a laptop the node pauses lending while on battery, and resumes 30
 seconds after mains power is back. `--pause-on-battery off` keeps it
@@ -199,6 +201,10 @@ The node looks after its disk:
   touched.
 - `/status` has a `disk` object: free and total bytes, and each model
   folder with its size.
+- `/status` has a `links` list: for each worker, the path its RPC takes
+  (`direct` or `hub`), the round trip and the wait per round trip. Only a
+  head fills it, because only the head waits on those links; on a worker
+  it is empty, and the head's numbers are on the hub's `/metrics`.
 
 ### 5. Change what is lent
 
