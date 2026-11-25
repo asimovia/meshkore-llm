@@ -9,7 +9,7 @@
 //! scripts and `hyverk-node release verify` all refuse a manifest that does
 //! not verify, and any artifact URL outside our mirror.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
