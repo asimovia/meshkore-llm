@@ -219,29 +219,24 @@ mod tests {
         assert_eq!(ranks, sorted);
         // The floor since 2026-11-24: the 35B-A3B at Q6_K, above it the Q8.
         assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q6"));
-        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-q3kxl"));
+        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-iq3xxs"));
     }
 
-    /// The three Qwen3.8-Flash-Next quants share their fourth file byte for
-    /// byte, and point it at one mirror object.
+    /// Qwen3.8-Flash-Next: a split GGUF in four parts whose fourth (the
+    /// n-gram table, the same bytes in every quant) sits on the mirror
+    /// once, and whose input layer stays on the head.
     #[test]
-    fn qwen38_quants_share_the_ngram_table() {
+    fn qwen38_entry() {
         let c = Catalog::builtin();
-        let ids = ["qwen3.8-flash-next-q3kxl", "qwen3.8-flash-next-iq3xxs", "qwen3.8-flash-next-q2kxl"];
-        let fourth: Vec<&ModelFile> = ids.iter().map(|id| &c.get(id).unwrap().files[3]).collect();
-        for f in &fourth {
-            assert_eq!(f.sha256, fourth[1].sha256);
-            assert_eq!(f.bytes, 28_800_138_432);
-            assert_eq!(f.urls[0], format!("{MIRROR}qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf"));
-            assert!(f.urls[2].starts_with("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/"));
-        }
-        assert!(fourth[0].name.starts_with("qwen3.8-flash-next-ud-q3_k_xl-"), "local name keeps the quant prefix");
-        for id in ids {
-            let m = c.get(id).unwrap();
-            // The n-gram table (28.8 GB) and token_embd stay on the head.
-            assert!(m.head_bytes > 29_000_000_000 && m.head_bytes < 29_400_000_000);
-            assert_eq!(m.footprint_bytes(), m.head_bytes + (m.weights_bytes() - m.head_bytes) * 110 / 100);
-        }
+        let m = c.get("qwen3.8-flash-next-iq3xxs").unwrap();
+        assert_eq!(m.files.len(), 4);
+        let f = &m.files[3];
+        assert_eq!(f.bytes, 28_800_138_432);
+        assert_eq!(f.urls[0], format!("{MIRROR}qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf"));
+        assert!(f.urls[2].starts_with("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/"));
+        // The n-gram table (28.8 GB) and token_embd stay on the head.
+        assert_eq!(m.head_bytes, 28_800_138_240 + 521_472_000);
+        assert_eq!(m.footprint_bytes(), m.head_bytes + (m.weights_bytes() - m.head_bytes) * 110 / 100);
     }
 
     #[test]

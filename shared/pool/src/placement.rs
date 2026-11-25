@@ -741,7 +741,7 @@ mod tests {
         let nodes = pool_2026_11_25();
         let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
         let plan = best_fit(&builtin, &nodes, &policy).expect("a Qwen3.8 quant fits");
-        assert_eq!(plan.model_id, "qwen3.8-flash-next-iq3xxs", "Q3_K_XL needs more than 92.5 GB");
+        assert_eq!(plan.model_id, "qwen3.8-flash-next-iq3xxs");
         let m = builtin.get(&plan.model_id).unwrap();
         assert_ne!(plan.head(), "pc");
         assert_eq!(plan.members.iter().map(|x| x.share_bytes).sum::<u64>(), m.footprint_bytes());
