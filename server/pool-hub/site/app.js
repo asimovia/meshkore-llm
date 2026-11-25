@@ -615,6 +615,21 @@ function errorSplit(points) {
   return out;
 }
 
+/** A machine's hardware in words: the reported chip or GPU model when the
+ *  node sends it (0.1.29+), else the kind of accelerator. */
+function hardwareText(n) {
+  const caps = n && n.caps;
+  if (caps && caps.gpu) return caps.gpu;
+  return HW_TEXT[n && n.accelerator] || (n && n.accelerator) || "–";
+}
+
+/** Its system in words: the reported OS version, else the OS family. */
+function systemText(n) {
+  const caps = n && n.caps;
+  if (caps && caps.os_version) return caps.os_version;
+  return OS_TEXT[n && n.os] || (n && n.os) || "–";
+}
+
 function boot() {
   const $ = (id) => document.getElementById(id);
   const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -666,28 +681,23 @@ function boot() {
     requestAnimationFrame(step);
   }
 
+  /** A radial gauge: `frac` of the ring, in the class's colour. */
+  function gauge(id, frac, cls) {
+    const svg = $(id);
+    const r = 50, c = 2 * Math.PI * r;
+    const f = Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : 0;
+    if (!svg.firstChild) {
+      svg.append(svgEl("circle", { cx: 60, cy: 60, r, class: "track" }), svgEl("circle", { cx: 60, cy: 60, r, class: `val ${cls}` }));
+    }
+    svg.lastChild.setAttribute("stroke-dasharray", `${(f * c).toFixed(1)} ${c.toFixed(1)}`);
+    svg.lastChild.setAttribute("visibility", f > 0 ? "visible" : "hidden");
+  }
+
   let view = null;
   let hist = null;
-  let hour = null;
   let feedStatus = "connecting";
   let lastReqs = null;
-
-  // --- tabs -------------------------------------------------------------------------
-  let tab = "now";
-  function setTab(name) {
-    tab = ["now", "history", "details"].includes(name) ? name : "now";
-    for (const v of document.querySelectorAll(".view")) v.classList.toggle("hidden", v.dataset.view !== tab);
-    for (const a of document.querySelectorAll("[data-tab]")) {
-      if (a.dataset.tab === tab) a.setAttribute("aria-current", "page");
-      else a.removeAttribute("aria-current");
-    }
-    if (tab === "history") {
-      loadHistory();
-      requestAnimationFrame(moveSeg);
-    }
-    if (view) render(view);
-  }
-  window.addEventListener("hashchange", () => setTab(location.hash.slice(1)));
+  const opened = new Set();
 
   // --- header -------------------------------------------------------------------------
   for (const b of document.querySelectorAll("[data-copy]")) {
@@ -708,7 +718,7 @@ function boot() {
     if (m.open && !m.contains(e.target)) m.open = false;
   });
 
-  // --- 1. state ----------------------------------------------------------------------------
+  // --- status and KPIs ----------------------------------------------------------------------
   function status(s) {
     if (feedStatus === "offline") return { cls: "bad", text: "Hub unreachable" };
     const clusters = s.clusters || [];
@@ -743,221 +753,65 @@ function boot() {
     }
     setText("note", [s._note, FEED_TEXT[feedStatus] || ""].filter(Boolean).join(" "));
 
-    // The one figure: speed per request, only while a copy serves and has measured it.
+    // KPI 1: speed per request, or the download while a model loads.
     const speeds = clusters.filter((c) => c.state === "serving" && c.single_stream_tps > 0).map((c) => c.single_stream_tps);
-    const hasSpeed = state === "serving" && speeds.length > 0;
-    show("speed", hasSpeed);
-    if (hasSpeed) tween("f-speed", Math.max(...speeds), fmt.rate);
-    let why = "";
-    if (state === "serving" && !hasSpeed) why = "The speed shows after the first answer.";
-    else if (state === "idle" && s.waiting) why = waitingWhy(s.waiting);
-    else if (state === "idle") why = "Machines that lend memory form a copy of a model on their own; nothing is needed from you.";
-    setText("speed-why", why);
-    show("speed-why", !!why);
-
-    show("loading", state === "loading");
-    show("model", state === "serving");
-    show("activity", state === "serving");
-    if (state === "loading") renderLoading(s);
-    if (state === "serving") {
-      renderModels(clusters, s.nodes || [], s);
-      drawActivity();
+    if (state === "loading") {
+      const p = loadProgress(s);
+      tween("k-speed", p.total ? (100 * p.done) / p.total : NaN, (v) => fmt.num(v, 0));
+      setText("k-speed-u", p.total ? "% loaded" : "");
+      setText("k-speed-s", p.total ? `${fmt.gib(p.done)} of ${fmt.gib(p.total)} GiB in place` : "loading the model");
+    } else {
+      tween("k-speed", speeds.length ? Math.max(...speeds) : NaN, fmt.rate);
+      setText("k-speed-u", speeds.length ? "tok/s" : "");
+      setText("k-speed-s", speeds.length ? (speeds.length > 1 ? "fastest copy" : "one answer, token by token") : state === "serving" ? "shows after the first answer" : "no copy serving");
     }
+    setText("k-speed-k", state === "loading" ? "Model loaded" : "Speed per request");
+    // A figure that does not exist yet is said in grey, never drawn as a value.
+    for (const [id, ok] of [["k-speed", state === "loading" ? loadProgress(s).total : speeds.length], ["k-out", state === "serving"]]) {
+      $(id).parentElement.classList.toggle("na", !ok);
+    }
+    // KPI 2: output now.
+    tween("k-out", state === "serving" ? t.tokens_per_sec || 0 : NaN, fmt.rate);
+    setText("k-out-s", state === "serving" ? (Number.isFinite(t.prompt_tokens_per_sec) ? `${fmt.rate(t.prompt_tokens_per_sec)} tok/s input` : "1-minute average") : "nothing served now");
+    // KPI 3: memory used / lent.
+    const used = clusters.reduce((a, c) => a + (c.footprint_bytes || 0), 0);
+    tween("k-mem", used / GIB, (v) => fmt.num(v, v >= 100 ? 0 : 1));
+    setText("k-mem-u", `/ ${fmt.gib(s.lent_bytes)} GiB`);
+    setText("k-mem-s", s.lent_bytes ? `${fmt.num((100 * used) / s.lent_bytes, 0)}% of the lent memory holds models` : "no memory lent");
+    // KPI 4: machines.
+    tween("k-nodes", s.nodes_total || s.nodes_online || 0, (v) => fmt.num(v));
+    setText("k-nodes-s", `${fmt.num(s.nodes_lending)} lending · ${fmt.num(s.members)} in clusters`);
+    // KPI 5: tokens served.
+    renderServed();
+
+    // Cards by state: a loading network shows its download, not zeros.
+    show("card-now", state === "serving");
+    show("card-model", state !== "loading");
+    show("card-load", state === "loading");
+    $("card-model").classList.toggle("full", state !== "serving");
+    if (state === "serving") {
+      renderLive(s);
+      renderSide(s, clusters);
+    }
+    if (state === "loading") renderLoading(s);
+    else renderModels(clusters, s.nodes || [], s);
     renderNodes();
-    if (tab === "details") renderDetails(s);
     if (s.hub) setText("hub", `hub ${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
   }
 
-  function waitingWhy(w) {
-    const missing = Math.max(0, (w.footprint_bytes || 0) - (w.lent_bytes || 0));
-    const more = missing > 0 ? `${fmt.gib(missing)} GiB more lent memory` : `${Math.max(0, w.min_members - w.nodes_lending)} more lending machines`;
-    return `To serve again the network needs ${more}. It forms the copy on its own once it has it.`;
+  function renderServed() {
+    const a = hist && hist.totals_all;
+    if (a && a.since) {
+      tween("k-tok", (a.tokens_in || 0) + (a.tokens_out || 0), fmt.compact);
+      setText("k-tok-s", `${fmt.compact(a.tokens_in)} in · ${fmt.compact(a.tokens_out)} out · since ${fmt.day(a.since)}`);
+    } else if (view) {
+      const t = view.traffic || {};
+      tween("k-tok", (t.tokens_total || 0) + (t.prompt_tokens_total || 0), fmt.compact);
+      setText("k-tok-s", `${fmt.compact(t.prompt_tokens_total)} in · ${fmt.compact(t.tokens_total)} out · since the hub started`);
+    }
   }
 
-  // --- loading -------------------------------------------------------------------------
-  const PHASE_TEXT = { downloading: "downloading", ready: "has the model", starting: "loading into memory", waiting: "waiting", stopped: "stopped", failed: "failed" };
-  function renderLoading(s) {
-    const p = loadProgress(s);
-    if (p.total) {
-      setText("load-done", fmt.gib(p.done));
-      setText("load-of", `of ${fmt.gib(p.total)} GiB in place · ${fmt.num((100 * p.done) / p.total, 0)}%`);
-      $("load-bar").style.width = `${Math.min(100, (100 * p.done) / p.total)}%`;
-    } else {
-      // TODO(stats-api): older hubs do not publish download bytes.
-      setText("load-done", "");
-      setText("load-of", "Download progress is not published by this hub yet.");
-      $("load-bar").style.width = "0";
-    }
-    const rows = p.rows.map((r) => {
-      const li = el("li", `load-row ${r.phase === "ready" ? "done" : ""}`);
-      const who = el("span", "who", publicAlias(r.id));
-      who.append(el("small", "", `${r.role || "member"} · ${HW_TEXT[r.accelerator] || r.accelerator || ""}`));
-      const m = el("div", "meter");
-      const i = el("i");
-      i.style.width = r.total ? `${Math.min(100, (100 * r.done) / r.total)}%` : "0";
-      m.append(i);
-      const what = el("span", "what", r.phase === "downloading" ? `${fmt.gib(r.done)} / ${fmt.gib(r.total)} GiB` : PHASE_TEXT[r.phase] || r.phase);
-      li.append(who, m, what);
-      return li;
-    });
-    $("load-rows").replaceChildren(...rows);
-  }
-
-  // --- 2. the model ------------------------------------------------------------------------
-  function renderModels(clusters, nodes, s) {
-    const serving = clusters.filter((c) => c.state === "serving");
-    const byCluster = new Map();
-    for (const n of nodes) {
-      if (!n.cluster) continue;
-      if (!byCluster.has(n.cluster)) byCluster.set(n.cluster, []);
-      byCluster.get(n.cluster).push(n);
-    }
-    const byModel = new Map();
-    for (const c of serving) {
-      if (!byModel.has(c.model_id)) byModel.set(c.model_id, []);
-      byModel.get(c.model_id).push(c);
-    }
-    const primary = s.model || null;
-    const cards = [];
-    for (const [modelId, list] of byModel) {
-      const m = splitModel(list[0].model_name || modelId);
-      const card = el("article", "card model");
-      const top = el("div", "model-top");
-      const id = el("div");
-      id.append(el("h3", "model-name", m.name));
-      const q = el("p", "model-quant");
-      if (m.quant) q.append(el("code", "", m.quant));
-      q.append(document.createTextNode(quantNote(m.quant)));
-      id.append(q);
-      top.append(id);
-      const qual = qualityFor(modelId);
-      if (qual) {
-        const ql = el("div", "quality");
-        ql.append(el("span", "qv", `${qual.matched}/${qual.of}`));
-        const p = el("p", "", `${qual.what}, on real tasks.`);
-        p.append(el("br"));
-        const a = el("a", "", "How it was measured");
-        a.href = qual.source;
-        p.append(a);
-        ql.append(p);
-        top.append(ql);
-      }
-      const facts = el("dl", "model-facts two");
-      const fact = (k, v, unit, tip) => {
-        const d = el("div");
-        const dt = el("dt");
-        const label = el("span", "tip", k);
-        label.dataset.tip = tip;
-        label.tabIndex = 0;
-        dt.append(label);
-        const dd = el("dd");
-        dd.append(el("span", "num", v));
-        if (unit) dd.append(el("span", "unit", unit));
-        d.append(dt, dd);
-        facts.append(d);
-      };
-      const info = primary && primary.id === modelId ? primary : null;
-      // TODO(stats-api): context is published for the main model only.
-      if (info) fact("Context", fmt.compact(info.context), "tokens", "How much text the model can read at once, question and answer together.");
-      fact("Memory per copy", fmt.gib(list[0].footprint_bytes), "GiB", "What one complete copy of the model takes across its machines.");
-      const reps = el("div", `replicas ${list.length > 3 ? "many" : ""}`);
-      for (const c of list) reps.append(replica(c, (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : (b.share_bytes || 0) - (a.share_bytes || 0)))));
-      card.append(top, facts, reps);
-      cards.push(card);
-    }
-    $("model-cards").replaceChildren(...cards);
-  }
-
-  /** One copy of the model: the landing's "split by layers across machines". */
-  function replica(c, members) {
-    const rep = el("div", "replica");
-    const head = el("p", "replica-head");
-    head.append(el("span", "rid", clusterLabel(c.generation)), document.createTextNode(`${c.machines} machines, one copy of the model`));
-    const bar = el("div", "split-bar");
-    bar.setAttribute("role", "img");
-    bar.setAttribute("aria-label", `The model's layers split over ${c.machines} machines`);
-    const wires = el("div", "wires");
-    wires.setAttribute("aria-hidden", "true");
-    const cardsRow = el("div", "split-nodes");
-    const colour = (x, i) => (x.role === "head" ? "var(--amber)" : i % 2 ? "var(--blue-2)" : "var(--blue)");
-    const add = (flex, colourValue, title, b, sub, cls) => {
-      const seg = el("i");
-      seg.style.flex = flex;
-      seg.style.background = colourValue;
-      if (title) seg.title = title;
-      bar.append(seg);
-      const w = el("span");
-      w.style.flex = flex;
-      wires.append(w);
-      const card = el("div", `split-node ${cls || ""}`);
-      card.style.setProperty("--c", colourValue);
-      card.style.flex = flex;
-      card.append(el("b", "", b), el("span", "", sub));
-      if (title) card.title = title;
-      cardsRow.append(card);
-    };
-    members.forEach((x, i) => {
-      const lat = x.link && x.link.ms_per_wait ? ` · ${fmt.num(x.link.ms_per_wait, 0)} ms per round trip (${x.link.path})` : "";
-      add(`${Math.max(1, x.share_bytes || 1)} 1 0`, colour(x, i), `${publicAlias(x.id)} · ${fmt.gib(x.share_bytes)} GiB of the model${lat}`, `${fmt.gib(x.share_bytes)} GiB`, `${x.role === "head" ? "Head" : "Worker"} · ${HW_TEXT[x.accelerator] || x.accelerator}`);
-    });
-    const missing = (c.machines || 0) - members.length;
-    if (missing > 0) {
-      const avg = members.length ? members.reduce((a, x) => a + (x.share_bytes || 0), 0) / members.length : 1;
-      add(`${Math.max(1, avg * missing)} 1 0`, "var(--line-2)", "", `+${missing}`, "beyond the public list", "more");
-    }
-    rep.append(head, bar, wires, cardsRow);
-    return rep;
-  }
-
-  // --- 3. activity ------------------------------------------------------------------------
-  const charts = {};
-  function chartOf(name, root) {
-    if (!charts[name]) {
-      const box = root.querySelector(".plot-box");
-      charts[name] = { svg: root.querySelector("svg"), tip: root.querySelector(".ctip"), data: null };
-      box.addEventListener("pointermove", (e) => hover(name, e));
-      box.addEventListener("pointerleave", () => hover(name, null));
-    }
-    return charts[name];
-  }
-
-  /** Output tokens per minute over the last hour: one series, one colour,
-   *  two reference lines. */
-  function drawActivity() {
-    const c = chartOf("act", $("activity"));
-    const pts = (hour && hour.points) || [];
-    const done = pts.filter((b) => b.t + b.secs <= hour.now);
-    const W = Math.max(200, c.svg.clientWidth || 800), H = 200, top = 18;
-    c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    const values = done.map((b) => (b.tokens_out || 0) / Math.max(1, b.secs / 60));
-    const kids = [];
-    if (!values.some((v) => v > 0)) {
-      const e = svgEl("text", { x: W / 2, y: H / 2, class: "empty", "text-anchor": "middle" });
-      e.textContent = done.length ? "No answers in the last hour." : "Collecting the first minutes.";
-      kids.push(e);
-      c.svg.replaceChildren(...kids);
-      c.data = null;
-      setText("act-from", "");
-      return;
-    }
-    const max = niceMax(Math.max(...values) * 1.02);
-    for (const f of [1, 0.5]) {
-      const y = top + (H - top - 1) * (1 - f);
-      kids.push(svgEl("line", { x1: 0, x2: W, y1: y + 0.5, y2: y + 0.5, class: "ref" }));
-      const t = svgEl("text", { x: 0, y: y - 4, class: "ref-t" });
-      t.textContent = `${fmt.compact(max * f)}${f === 1 ? " tokens/min" : ""}`;
-      kids.push(t);
-    }
-    kids.push(svgEl("line", { x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, class: "zero" }));
-    const d = linePath(values, W, H - top - 1, max).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + top).toFixed(1)}`);
-    kids.push(svgEl("path", { d: areaTo(d, H), class: "a-out" }), svgEl("path", { d, class: "l-out" }));
-    const cursor = svgEl("line", { x1: 0, x2: 0, y1: 0, y2: H, class: "cursor", visibility: "hidden" });
-    kids.push(cursor);
-    c.svg.replaceChildren(...kids);
-    c.data = { ts: done.map((b) => b.t), W, bars: false, cursor, rows: (i) => [[`${fmt.compact(values[i])} out`, "t-out"], ["tokens per minute", ""]] };
-    setText("act-from", done.length ? fmt.clock(done[0].t) : "");
-  }
-
+  // --- right now ---------------------------------------------------------------------------
   function areaTo(line, y) {
     if (!line) return "";
     return line
@@ -970,56 +824,323 @@ function boot() {
       })
       .join(" ");
   }
-
-  /** The value under the pointer, in a tooltip; nothing stays drawn after. */
-  function hover(name, e) {
-    const c = charts[name];
-    const d = c && c.data;
-    if (!d || !d.ts.length || !e) {
-      if (c) c.tip.classList.remove("on");
-      if (d) d.cursor.setAttribute("visibility", "hidden");
-      return;
+  function lastPoint(line) {
+    const m = (line || "").match(/([\d.]+),([\d.]+)\s*$/);
+    return m ? [Number(m[1]), Number(m[2])] : null;
+  }
+  function refs(g, W, lines) {
+    const kids = [];
+    for (const r of lines) {
+      kids.push(svgEl("line", { x1: 0, x2: W, y1: r.y + 0.5, y2: r.y + 0.5, class: "ref" }));
+      const t = svgEl("text", { x: 0, y: r.y - 4, class: "ref-t" });
+      t.textContent = r.label;
+      kids.push(t);
     }
-    const r = c.svg.getBoundingClientRect();
-    const x = ((e.clientX - r.left) / r.width) * d.W;
-    const n = d.ts.length;
-    const i = d.bars ? Math.max(0, Math.min(n - 1, Math.floor(x / (d.W / n)))) : Math.max(0, Math.min(n - 1, Math.round(x / (n > 1 ? d.W / (n - 1) : d.W))));
-    const cx = d.bars ? (i + 0.5) * (d.W / n) : i * (n > 1 ? d.W / (n - 1) : d.W);
-    d.cursor.setAttribute("x1", cx);
-    d.cursor.setAttribute("x2", cx);
-    d.cursor.setAttribute("visibility", "visible");
-    const kids = [el("span", "w", whenOf(d.ts[i]))];
-    for (const [text, cls] of d.rows(i)) kids.push(el("span", cls, text), document.createTextNode(" "));
-    c.tip.replaceChildren(...kids);
-    c.tip.classList.add("on");
-    const px = (cx / d.W) * r.width;
-    const w = c.tip.offsetWidth;
-    c.tip.style.transform = `translate(${Math.round(px + 14 + w > r.width ? px - w - 14 : px + 14)}px, 8px)`;
+    g.replaceChildren(...kids);
   }
 
-  // --- 4. machines ------------------------------------------------------------------------
+  function renderLive(s) {
+    const t = s.traffic || {};
+    const svg = $("live");
+    const W = Math.max(200, svg.clientWidth || 600), H = Math.max(200, svg.clientHeight || 220), top = 16, bottom = H - 6, mid = Math.round(top + (bottom - top) * 0.6);
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const samples = (s.history || []).filter((h) => Number.isFinite(h.t));
+    const end = samples.length ? Math.max(...samples.map((h) => h.t)) : Math.floor(Date.now() / 1000);
+    const t0 = end - LIVE_SECS;
+    const recent = samples.filter((h) => h.t >= t0);
+    const out = recent.map((h) => ({ t: h.t, v: h.tokens_per_sec }));
+    const hasIn = recent.some((h) => Number.isFinite(h.prompt_tokens_per_sec));
+    const inp = hasIn ? recent.map((h) => ({ t: h.t, v: h.prompt_tokens_per_sec })) : [];
+    const outMax = niceMax(Math.max(1, ...out.map((p) => p.v || 0)) * 1.05);
+    const inMax = niceMax(Math.max(1, ...inp.map((p) => p.v || 0)) * 1.05);
+    const plotW = W - 110;
+    const upH = mid - top, downH = bottom - mid;
+    const lo = timePath(out, t0, end, plotW, upH, outMax, 30).replace(/([ML])([\d.]+),([\d.]+)/g, (_, c, x, y) => `${c}${x},${(Number(y) + top).toFixed(1)}`);
+    const li = hasIn ? timePath(inp, t0, end, plotW, downH, inMax, 30).replace(/([ML])([\d.]+),([\d.]+)/g, (_, c, x, y) => `${c}${x},${(mid + downH - Number(y)).toFixed(1)}`) : "";
+    $("live-out").setAttribute("d", lo);
+    $("live-out-a").setAttribute("d", areaTo(lo, mid));
+    $("live-in").setAttribute("d", li);
+    $("live-in-a").setAttribute("d", areaTo(li, mid));
+    refs($("live-ref"), plotW, [
+      { y: top, label: `${fmt.compact(outMax)} tok/s out` },
+      { y: top + upH / 2, label: fmt.compact(outMax / 2) },
+      ...(hasIn ? [{ y: bottom, label: `${fmt.compact(inMax)} tok/s in` }] : []),
+    ]);
+    const z = $("live-zero");
+    z.setAttribute("x1", 0);
+    z.setAttribute("x2", plotW);
+    z.setAttribute("y1", mid + 0.5);
+    z.setAttribute("y2", mid + 0.5);
+    const po = lastPoint(lo) || [plotW, mid];
+    const pi = lastPoint(li) || [plotW, mid];
+    const lab = (id, y, text) => {
+      const e = $(id);
+      e.setAttribute("x", W);
+      e.setAttribute("y", Math.max(12, Math.min(H - 2, y)));
+      setText(e, text);
+    };
+    lab("live-out-t", Math.min(po[1], mid) - 6, `${fmt.rate(t.tokens_per_sec)} out`);
+    lab("live-in-t", Math.max(pi[1], mid) + 16, hasIn ? `${fmt.rate(t.prompt_tokens_per_sec)} in` : "");
+    const gap = $("live-gap");
+    const first = recent.length ? recent[0].t : null;
+    const firstBusy = recent.find((h) => (h.tokens_per_sec || 0) > 0 || (h.prompt_tokens_per_sec || 0) > 0);
+    let text = "";
+    if (!recent.length) text = "No measurements yet.";
+    else if (first - t0 > 90) text = `No data before ${fmt.clock(first)}`;
+    else if (!firstBusy) text = "No traffic in the last 10 minutes";
+    else if (firstBusy.t - t0 > 120) text = `No traffic before ${fmt.clock(firstBusy.t)}`;
+    gap.setAttribute("x", 8);
+    gap.setAttribute("y", mid - 10);
+    setText(gap, text);
+  }
+
+  function renderSide(s, clusters) {
+    const t = s.traffic || {};
+    const slots = clusters.reduce((a, c) => a + (c.slots || 0), 0);
+    const busy = clusters.reduce((a, c) => a + (c.requests_active || 0), 0);
+    setText("n-slots", `${busy}/${slots}`);
+    gauge("g-slots", slots ? busy / slots : 0, "out");
+    tween("n-rpm", t.requests_per_min || 0, (v) => fmt.num(v, v && v < 10 ? 1 : 0));
+    tween("n-cap", t.capacity_tps || 0, fmt.rate);
+    tween("n-in", Number.isFinite(t.prompt_tokens_per_sec) ? t.prompt_tokens_per_sec : NaN, fmt.rate);
+  }
+
+  // --- loading ----------------------------------------------------------------------------
+  const PHASE_TEXT = { downloading: "downloading", ready: "has the model", starting: "loading into memory", waiting: "waiting", stopped: "stopped", failed: "failed" };
+  function renderLoading(s) {
+    const p = loadProgress(s);
+    const c = (s.clusters || []).find((x) => x.state !== "serving");
+    setText("load-window", c ? splitModel(c.model_name || c.model_id).name : "now");
+    if (p.total) {
+      setText("load-done", fmt.gib(p.done));
+      setText("load-of", `of ${fmt.gib(p.total)} GiB in place · ${fmt.num((100 * p.done) / p.total, 0)}%`);
+      $("load-bar").style.width = `${Math.min(100, (100 * p.done) / p.total)}%`;
+    } else {
+      setText("load-done", "");
+      setText("load-of", "Download progress is not published by this hub yet.");
+      $("load-bar").style.width = "0";
+    }
+    $("load-rows").replaceChildren(
+      ...p.rows.map((r) => {
+        const li = el("li", `load-row ${r.phase === "ready" ? "done" : ""}`);
+        const who = el("span", "who", publicAlias(r.id));
+        who.append(el("small", "", `${r.role || "member"} · ${HW_TEXT[r.accelerator] || r.accelerator || ""}`));
+        const m = el("div", "meter");
+        const i = el("i");
+        i.style.width = r.total ? `${Math.min(100, (100 * r.done) / r.total)}%` : "0";
+        m.append(i);
+        li.append(who, m, el("span", "what", r.phase === "downloading" ? `${fmt.gib(r.done)} / ${fmt.gib(r.total)} GiB` : PHASE_TEXT[r.phase] || r.phase));
+        return li;
+      }),
+    );
+  }
+
+  // --- the model -----------------------------------------------------------------------------
+  function renderModels(clusters, nodes, s) {
+    const body = $("model-body");
+    if (!clusters.length) {
+      const w = s.waiting;
+      const d = el("div", "waiting-msg");
+      if (w) {
+        const missing = Math.max(0, (w.footprint_bytes || 0) - (w.lent_bytes || 0));
+        d.append(
+          el("h3", "", `Next: ${splitModel(w.model_name).name}`),
+          el("p", "", `It needs ${fmt.gib(w.footprint_bytes)} GiB on at least ${w.min_members} machines; ${w.nodes_lending} lend ${fmt.gib(w.lent_bytes)} GiB now.${missing ? ` ${fmt.gib(missing)} GiB more and the network forms it on its own.` : ""}`),
+        );
+      } else d.append(el("h3", "", "No model is loaded"), el("p", "", "The network loads one when enough machines lend memory for it."));
+      body.replaceChildren(d);
+      return;
+    }
+    const byCluster = new Map();
+    for (const n of nodes) {
+      if (!n.cluster) continue;
+      if (!byCluster.has(n.cluster)) byCluster.set(n.cluster, []);
+      byCluster.get(n.cluster).push(n);
+    }
+    const primary = s.model || null;
+    const mainId = (clusters.find((c) => c.state === "serving") || clusters[0]).model_id;
+    const list = clusters.filter((c) => c.model_id === mainId);
+    const m = splitModel(list[0].model_name || mainId);
+    const kids = [el("h3", "model-name", m.name)];
+    const q = el("p", "model-quant");
+    if (m.quant) q.append(el("code", "", m.quant));
+    q.append(document.createTextNode(quantNote(m.quant)));
+    kids.push(q);
+    const qual = qualityFor(mainId);
+    if (qual) {
+      const ql = el("div", "quality");
+      ql.append(el("span", "qv", `${qual.matched}/${qual.of}`));
+      const p = el("p", "", `${qual.what}, on real tasks. `);
+      const a = el("a", "", "How it was measured");
+      a.href = qual.source;
+      p.append(a);
+      ql.append(p);
+      kids.push(ql);
+    }
+    const facts = el("dl", "model-facts");
+    const fact = (k, v, unit, tip) => {
+      const d = el("div");
+      const dt = el("dt");
+      const lab = el("span", "tip", k);
+      lab.dataset.tip = tip;
+      lab.tabIndex = 0;
+      dt.append(lab);
+      const dd = el("dd");
+      dd.append(el("span", "num", v));
+      if (unit) dd.append(el("span", "unit", unit));
+      d.append(dt, dd);
+      facts.append(d);
+    };
+    const info = primary && primary.id === mainId ? primary : null;
+    // TODO(stats-api): context and parameters are published for the main model only.
+    fact("Context", info ? fmt.compact(info.context) : "–", info ? "tokens" : "", "How much text the model can read at once, question and answer together.");
+    fact("Parameters", info ? fmt.num(info.params_total_b) : "–", info ? (info.params_active_b && info.params_active_b < info.params_total_b ? `B · ${fmt.num(info.params_active_b)}B active` : "B") : "", "The model's size. Mixture-of-experts models use only part of it per token.");
+    fact("Per copy", fmt.gib(list[0].footprint_bytes), "GiB", "Memory one complete copy of the model takes across its machines.");
+    fact("Copies", String(list.length), list.length === 1 ? "cluster" : "clusters", "Each copy is a cluster: the whole model split over several machines. More copies answer more requests at once.");
+    fact("Slots", String(list.reduce((a, c) => a + (c.slots || 0), 0)), "", "Requests all copies can answer at the same time.");
+    const others = clusters.filter((c) => c.model_id !== mainId).length;
+    fact("Other copies", String(others), others === 1 ? "of another model" : "of other models", "Clusters serving a different model.");
+    kids.push(facts);
+    const reps = el("div", `replicas ${list.length > 2 ? "many" : ""}`);
+    for (const c of list) reps.append(replica(c, (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : (b.share_bytes || 0) - (a.share_bytes || 0)))));
+    kids.push(reps);
+    body.replaceChildren(...kids);
+  }
+
+  /** One copy: the landing's "split by layers across machines". */
+  function replica(c, members) {
+    const rep = el("div", "replica");
+    const head = el("p", "replica-head");
+    const left = el("span");
+    left.append(el("span", "rid", clusterLabel(c.generation)), el("span", c.state === "serving" ? "ok" : "", `${c.state === "serving" ? "● " : "○ "}${STATE_TEXT[c.state] || c.state}`));
+    const right = el("span");
+    right.append(el("b", "", `${c.requests_active || 0}/${c.slots || 0}`), document.createTextNode(" busy · "), el("b", "t-out", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "–"), document.createTextNode(" tok/s per request"));
+    head.append(left, right);
+    const bar = el("div", "split-bar");
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", `The model's layers split over ${c.machines} machines`);
+    const wires = el("div", "wires");
+    wires.setAttribute("aria-hidden", "true");
+    const row = el("div", "split-nodes");
+    const colour = (x, i) => (x.role === "head" ? "var(--amber)" : i % 2 ? "var(--blue-2)" : "var(--blue)");
+    const add = (flex, col, b, sub, title, cls) => {
+      const seg = el("i");
+      seg.style.flex = flex;
+      seg.style.background = col;
+      if (title) seg.title = title;
+      bar.append(seg);
+      const w = el("span");
+      w.style.flex = flex;
+      wires.append(w);
+      const card = el("div", `split-node ${cls || ""}`);
+      card.style.setProperty("--c", col);
+      card.style.flex = flex;
+      card.append(el("b", "", b), el("span", "", sub));
+      if (title) card.title = title;
+      row.append(card);
+    };
+    members.forEach((x, i) => {
+      const lat = x.role === "head" ? "engine" : x.link && x.link.ms_per_wait ? `${fmt.num(x.link.ms_per_wait, 0)} ms` : x.link ? x.link.path : "";
+      add(`${Math.max(1, x.share_bytes || 1)} 1 0`, colour(x, i), `${fmt.gib(x.share_bytes)} GiB`, `${x.role === "head" ? "head" : "worker"} · ${lat}`, `${publicAlias(x.id)} · ${hardwareText(x)} · ${fmt.gib(x.share_bytes)} GiB of the model${x.link && x.link.ms_per_wait ? ` · ${fmt.num(x.link.ms_per_wait, 0)} ms per round trip (${x.link.net || x.link.path})` : ""}`);
+    });
+    const missing = (c.machines || 0) - members.length;
+    if (missing > 0) {
+      const avg = members.length ? members.reduce((a, x) => a + (x.share_bytes || 0), 0) / members.length : 1;
+      add(`${Math.max(1, avg * missing)} 1 0`, "var(--line-2)", `+${missing}`, "beyond the public list", "", "more");
+    }
+    rep.append(head, bar, wires, row);
+    return rep;
+  }
+
+  // --- machines -----------------------------------------------------------------------------
   $("node-filter").addEventListener("input", () => renderNodes());
+
+  function capsDetail(n) {
+    const caps = n.caps || {};
+    const items = [];
+    const add = (k, v, cls) => items.push([k, v, cls]);
+    add("Chip / GPU", caps.gpu || hardwareText(n), "txt");
+    add("CPU", caps.cpu ? `${caps.cpu}${caps.cpu_cores ? ` · ${caps.cpu_cores} cores` : ""}` : caps.cpu_cores ? `${caps.cpu_cores} cores` : "not reported", "txt");
+    add("System", systemText(n), "txt");
+    add("Memory", `${fmt.gib(n.ram_bytes)} GiB RAM${n.vram_bytes ? ` · ${fmt.gib(n.vram_bytes)} GiB VRAM` : n.accelerator === "apple" ? " (unified)" : ""}`);
+    add("Lent", n.lending ? `${fmt.gib(n.budget_bytes)} GiB ${n.accelerator === "apple" ? "unified" : "GPU"}${n.ram_budget_bytes ? ` + ${fmt.gib(n.ram_budget_bytes)} GiB RAM` : ""}` : "not lending");
+    add("In the copy", n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB${n.share_ram_bytes ? ` (${fmt.gib(n.share_ram_bytes)} in RAM)` : ""} as ${n.role}` : "–");
+    add("Free disk", Number.isFinite(caps.disk_free_bytes) ? `${fmt.gib(caps.disk_free_bytes)} GiB` : "not reported");
+    add("Link", n.link ? `${n.link.net || n.link.path}${n.link.rtt_ms ? ` · RTT ${n.link.rtt_ms} ms` : ""}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms per round trip` : ""}` : n.role === "head" ? "runs the engine" : "–");
+    add("Version", shortVersion(n.version) || "unknown");
+    const upd = updateLine(n);
+    if (upd) add("Updates", upd, "txt");
+    // Credits: what the hub's ledger holds for this machine (POOL37).
+    // TODO(credits): per-machine spending, once the ledger counts it.
+    add("Credits earned", n.credits ? `${fmt.compact(n.credits.earned)} · ${fmt.compact(n.credits.tokens_served)} tokens served` : "none yet");
+    const dl = el("dl", "caps");
+    for (const [k, v, cls] of items) {
+      const d = el("div");
+      d.append(el("dt", "", k), el("dd", cls || "", v));
+      dl.append(d);
+    }
+    return dl;
+  }
 
   function renderNodes() {
     if (!view) return;
     const all = view.nodes || [];
     const clusters = view.clusters || [];
     const total = view.nodes_total || all.length;
+    const newest = newestVersion(all);
     show("node-filter", all.length > 12);
     const filtered = all.length > 12 ? filterNodes(all, $("node-filter").value, "", clusters) : all;
-    const shown = sortNodes(filtered, "status", 1, clusters);
+    const shown = sortNodes(filtered, "contrib", -1, clusters);
+    const maxShared = Math.max(1, ...all.map((n) => (n.lending ? sharedBytes(n) : 0)));
     const td = (cls, text) => el("td", cls, text);
-    const rows = shown.map((n) => {
+    const rows = [];
+    for (const n of shown) {
       const st = nodeStatus(n, clusters);
-      const tr = el("tr", `s-${st.group}`);
-      const id = td("nid", publicAlias(n.id));
-      const upd = updateLine(n);
-      id.title = `version ${shortVersion(n.version) || "unknown"}` + (upd ? `\n${upd}` : "");
+      const isOpen = opened.has(n.id);
+      const tr = el("tr", `row s-${st.group} ${isOpen ? "open" : ""}`);
+      tr.tabIndex = 0;
+      tr.setAttribute("aria-expanded", String(isOpen));
+      const toggle = () => {
+        if (opened.has(n.id)) opened.delete(n.id);
+        else opened.add(n.id);
+        renderNodes();
+      };
+      tr.addEventListener("click", toggle);
+      tr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggle();
+        }
+      });
+      const id = td("nid");
+      id.append(el("span", "caret", isOpen ? "▾" : "▸"), document.createTextNode(publicAlias(n.id)));
+      if (updatePending(n, newest)) {
+        const chip = el("span", "upd", "update");
+        chip.title = `Runs ${shortVersion(n.version)}; the network runs ${shortVersion(newest)}`;
+        id.append(chip);
+      }
+      const hw = td("hw", hardwareText(n));
+      const caps = n.caps || {};
+      const hwSub = [n.vram_bytes ? `${fmt.gib(n.vram_bytes)} GiB VRAM` : `${fmt.gib(n.ram_bytes)} GiB ${n.accelerator === "apple" ? "unified" : "RAM"}`, caps.cpu_cores ? `${caps.cpu_cores} cores` : ""].filter(Boolean).join(" · ");
+      hw.append(el("small", "", hwSub));
+      const os = td("os", systemText(n));
+      const shared = n.lending ? sharedBytes(n) : 0;
+      const memc = td("memc");
+      const mc = el("div", "memcell");
+      const mv = el("span", "mv");
+      mv.append(el("b", "", fmt.gib(n.share_bytes || 0)), document.createTextNode(` / ${fmt.gib(shared)} GiB`));
+      const bar = el("span", "bar");
+      const lent = el("i");
+      lent.style.width = `${(100 * shared) / maxShared}%`;
+      const alloc = el("i", "alloc");
+      alloc.style.width = `${(100 * (n.share_bytes || 0)) / maxShared}%`;
+      bar.append(lent, alloc);
+      mc.append(mv, bar);
+      memc.append(mc);
       const role = td("role");
       role.append(el("span", `chip-role ${n.role || "standby"}`, n.role || "standby"));
+      const c = contribution(n);
       const state = td("st");
-      // The long download line ("downloading model 36% (30.0 of 83.6 GB)")
-      // is shortened in the table; the full line is its tooltip.
       const short = st.text.replace(/^downloading model (\d+%).*$/, "downloading $1");
       const sp = el("span", `state ${st.group}`);
       sp.append(el("i"), document.createTextNode(short));
@@ -1027,14 +1148,25 @@ function boot() {
       state.append(sp);
       tr.append(
         id,
-        td("hw", HW_TEXT[n.accelerator] || n.accelerator || "–"),
-        td("mem r num", n.lending ? `${fmt.gib(sharedBytes(n))} GiB` : "–"),
+        hw,
+        os,
+        memc,
         role,
-        td("up r num", fmt.duration(n.online_secs)),
+        td("clu", n.cluster ? clusterLabel(n.cluster) : "–"),
+        td("r num", fmt.duration(n.online_secs)),
+        td(`r num ${c ? "" : "dim"}`, c ? fmt.num(c, c < 10 ? 1 : 0) : "–"),
         state,
       );
-      return tr;
-    });
+      rows.push(tr);
+      if (isOpen) {
+        const dtr = el("tr", "detail");
+        const cell = el("td");
+        cell.colSpan = 9;
+        cell.append(capsDetail(n));
+        dtr.append(cell);
+        rows.push(dtr);
+      }
+    }
     $("node-rows").replaceChildren(...rows);
     $("node-scroll").classList.toggle("tall", shown.length > 14);
     setText("node-count", all.length < total ? `${fmt.num(all.length)} of ${fmt.num(total)}` : fmt.num(total));
@@ -1042,93 +1174,16 @@ function boot() {
     show("node-scroll", all.length > 0);
   }
 
-  // --- details ------------------------------------------------------------------------------
-  function renderDetails(s) {
-    const t = s.traffic || {};
-    const clusters = s.clusters || [];
-    const slots = clusters.reduce((a, c) => a + (c.slots || 0), 0);
-    const busy = clusters.reduce((a, c) => a + (c.requests_active || 0), 0);
-    const paths = {};
-    let waits = 0, waitMs = 0;
-    for (const n of s.nodes || []) {
-      if (!n.link) continue;
-      paths[n.link.path] = (paths[n.link.path] || 0) + 1;
-      waits += n.link.waits || 0;
-      waitMs += n.link.wait_ms || 0;
-    }
-    const m = s.model;
-    const items = [
-      ["Output now", `${fmt.rate(t.tokens_per_sec)}`, "tok/s"],
-      ["Input now", Number.isFinite(t.prompt_tokens_per_sec) ? fmt.rate(t.prompt_tokens_per_sec) : "–", "tok/s"],
-      ["Capacity, estimated", fmt.rate(t.capacity_tps), "tok/s"],
-      ["Requests", fmt.num(t.requests_per_min, t.requests_per_min && t.requests_per_min < 10 ? 1 : 0), "/min"],
-      ["Slots busy", `${busy}/${slots}`, ""],
-      ["Network memory", fmt.gib(s.lent_bytes), "GiB lent"],
-      ["Machines", `${fmt.num(s.nodes_total || s.nodes_online)}`, `${fmt.num(s.nodes_lending)} lending`],
-      ["Parameters", m ? fmt.num(m.params_total_b) : "–", m ? (m.params_active_b && m.params_active_b < m.params_total_b ? `B, ${fmt.num(m.params_active_b)}B active` : "B") : ""],
-      ["Copies", String(clusters.length), clusters.length === 1 ? "cluster" : "clusters"],
-      ["Model links", ["direct", "relay", "hub"].filter((p) => paths[p]).map((p) => `${paths[p]} ${p}`).join(" · ") || "–", ""],
-      ["Wait per round trip", waits ? fmt.num(waitMs / waits, 0) : "–", waits ? "ms" : ""],
-      ["Hub relay traffic", fmt.bytes(t.relay_bytes), `${fmt.num(t.links_active)} open`],
-      ["Requests since the hub started", fmt.num(t.requests_total), ""],
-      // TODO(stats-api): the queue length is only in the authenticated /metrics.
-      ["Queue at the front door", "not published", ""],
-      ["Hub", s.hub ? `${s.hub.version}` : "–", s.hub ? `protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}` : ""],
-    ];
-    $("details").replaceChildren(
-      ...items.map(([k, v, u]) => {
-        const d = el("div");
-        const dd = el("dd", v === "not published" ? "txt" : "", v);
-        if (u) dd.append(el("span", "unit", u));
-        d.append(el("dt", "", k), dd);
-        return d;
-      }),
-    );
-    $("detail-clusters").replaceChildren(
-      ...(clusters.length
-        ? clusters.map((c) => {
-            const r = el("div", "cl-row");
-            const kv = (k, v) => {
-              const sp = el("span");
-              sp.append(el("b", "", v), document.createTextNode(` ${k}`));
-              return sp;
-            };
-            r.append(
-              el("b", "", clusterLabel(c.generation)),
-              el("span", "", `${splitModel(c.model_name).name} · ${STATE_TEXT[c.state] || c.state}`),
-              kv("machines", String(c.machines)),
-              kv("slots busy", `${c.requests_active || 0}/${c.slots || 0}`),
-              kv("tok/s out now", Number.isFinite(c.tokens_per_sec) ? fmt.rate(c.tokens_per_sec) : "–"),
-              kv("tok/s per request", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "–"),
-              kv("GiB used of", `${fmt.gib(c.footprint_bytes)}`),
-              kv("GiB lent", fmt.gib(c.lent_bytes)),
-            );
-            return r;
-          })
-        : [el("p", "note", "No cluster is running.")]),
-    );
-    $("detail-nodes").replaceChildren(
-      ...(s.nodes || []).map((n) => {
-        const tr = el("tr");
-        const td = (cls, text) => el("td", cls, text);
-        tr.append(
-          td("nid", publicAlias(n.id)),
-          td("os", OS_TEXT[n.os] || n.os || "–"),
-          td("r num", `${fmt.gib(n.ram_bytes)} GiB`),
-          td("r num", n.lending ? `${fmt.gib(sharedBytes(n))} GiB` : "–"),
-          td("r num", n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB` : "–"),
-          td("clu", n.cluster ? clusterLabel(n.cluster) : "–"),
-          td("", n.link ? `${n.link.path}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms` : ""}` : n.role === "head" ? "engine" : "–"),
-          td("num", shortVersion(n.version) || "–"),
-        );
-        return tr;
-      }),
-    );
-  }
-
-  // --- history tab ------------------------------------------------------------------------
+  // --- history ----------------------------------------------------------------------------
   let windowName = "6h";
-  const whenOf = (t) => (windowName === "1h" || windowName === "6h" || tab === "now" ? fmt.clock(t) : fmt.dayTime(t));
+  const whenOf = (t) => (windowName === "1h" || windowName === "6h" ? fmt.clock(t) : fmt.dayTime(t));
+  const charts = {};
+  for (const f of document.querySelectorAll("[data-chart]")) {
+    const box = f.querySelector(".plot-box");
+    charts[f.dataset.chart] = { svg: f.querySelector("svg"), tip: f.querySelector(".ctip"), data: null };
+    box.addEventListener("pointermove", (e) => hover(f.dataset.chart, e));
+    box.addEventListener("pointerleave", () => hover(f.dataset.chart, null));
+  }
 
   function moveSeg() {
     const on = document.querySelector('#seg [aria-pressed="true"]');
@@ -1139,8 +1194,8 @@ function boot() {
   }
 
   function drawTokens(ts, up, down) {
-    const c = chartOf("tokens", document.querySelector('[data-chart="tokens"]'));
-    const W = Math.max(200, c.svg.clientWidth || 600), H = 240, mid = 132, top = 18, bottom = H - 4;
+    const c = charts.tokens;
+    const W = Math.max(200, c.svg.clientWidth || 600), H = 230, mid = 126, top = 18, bottom = H - 4;
     c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const upH = mid - top, downH = bottom - mid;
     const maxUp = niceMax(Math.max(1, ...up.filter(Number.isFinite)));
@@ -1195,8 +1250,8 @@ function boot() {
   }
 
   function drawRate(ts, mean, median) {
-    const c = chartOf("rate", document.querySelector('[data-chart="rate"]'));
-    const W = Math.max(200, c.svg.clientWidth || 400), H = 240, top = 18;
+    const c = charts.rate;
+    const W = Math.max(200, c.svg.clientWidth || 400), H = 230, top = 18;
     c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const max = niceMax(Math.max(1, ...mean.filter(Number.isFinite), ...median.filter(Number.isFinite)) * 1.02);
     const shift = (d) => d.replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + top).toFixed(1)}`);
@@ -1226,10 +1281,36 @@ function boot() {
     c.data = { ts, W, bars: false, cursor, rows: (i) => [[`${Number.isFinite(mean[i]) ? fmt.rate(mean[i]) : "–"} mean`, "t-out"], [`${Number.isFinite(median[i]) ? fmt.rate(median[i]) : "–"} median`, ""], ["tok/s while serving", ""]] };
   }
 
-  /** A step series inside its tile, from the first bucket to now. */
+  function hover(name, e) {
+    const c = charts[name];
+    const d = c && c.data;
+    if (!d || !d.ts.length || !e) {
+      if (c) c.tip.classList.remove("on");
+      if (d) d.cursor.setAttribute("visibility", "hidden");
+      return;
+    }
+    const r = c.svg.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * d.W;
+    const n = d.ts.length;
+    const i = d.bars ? Math.max(0, Math.min(n - 1, Math.floor(x / (d.W / n)))) : Math.max(0, Math.min(n - 1, Math.round(x / (n > 1 ? d.W / (n - 1) : d.W))));
+    const cx = d.bars ? (i + 0.5) * (d.W / n) : i * (n > 1 ? d.W / (n - 1) : d.W);
+    d.cursor.setAttribute("x1", cx);
+    d.cursor.setAttribute("x2", cx);
+    d.cursor.setAttribute("visibility", "visible");
+    const kids = [el("span", "w", whenOf(d.ts[i]))];
+    for (const [text, cls] of d.rows(i)) kids.push(el("span", cls, text), document.createTextNode(" "));
+    c.tip.replaceChildren(...kids);
+    c.tip.classList.add("on");
+    const px = (cx / d.W) * r.width;
+    const w = c.tip.offsetWidth;
+    c.tip.style.transform = `translate(${Math.round(px + 14 + w > r.width ? px - w - 14 : px + 14)}px, 8px)`;
+  }
+
+  /** A series inside its card, from its first bucket to now, with an area
+   *  that fades to transparent. Constant: a straight line. */
   function spark(key, pts, values, cls, t1) {
-    const svg = document.querySelector(`.spark[data-key="${key}"] svg`);
-    const W = Math.max(100, svg.clientWidth || 200), H = 56;
+    const svg = document.querySelector(`.spark[data-key="${key}"] svg.sp`);
+    const W = Math.max(100, svg.clientWidth || 200), H = 52;
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const series = pts.map((b, i) => ({ t: b.t, v: values[i] })).filter((p) => Number.isFinite(p.v));
     if (series.length < 2) {
@@ -1240,20 +1321,20 @@ function boot() {
     }
     const t0 = series[0].t;
     const lo = Math.min(...series.map((p) => p.v)), hi = Math.max(...series.map((p) => p.v));
-    const pad = 8;
-    let d;
-    if (hi === lo) d = `M0,${H / 2} L${W},${H / 2}`;
-    else {
-      const pathPts = series.concat([{ t: t1, v: series[series.length - 1].v }]).map((p) => ({ t: p.t, v: p.v - lo }));
-      d = timePath(pathPts, t0, t1, W - 2, H - 2 * pad, hi - lo, Infinity).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${(Number(x) + 1).toFixed(1)},${(Number(y) + pad).toFixed(1)}`);
+    const pad = 6;
+    if (hi === lo) {
+      // Constant: a straight line, no filled block under it.
+      svg.replaceChildren(svgEl("path", { d: `M0,${H / 2} L${W},${H / 2}`, class: `s-${cls}` }));
+      return;
     }
-    svg.replaceChildren(svgEl("path", { d, class: `s-${cls}` }));
+    const pathPts = series.concat([{ t: t1, v: series[series.length - 1].v }]).map((p) => ({ t: p.t, v: p.v - lo }));
+    const d = timePath(pathPts, t0, t1, W - 2, H - 2 * pad, hi - lo, Infinity).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${(Number(x) + 1).toFixed(1)},${(Number(y) + pad).toFixed(1)}`);
+    // Counts and percentages are steps: a line reads them; only memory gets an area.
+    svg.replaceChildren(...(cls === "mem" ? [svgEl("path", { d: areaTo(d, H), class: `f-${cls}` })] : []), svgEl("path", { d, class: `s-${cls}` }));
   }
 
   function renderHistory(h) {
     hist = h;
-    renderServedNote();
-    if (tab !== "history") return;
     const pts = h.points || [];
     const ts = pts.map((b) => b.t);
     const done = (b) => b.t + b.secs <= h.now;
@@ -1263,7 +1344,7 @@ function boot() {
     drawTokens(ts, pts.map((b) => perMin(b, b.tokens_out)), pts.map((b) => perMin(b, b.tokens_in)));
     drawRate(ts, pts.map((b) => (b.tps_n ? b.tps_avg : null)), pts.map((b) => (b.tps_n ? b.tps_p50 : null)));
     const from = ts.length ? whenOf(ts[0]) : "";
-    for (const e of document.querySelectorAll("#view-history .from")) e.textContent = from;
+    for (const e of document.querySelectorAll(".from")) e.textContent = from;
     const t = h.totals || sumPoints(pts);
     setText("h-out", fmt.compact(t.tokens_out));
     setText("h-in", fmt.compact(t.tokens_in));
@@ -1278,7 +1359,8 @@ function boot() {
       const f = v.filter(Number.isFinite);
       return f.length ? f[f.length - 1] : NaN;
     };
-    const signed = (v, f) => (Number.isFinite(lastOf(v)) ? (windowDelta(v) ? fmt.signed(windowDelta(v), f) : "no change") : "");
+    const since = ts.length ? ` since ${whenOf(ts[0])}` : "";
+    const signed = (v, f) => (Number.isFinite(lastOf(v)) ? (windowDelta(v) ? fmt.signed(windowDelta(v), f) + since : "no change") : "");
     tween("s-online", lastOf(online), (v) => fmt.num(v));
     setText("s-online-d", signed(online, (v) => fmt.num(v)));
     tween("s-clusters", lastOf(clustersV), (v) => fmt.num(v));
@@ -1286,41 +1368,28 @@ function boot() {
     tween("s-mem", lastOf(memV), (v) => fmt.num(v, v >= 100 ? 0 : 1));
     setText("s-mem-d", signed(memV, (v) => fmt.num(v, 1)));
     tween("s-up", t.observed_secs ? t.uptime_pct : NaN, (v) => fmt.num(v, 1));
-    setText("s-up-d", t.observed_secs ? "of the time" : "");
+    gauge("g-up", t.observed_secs ? t.uptime_pct / 100 : 0, "ok");
     spark("online", pts, online, "grey", h.now);
     spark("clusters", pts, clustersV, "grey", h.now);
     spark("mem", pts, memV, "mem", h.now);
     spark("up", pts, upV, "ok", h.now);
-    setText("spark-range", ts.length ? `· from ${whenOf(ts[0])} to now, change over that span` : "");
 
     const e = errorSplit(pts);
-    const box = $("incidents");
-    const kids = [el("span", "k", `Errors · ${WINDOW_TEXT[windowName] || windowName}`)];
-    const item = (n, label, isErr) => {
-      const sp = el("span", isErr && n ? "err" : "");
-      sp.append(el("b", "", fmt.num(n)), document.createTextNode(` ${label}`));
-      return sp;
-    };
-    if (e.failed + e.rejected === 0) kids.push(el("span", "none", "No failed or rejected requests."));
+    const kids = [];
+    const total = e.failed + e.rejected;
+    const big = el("span", `big ${e.failed ? "err" : ""}`, fmt.num(total));
+    kids.push(big);
+    if (!total) kids.push(el("span", "none", "No failed or rejected requests."));
     else {
-      kids.push(item(e.failed, "failed", true));
-      if (e.failed) kids.push(el("span", "", `${fmt.num(e.server)} server error · ${fmt.num(e.notServing)} no cluster serving · ${fmt.num(e.queue)} queue full`));
-      kids.push(item(e.rejected, "rejected (bad request or key)", false));
+      const item = (n, label, isErr) => {
+        const sp = el("span", isErr && n ? "err" : "");
+        sp.append(el("b", "", fmt.num(n)), document.createTextNode(` ${label}`));
+        return sp;
+      };
+      kids.push(item(e.server, "server error", true), item(e.notServing, "no cluster serving", true), item(e.queue, "queue full", true), item(e.rejected, "rejected: bad request or key", false));
     }
-    if (e.expected) kids.push(el("span", "exp", `${fmt.num(e.expected)} turned away while no copy was serving (expected while a model loads)`));
-    box.replaceChildren(...kids);
-
-    const a = h.totals_all || {};
-    const tot = $("totals");
-    if (a.since) {
-      tot.replaceChildren(
-        document.createTextNode(`Since ${fmt.day(a.since)}: `),
-        el("b", "", fmt.compact((a.tokens_in || 0) + (a.tokens_out || 0))),
-        document.createTextNode(" tokens served, "),
-        el("b", "", fmt.compact(a.head_requests)),
-        document.createTextNode(" requests."),
-      );
-    } else tot.replaceChildren();
+    if (e.expected) kids.push(el("span", "exp", `${fmt.num(e.expected)} turned away while no copy was serving (expected while a model loads; not counted)`));
+    $("incidents").replaceChildren(...kids);
 
     const avail = availableWindows(h);
     for (const b of document.querySelectorAll("[data-window]")) {
@@ -1328,8 +1397,8 @@ function boot() {
       b.title = b.disabled ? "Not enough history yet" : "";
     }
     moveSeg();
+    renderServed();
   }
-  function renderServedNote() {}
 
   function sumPoints(pts) {
     const t = { head_requests: 0, tokens_in: 0, tokens_out: 0, observed_secs: 0, serving_secs: 0, tps_n: 0, avg_tps: 0, uptime_pct: 0 };
@@ -1348,39 +1417,16 @@ function boot() {
     return t;
   }
 
-  async function fetchHistory(w) {
-    const r = await fetch(`/pool/v1/history?window=${w}`, { cache: "no-store" });
-    if (!r.ok) throw new Error(String(r.status));
-    return r.json();
-  }
-  async function loadHour() {
-    try {
-      hour = await fetchHistory("1h");
-    } catch {
-      try {
-        // An older hub has no 1h window: the last hour of its 6h one.
-        const h = await fetchHistory("6h");
-        h.points = (h.points || []).filter((b) => b.t >= h.now - 3600);
-        hour = h;
-      } catch {
-        return;
-      }
-    }
-    if (view && pageState(view) === "serving") drawActivity();
-  }
   async function loadHistory() {
-    if (tab !== "history") return;
     try {
-      let h;
-      try {
-        h = await fetchHistory(windowName);
-      } catch (e) {
-        if (windowName === "6h") throw e;
+      let r = await fetch(`/pool/v1/history?window=${windowName}`, { cache: "no-store" });
+      if (r.status === 400 && windowName !== "6h") {
         windowName = "6h";
         press();
-        h = await fetchHistory("6h");
+        r = await fetch(`/pool/v1/history?window=6h`, { cache: "no-store" });
       }
-      renderHistory(h);
+      if (!r.ok) throw new Error(String(r.status));
+      renderHistory(await r.json());
       setText("history-note", "");
     } catch {
       setText("history-note", "History unavailable. Showing the last loaded.");
@@ -1398,18 +1444,16 @@ function boot() {
       loadHistory();
     });
   }
-  loadHour();
-  setInterval(() => {
-    loadHour();
-    loadHistory();
-  }, 60000);
+  press();
+  loadHistory();
+  setInterval(loadHistory, 60000);
 
   let resizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (view) render(view);
-      if (hist && tab === "history") renderHistory(hist);
+      if (hist) renderHistory(hist);
     }, 150);
   });
 
@@ -1448,12 +1492,10 @@ function boot() {
       }
     },
   });
-  setTab(location.hash.slice(1));
   feed.start();
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       feed.wake();
-      loadHour();
       loadHistory();
     }
   });
@@ -1464,7 +1506,7 @@ if (typeof module === "object" && module.exports) {
   module.exports = {
     mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, downloadText, diskText, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
-    heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta, pageState, loadProgress, errorSplit,
+    heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta, pageState, loadProgress, errorSplit, hardwareText, systemText,
   };
 } else {
   boot();

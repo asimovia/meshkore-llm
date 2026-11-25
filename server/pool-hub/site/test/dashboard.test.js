@@ -346,3 +346,11 @@ test("disk text: what the owner has to free", () => {
   assert.equal(diskText({ needs_free_bytes: 86e9, free_bytes: 7.2e9, volume: "C:" }), "needs 86.0 GB free on C:, 7.2 GB free now");
   assert.equal(diskText({ needs_free_bytes: 86e9, volume: "/" }), "needs 86.0 GB free on /");
 });
+
+test("hardware and system read what the node reports, else the kind", () => {
+  const { hardwareText, systemText } = require("../app.js");
+  assert.strictEqual(hardwareText({ accelerator: "cuda", caps: { gpu: "NVIDIA GeForce RTX 4060" } }), "NVIDIA GeForce RTX 4060");
+  assert.strictEqual(hardwareText({ accelerator: "apple" }), "Apple silicon", "an older node: the kind only");
+  assert.strictEqual(systemText({ os: "windows", caps: { os_version: "Windows 11 (26100)" } }), "Windows 11 (26100)");
+  assert.strictEqual(systemText({ os: "macos" }), "macOS");
+});
