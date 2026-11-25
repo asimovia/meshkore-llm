@@ -58,8 +58,14 @@ pub fn router() -> Router<AppState> {
         .route(ROUTE_PATH, post(route))
         .route("/pool/v1/relay-access", post(relay_access))
         .route(RELAY_GUEST_PATH, post(relay_guest))
-        .route("/v1/chat/completions", post(crate::front::chat))
-        .route("/pool/v1/chat/completions", post(crate::front::chat))
+        .route(
+            "/v1/chat/completions",
+            post(crate::front::chat).layer(axum::extract::DefaultBodyLimit::max(crate::front::MAX_BODY)),
+        )
+        .route(
+            "/pool/v1/chat/completions",
+            post(crate::front::chat).layer(axum::extract::DefaultBodyLimit::max(crate::front::MAX_BODY)),
+        )
         .route("/v1/models", get(crate::front::models))
         .route("/pool/v1/status", get(status))
         .route("/pool/v1/stats", get(stats))
@@ -222,7 +228,7 @@ async fn link(
     else {
         return error(StatusCode::BAD_REQUEST, "need to, purpose and generation, or accept");
     };
-    let (stream, guard) = match s.hub.open_link(&node, &to, purpose, generation) {
+    let (stream, mut guard) = match s.hub.open_link(&node, &to, purpose, generation) {
         Ok(v) => v,
         Err(e) => {
             let code = match e {
@@ -233,7 +239,7 @@ async fn link(
             return error(code, e.as_str());
         }
     };
-    let accepted = s.relay.expect(stream.clone(), to);
+    let accepted = guard.take_accepted();
     let (relay, hub) = (s.relay.clone(), s.hub.clone());
     ws.on_upgrade(move |socket| relay::run_opened(socket, accepted, stream, relay, hub, guard))
 }

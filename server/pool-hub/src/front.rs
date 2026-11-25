@@ -59,7 +59,11 @@ pub fn first_byte_budget(stream: bool, since_accepted: Duration) -> Option<Durat
     let left = (MAX_WAIT + one).checked_sub(since_accepted)?;
     (!left.is_zero()).then(|| left.min(one))
 }
-const MAX_BODY: usize = 8 * 1024 * 1024;
+pub const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Pause before attempt 2 and 3 on another (or the reformed) cluster, so a
+/// failure that a reform will fix in seconds does not use up every attempt
+/// in one go (INT-5).
+const BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 /// A head's gate sets this on the one failure worth another cluster: its
 /// engine could not be reached at all (the node's `head::RETRY_HEADER`).
 pub const RETRY_HEADER: &str = "x-hyverk-retry";
@@ -454,15 +458,36 @@ pub fn not_serving() -> Response {
     )
 }
 
+/// The request body, read only after the key was checked and never past
+/// [`MAX_BODY`] (INT-5): axum's `Bytes` extractor read up to its own 2 MiB
+/// default before anything else ran, for anyone, and refused larger bodies
+/// in plain text instead of the OpenAI error format.
+pub async fn read_body(body: Body) -> Result<Bytes, Response> {
+    match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            let too_large = std::error::Error::source(&e)
+                .is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
+                || e.to_string().contains("length limit");
+            Err(if too_large {
+                openai_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request body too large", None)
+            } else {
+                openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "could not read the request body", None)
+            })
+        }
+    }
+}
+
 /// `POST /v1/chat/completions`.
-pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     let keys = KEYS.current();
     let Some(holder) = authorise(&keys, &headers) else {
         return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None);
     };
-    if body.len() > MAX_BODY {
-        return openai_error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request body too large", None);
-    }
+    let body = match read_body(body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     let Ok(serde_json::Value::Object(parsed)) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None);
     };
@@ -500,7 +525,15 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
     let holder = holder.as_str();
     let accepted = Instant::now();
     let deadline = accepted + MAX_WAIT;
+    let mut last_error = String::new();
     for attempt in 1..=ATTEMPTS {
+        if attempt > 1 {
+            let pause = BACKOFF[(attempt - 2).min(BACKOFF.len() - 1)];
+            if Instant::now() + pause >= deadline {
+                break;
+            }
+            tokio::time::sleep(pause).await;
+        }
         let Some((slot, running)) = wait_turn(&s.hub, &QUEUE, &ticket, deadline).await else {
             warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: no slot in time");
             return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_timeout", "the pool had no free slot in time", Some(30));
@@ -517,11 +550,14 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
             }
             Err(e) => {
                 warn!(holder, generation, attempt, error = %e, "Front door: cluster failed before answering; retrying");
+                last_error = e;
                 QUEUE.rejoin_first(&ticket);
             }
         }
     }
-    openai_error(StatusCode::BAD_GATEWAY, "pool_error", "the pool failed to answer after several attempts", Some(30))
+    // The cause the client can act on, not a generic line.
+    let msg = format!("the pool failed to answer after several attempts: {last_error}");
+    openai_error(StatusCode::BAD_GATEWAY, "pool_error", msg.trim_end_matches(": "), Some(30))
 }
 
 /// Send the request to the slot's cluster. `Err` means nothing reached the
@@ -533,8 +569,8 @@ async fn forward(
     body: Bytes,
     first_byte: Duration,
 ) -> Result<Response, String> {
-    let (stream, head, guard) = s.hub.open_front_link(slot.generation).map_err(|e: LinkError| e.as_str().to_string())?;
-    let accepted = s.relay.expect(stream.clone(), head);
+    let (stream, _head, mut guard) = s.hub.open_front_link(slot.generation).map_err(|e: LinkError| e.as_str().to_string())?;
+    let accepted = guard.take_accepted();
     let socket = match tokio::time::timeout(ACCEPT_TIMEOUT, accepted).await {
         Ok(Ok(ws)) => ws,
         _ => {
@@ -556,7 +592,14 @@ async fn forward(
         .map_err(|e| e.to_string())?;
     let status = resp.status();
     if retry_elsewhere(status, resp.headers()) {
-        return Err(format!("the head answered {status}: its engine is unreachable"));
+        // The head's own words, short: what the client sees if every
+        // attempt fails this way.
+        let detail = http_body_util::Limited::new(resp.into_body(), 2048)
+            .collect()
+            .await
+            .map(|b| String::from_utf8_lossy(&b.to_bytes()).replace(['\n', '\r'], " "))
+            .unwrap_or_default();
+        return Err(format!("the head answered {status} ({})", detail.trim()));
     }
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let sse = content_type.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
@@ -565,32 +608,46 @@ async fn forward(
     // cancels the generation.
     let keep = (slot, running, guard, conn, sender);
     let upstream = resp.into_body().into_data_stream();
-    let body = futures_util::stream::unfold((upstream, Some(keep), false), move |(mut up, keep, done)| async move {
-        if done {
-            return None;
-        }
-        match up.next().await {
-            Some(Ok(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), (up, keep, false))),
-            Some(Err(e)) => {
-                warn!(error = %e, "Front door: stream broke mid-answer");
-                let tail = if sse {
-                    Bytes::from_static(
-                        b"data: {\"error\":{\"message\":\"the pool lost the cluster in the middle of the answer\",\"type\":\"pool_error\"}}\n\n",
-                    )
-                } else {
-                    Bytes::new()
-                };
-                drop(keep);
-                Some((Ok(tail), (up, None, true)))
-            }
-            None => None,
-        }
-    });
+    let body = relay_body(upstream, keep, sse);
     let mut out = Response::builder().status(status);
     if let Some(ct) = content_type {
         out = out.header(header::CONTENT_TYPE, ct);
     }
     out.body(Body::from_stream(body)).map_err(|e| e.to_string())
+}
+
+/// The head's answer, passed on. When it breaks in the middle, a stream
+/// ends with an error event; a whole JSON answer ends with an error on the
+/// body, so the connection aborts and the client sees a failure instead of
+/// a clean 200 with truncated JSON (INT-5). `keep` (slot, link, ...) goes
+/// with the first failure or the end.
+pub fn relay_body<S, E, K>(upstream: S, keep: K, sse: bool) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    E: std::fmt::Display,
+    K: Send + 'static,
+{
+    futures_util::stream::unfold((upstream, Some(keep), false), move |(mut up, keep, done)| async move {
+        if done {
+            return None;
+        }
+        match up.next().await {
+            Some(Ok(chunk)) => Some((Ok(chunk), (up, keep, false))),
+            Some(Err(e)) => {
+                warn!(error = %e, "Front door: stream broke mid-answer");
+                drop(keep);
+                let item = if sse {
+                    Ok(Bytes::from_static(
+                        b"data: {\"error\":{\"message\":\"the pool lost the cluster in the middle of the answer\",\"type\":\"pool_error\"}}\n\n",
+                    ))
+                } else {
+                    Err(std::io::Error::other("the pool lost the cluster in the middle of the answer"))
+                };
+                Some((item, (up, None, true)))
+            }
+            None => None,
+        }
+    })
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -796,6 +853,41 @@ mod tests {
         drop(r);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// INT-5: a whole answer cut in the middle fails the body instead of
+    /// ending it cleanly. Negative controls: a whole answer that completes
+    /// passes untouched, and a stream that breaks ends with an error event.
+    #[tokio::test]
+    async fn a_cut_answer_fails_instead_of_ending_clean() {
+        let cut = || {
+            futures_util::stream::iter(vec![Ok::<Bytes, String>(Bytes::from_static(b"{\"cho")), Err("reset".to_string())])
+        };
+        let whole: Vec<_> = relay_body(cut(), (), false).collect().await;
+        assert_eq!(whole.len(), 2);
+        assert!(whole[1].is_err(), "the client sees the failure");
+        let body = Body::from_stream(relay_body(cut(), (), false));
+        assert!(body.collect().await.is_err(), "and the response body errors");
+
+        let ok = futures_util::stream::iter(vec![Ok::<Bytes, String>(Bytes::from_static(b"{}"))]);
+        let got: Vec<_> = relay_body(ok, (), false).collect().await;
+        assert!(got.len() == 1 && got[0].is_ok());
+
+        let sse: Vec<_> = relay_body(cut(), (), true).collect().await;
+        assert!(sse.iter().all(|c| c.is_ok()));
+        assert!(String::from_utf8_lossy(sse[1].as_ref().unwrap()).contains("pool_error"));
+    }
+
+    /// INT-5: bodies over the limit get the OpenAI error format; smaller
+    /// ones are read whole. Negative control: 1 byte under passes.
+    #[tokio::test]
+    async fn bodies_are_capped_in_the_openai_format() {
+        let big = Body::from(vec![b' '; MAX_BODY + 1]);
+        let r = read_body(big).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let v: serde_json::Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(read_body(Body::from(vec![b' '; MAX_BODY])).await.unwrap().len(), MAX_BODY);
     }
 
     /// Audit INT-2: keys change without a new build. Negative controls: a

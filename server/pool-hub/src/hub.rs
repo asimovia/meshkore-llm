@@ -218,6 +218,8 @@ pub struct PoolHub {
     /// Full replans so far.
     pub replans: AtomicU64,
     draining: std::sync::atomic::AtomicBool,
+    /// Link streams waiting for their target (see [`crate::relay`]).
+    pub relay: Arc<crate::relay::Relay>,
 }
 
 /// How long a link measurement counts for placement. A node kept out for
@@ -397,6 +399,16 @@ pub struct LinkGuard {
     purpose: LinkPurpose,
     /// The cluster whose engine slot this link holds, when it counts one.
     slot: Option<u64>,
+    /// Resolves when the target accepts. Registered with the relay before
+    /// the offer went out (INT-5), so a fast target never finds no link.
+    accepted: Option<tokio::sync::oneshot::Receiver<axum::extract::ws::WebSocket>>,
+}
+
+impl LinkGuard {
+    /// The target's socket once it accepts; once per link.
+    pub fn take_accepted(&mut self) -> tokio::sync::oneshot::Receiver<axum::extract::ws::WebSocket> {
+        self.accepted.take().unwrap_or_else(|| tokio::sync::oneshot::channel().1)
+    }
 }
 
 impl Drop for LinkGuard {
@@ -610,6 +622,7 @@ impl PoolHub {
             front_notify: tokio::sync::Notify::new(),
             replans: AtomicU64::new(0),
             draining: std::sync::atomic::AtomicBool::new(false),
+            relay: Arc::new(crate::relay::Relay::default()),
         }
     }
 
@@ -1002,7 +1015,7 @@ impl PoolHub {
         let stream = identity::random_nonce();
         let offer = ToNode::Link(LinkOffer { stream: stream.clone(), from: from.to_string(), purpose, generation });
         let target = nodes.get(to).ok_or(LinkError::TargetGone)?;
-        target.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        let accepted = self.offer(target, &stream, to, offer)?;
         let mut slot = None;
         if purpose == LinkPurpose::Api {
             if let Some(n) = nodes.get_mut(from) {
@@ -1015,7 +1028,25 @@ impl PoolHub {
             slot = Some(generation);
         }
         traffic.links_active += 1;
-        Ok((stream, LinkGuard { hub: self.clone(), from: from.to_string(), purpose, slot }))
+        Ok((stream, LinkGuard { hub: self.clone(), from: from.to_string(), purpose, slot, accepted: Some(accepted) }))
+    }
+
+    /// Register `stream` with the relay, then offer it to `target`: in that
+    /// order, so the target can never accept a stream the relay does not
+    /// know yet (INT-5).
+    fn offer(
+        &self,
+        target: &NodeEntry,
+        stream: &str,
+        target_id: &str,
+        offer: ToNode,
+    ) -> Result<tokio::sync::oneshot::Receiver<axum::extract::ws::WebSocket>, LinkError> {
+        let accepted = self.relay.expect(stream.to_string(), target_id.to_string());
+        if target.tx.send(offer).is_err() {
+            self.relay.forget(stream);
+            return Err(LinkError::TargetGone);
+        }
+        Ok(accepted)
     }
 
     /// Open an API link from the hub itself to the current head, for the
@@ -1102,10 +1133,17 @@ impl PoolHub {
             purpose: LinkPurpose::Api,
             generation,
         });
-        nodes.get(&head).ok_or(LinkError::TargetGone)?.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        let accepted = self.offer(nodes.get(&head).ok_or(LinkError::TargetGone)?, &stream, &head, offer)?;
         traffic.links_active += 1;
         // The front door's slot is its FrontSlot; the link holds none.
-        Ok((stream, head, LinkGuard { hub: self.clone(), from: FRONT_OPENER.to_string(), purpose: LinkPurpose::Api, slot: None }))
+        let guard = LinkGuard {
+            hub: self.clone(),
+            from: FRONT_OPENER.to_string(),
+            purpose: LinkPurpose::Api,
+            slot: None,
+            accepted: Some(accepted),
+        };
+        Ok((stream, head, guard))
     }
 
     pub fn open_demo_link(self: &Arc<Self>) -> Result<(String, String, LinkGuard, DemoCluster), LinkError> {
@@ -1154,10 +1192,16 @@ impl PoolHub {
             generation: g.id,
         });
         let generation = g.id;
-        nodes.get(&head).ok_or(LinkError::TargetGone)?.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        let accepted = self.offer(nodes.get(&head).ok_or(LinkError::TargetGone)?, &stream, &head, offer)?;
         traffic.links_active += 1;
         *active.entry(generation).or_insert(0) += 1;
-        let guard = LinkGuard { hub: self.clone(), from: DEMO_OPENER.to_string(), purpose: LinkPurpose::Api, slot: Some(generation) };
+        let guard = LinkGuard {
+            hub: self.clone(),
+            from: DEMO_OPENER.to_string(),
+            purpose: LinkPurpose::Api,
+            slot: Some(generation),
+            accepted: Some(accepted),
+        };
         Ok((stream, head, guard, cluster))
     }
 
@@ -2895,6 +2939,26 @@ mod tests {
         assert!(hub.reserve_front_slot().is_none(), "the demo holds a slot");
         drop(demo_guard);
         assert!(hub.reserve_front_slot().is_some());
+    }
+
+    /// INT-5: the relay knows a stream before its offer reaches the target,
+    /// so a target that accepts at once finds it. Negative control: another
+    /// node cannot claim it.
+    #[test]
+    fn a_link_is_registered_before_it_is_offered() {
+        let hub = hub_with(pair_cfg());
+        let (mut head, _worker, gen) = serving_pair(&hub);
+        head.drain();
+        let mut member = join(&hub, "m", 0);
+        let (stream, _guard) = hub.open_link(&member.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+        let offered = head.drain().into_iter().find_map(|m| match m {
+            ToNode::Link(o) => Some(o.stream),
+            _ => None,
+        });
+        assert_eq!(offered.as_deref(), Some(stream.as_str()));
+        member.drain();
+        assert!(matches!(hub.relay.claim(&stream, &member.id()), Err(crate::relay::AcceptError::WrongNode)));
+        assert!(hub.relay.claim(&stream, &head.id()).is_ok(), "already registered when the offer arrived");
     }
 
     /// ESC-6: route() follows the live count, not the head's 5 s old report.

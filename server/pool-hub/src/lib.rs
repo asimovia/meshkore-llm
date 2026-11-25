@@ -18,7 +18,6 @@ pub mod site;
 use axum::Router;
 use hub::{PoolConfig, PoolHub};
 use hyverk_pool::catalog::Catalog;
-use relay::Relay;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -31,14 +30,14 @@ const FEED_EVERY: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<PoolHub>,
-    pub relay: Arc<Relay>,
+    pub relay: Arc<relay::Relay>,
     pub feed: watch::Receiver<Arc<str>>,
 }
 
 /// Build the hub and start its background tasks.
 pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> AppState {
     let hub = Arc::new(PoolHub::new(catalog, cfg));
-    let relay = Arc::new(Relay::default());
+    let relay = hub.relay.clone();
     let (feed_tx, feed) = watch::channel::<Arc<str>>(snapshot(&hub));
 
     let (h, r) = (hub.clone(), relay.clone());

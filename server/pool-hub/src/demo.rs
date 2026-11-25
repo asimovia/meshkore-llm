@@ -97,7 +97,7 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
         return error(StatusCode::TOO_MANY_REQUESTS, "demo limit reached for your address; try again later");
     }
 
-    let (stream, head, guard, cluster) = match s.hub.open_demo_link() {
+    let (stream, _head, mut guard, cluster) = match s.hub.open_demo_link() {
         Ok(v) => v,
         Err(LinkError::NotServing) => {
             return error(StatusCode::SERVICE_UNAVAILABLE, "the pool is not serving a model right now")
@@ -107,7 +107,7 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
         }
         Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e.as_str()),
     };
-    let accepted = s.relay.expect(stream.clone(), head);
+    let accepted = guard.take_accepted();
     let socket = match tokio::time::timeout(ACCEPT_TIMEOUT, accepted).await {
         Ok(Ok(ws)) => ws,
         _ => {
