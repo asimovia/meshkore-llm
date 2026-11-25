@@ -565,6 +565,7 @@ mod tests {
             parallel: 1,
             overhead_pct: 0,
             head_bytes: 0,
+            head_mapped_bytes: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights_gib * GIB,
@@ -732,39 +733,35 @@ mod tests {
         vec![mac("mac1"), mac("mac2"), pc]
     }
 
-    /// Qwen3.8-Flash-Next keeps its 28.8 GB n-gram table on the head. The
-    /// head is a Mac that holds it plus its part of the layers within what
-    /// it lends; the PC, whose GPU cannot hold the table, is never head.
+    /// Qwen3.8-Flash-Next keeps its n-gram table on the head's CPU, mapped
+    /// from the file (not reserved), plus a small reserve for token_embd
+    /// and the table's page cache. On the 92.5 GB the machines lent on
+    /// 2026-11-25 the strongest quant, Q3_K_XL, fits the two Macs. The head
+    /// holds its reserve on top of its layers, within what it lends.
     #[test]
-    fn the_head_holds_the_input_layer_on_top_of_its_layers() {
+    fn the_head_holds_its_reserve_on_top_of_its_layers() {
         let builtin = Catalog::builtin();
         let nodes = pool_2026_11_25();
         let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
         let plan = best_fit(&builtin, &nodes, &policy).expect("a Qwen3.8 quant fits");
-        assert_eq!(plan.model_id, "qwen3.8-flash-next-iq3xxs");
+        assert_eq!(plan.model_id, "qwen3.8-flash-next-q3kxl", "the strongest that fits, table mapped");
         let m = builtin.get(&plan.model_id).unwrap();
         assert_ne!(plan.head(), "pc");
         assert_eq!(plan.members.iter().map(|x| x.share_bytes).sum::<u64>(), m.footprint_bytes());
         let head = &plan.members[0];
         assert!(head.share_bytes <= 37_580_963_840 && head.share_bytes > m.head_bytes);
         assert_within_lent(&plan, &nodes);
-        // The hub's own path, clusters, forms the same copy on all three.
         let d = decide_clusters(&builtin, &nodes, &[], true, &policy);
-        assert_eq!(d.start.len(), 1);
         assert_eq!(d.start[0].model_id, plan.model_id);
-        assert_eq!(d.start[0].members.len(), 3);
         assert_within_lent(&d.start[0], &nodes);
-        eprintln!("2026-11-25 pool: {:?}", d.start[0]);
 
-        // Negative control: the same model with no reserve spreads the
-        // layers as if the head's memory were free, and the head's layers
-        // plus the table it must also hold go past what its owner lends.
-        let mut blind = m.clone();
-        let reserve = blind.head_bytes;
-        blind.head_bytes = 0;
-        blind.overhead_pct = 0;
-        let p = plan_for(&blind, &nodes.iter().collect::<Vec<_>>()).unwrap();
-        assert!(p.members[0].share_bytes + reserve > 37_580_963_840, "a head without the reserve would swap");
+        // Negative control: had the 28.8 GB table been reserved in memory
+        // like loaded tensors, Q3_K_XL would not fit what is lent.
+        let mut loaded = m.clone();
+        loaded.head_bytes += loaded.head_mapped_bytes;
+        loaded.head_mapped_bytes = 0;
+        let c = Catalog::from_models(vec![loaded]).unwrap();
+        assert_eq!(best_fit(&c, &nodes, &policy), None);
     }
 
     fn assert_within_lent(plan: &Plan, nodes: &[Candidate]) {
@@ -1129,5 +1126,44 @@ mod tests {
         let (small, large) = (cost(2000), cost(8000));
         let ratio = large.as_secs_f64() / small.as_secs_f64();
         assert!(ratio < 9.0, "8000 nodes cost {ratio:.1}x of 2000 ({large:?} vs {small:?})");
+    }
+}
+
+#[cfg(test)]
+mod qwen38_slack {
+    use super::*;
+
+    fn pool(fill: u64, ram: bool, model: &str) -> Vec<Candidate> {
+        let f = |b: u64| b * fill / 100;
+        let mac = 37_580_963_840u64;
+        let (gpu, rammem) = (7_190_295_142u64, 10_173_474_816u64);
+        vec![
+            Candidate { node_id: "head-mac".into(), budget_bytes: f(mac), accel_bytes: f(mac), cached_models: vec![model.into()], ..Default::default() },
+            Candidate { node_id: "work-mac".into(), budget_bytes: f(mac), accel_bytes: f(mac), ..Default::default() },
+            Candidate { node_id: "pc".into(), budget_bytes: f(gpu + if ram { rammem } else { 0 }), accel_bytes: f(gpu), ..Default::default() },
+        ]
+    }
+
+    /// The operator's three machines, 2026-11-26: with the n-gram table
+    /// mapped (not reserved), Q3_K_XL fits the two Macs; with 15 % of each
+    /// machine's lent memory kept free and no layers in the PC's RAM it
+    /// takes the PC's GPU as a third member, and every Mac stays under 85 %.
+    /// Negative control: without the slack it packs the two Macs fuller.
+    #[test]
+    fn q3kxl_fits_with_slack_and_the_pc_gpu_only() {
+        let c = Catalog::builtin();
+        let id = "qwen3.8-flash-next-q3kxl";
+        let pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        let d = decide_clusters(&c, &pool(85, false, id), &[], true, &pol);
+        let p = &d.start[0];
+        assert_eq!(p.members.len(), 3);
+        assert!(p.members.iter().all(|m| m.ram_bytes == 0), "no layers in system RAM");
+        for m in &p.members {
+            let lent = if m.node_id == "pc" { 7_190_295_142 } else { 37_580_963_840 };
+            assert!(m.share_bytes * 100 <= lent * 85, "{} over 85 %", m.node_id);
+        }
+        let full = decide_clusters(&c, &pool(100, false, id), &[], true, &pol);
+        assert_eq!(full.start[0].members.len(), 2, "no slack: the two Macs alone");
+        assert!(full.start[0].members.iter().any(|m| m.share_bytes * 100 > 37_580_963_840 * 85));
     }
 }

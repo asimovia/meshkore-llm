@@ -51,6 +51,13 @@ pub struct ModelSpec {
     /// the layers. 0 when small enough for the overhead to cover.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub head_bytes: u64,
+    /// Bytes on the head's CPU that llama.cpp maps from the file instead of
+    /// loading (Qwen3.8's 28.8 GB n-gram table): outside the layer split,
+    /// and not reserved in memory, since only the rows each token touches
+    /// are read (measured 2026-11-26: under 600 MB resident). They cost the
+    /// head disk, which the model files already take.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub head_mapped_bytes: u64,
     pub files: Vec<ModelFile>,
 }
 
@@ -73,8 +80,17 @@ impl ModelSpec {
     /// The part of [`Self::footprint_bytes`] the layer split spreads over
     /// the members.
     pub fn layer_footprint_bytes(&self) -> u64 {
-        let w = self.weights_bytes().saturating_sub(self.head_bytes) as u128;
+        let w = self.weights_bytes().saturating_sub(self.head_bytes + self.head_mapped_bytes) as u128;
         (w * (100 + self.overhead_pct as u128) / 100) as u64
+    }
+
+    /// Same files, byte for byte: what a node checks before it runs a model
+    /// the hub names. Placement figures (rank, overhead, reserves) may
+    /// differ between a hub and a node of another release.
+    pub fn same_files(&self, other: &ModelSpec) -> bool {
+        self.id == other.id
+            && self.files.len() == other.files.len()
+            && self.files.iter().zip(&other.files).all(|(a, b)| a.name == b.name && a.bytes == b.bytes && a.sha256 == b.sha256)
     }
 
     /// The file handed to the engine with `-m`.
@@ -174,8 +190,8 @@ impl Catalog {
             if m.context == 0 || m.parallel == 0 {
                 return Err(invalid("context and parallel must be positive"));
             }
-            if m.head_bytes >= m.weights_bytes() {
-                return Err(invalid("head_bytes must be less than the weights"));
+            if m.head_bytes + m.head_mapped_bytes >= m.weights_bytes() {
+                return Err(invalid("head_bytes and head_mapped_bytes must be less than the weights"));
             }
             if let Err(reason) = check_split_names(&m.files) {
                 return Err(invalid(&reason));
@@ -219,24 +235,45 @@ mod tests {
         assert_eq!(ranks, sorted);
         // The floor since 2026-11-24: the 35B-A3B at Q6_K, above it the Q8.
         assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q6"));
-        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-iq3xxs"));
+        assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-q3kxl"));
     }
 
     /// Qwen3.8-Flash-Next: a split GGUF in four parts whose fourth (the
     /// n-gram table, the same bytes in every quant) sits on the mirror
     /// once, and whose input layer stays on the head.
     #[test]
-    fn qwen38_entry() {
+    fn qwen38_entries() {
         let c = Catalog::builtin();
-        let m = c.get("qwen3.8-flash-next-iq3xxs").unwrap();
-        assert_eq!(m.files.len(), 4);
-        let f = &m.files[3];
-        assert_eq!(f.bytes, 28_800_138_432);
-        assert_eq!(f.urls[0], format!("{MIRROR}qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf"));
-        assert!(f.urls[2].starts_with("https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/"));
-        // The n-gram table (28.8 GB) and token_embd stay on the head.
-        assert_eq!(m.head_bytes, 28_800_138_240 + 521_472_000);
-        assert_eq!(m.footprint_bytes(), m.head_bytes + (m.weights_bytes() - m.head_bytes) * 110 / 100);
+        for (id, tok) in [("qwen3.8-flash-next-iq3xxs", 521_472_000u64), ("qwen3.8-flash-next-q3kxl", 337_715_200)] {
+            let m = c.get(id).unwrap();
+            assert_eq!(m.files.len(), 4);
+            let f = &m.files[3];
+            assert_eq!(f.bytes, 28_800_138_432);
+            assert_eq!(f.urls[0], format!("{MIRROR}qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf"));
+            // The n-gram table is mapped, not reserved; token_embd plus a
+            // page-cache margin stay on the head.
+            assert_eq!(m.head_mapped_bytes, 28_800_138_240);
+            assert_eq!(m.head_bytes, tok + 2 * crate::GIB);
+            let layers = m.weights_bytes() - m.head_bytes - m.head_mapped_bytes;
+            assert_eq!(m.footprint_bytes(), m.head_bytes + layers * 110 / 100);
+        }
+        assert!(c.get("qwen3.8-flash-next-q3kxl").unwrap().rank > c.get("qwen3.8-flash-next-iq3xxs").unwrap().rank);
+    }
+
+    /// A node runs what the hub names when the bytes are the same, even
+    /// if the two releases size it differently. Negative control: one
+    /// different hash is another model.
+    #[test]
+    fn same_files_ignores_placement_figures() {
+        let c = Catalog::builtin();
+        let m = c.get("qwen3.8-flash-next-iq3xxs").unwrap().clone();
+        let mut sized = m.clone();
+        sized.head_bytes = 1;
+        sized.overhead_pct = 50;
+        assert!(m.same_files(&sized));
+        let mut other = m.clone();
+        other.files[1].sha256 = "0".repeat(64);
+        assert!(!m.same_files(&other));
     }
 
     #[test]

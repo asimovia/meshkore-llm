@@ -116,6 +116,13 @@ pub struct PoolConfig {
     pub links_file: Option<std::path::PathBuf>,
     /// Where the dashboard history is kept (see [`crate::history`]).
     pub history_file: Option<std::path::PathBuf>,
+    /// Share of what each machine lends that placement fills, in percent
+    /// (`HYVERK_POOL_FILL_PCT`, default 100): below 100 every machine keeps
+    /// that much of its lent memory free (operator, 2026-11-26: slack).
+    pub fill_pct: u8,
+    /// Whether layers may go to system RAM next to a GPU (POOL28;
+    /// `HYVERK_POOL_RAM=off` keeps every share on accelerators).
+    pub use_ram: bool,
 }
 
 /// `trusted-nodes.txt`: `<label> <node id hex>` per line.
@@ -154,6 +161,8 @@ impl Default for PoolConfig {
             credits_file: None,
             links_file: None,
             history_file: None,
+            fill_pct: 100,
+            use_ram: true,
         }
     }
 }
@@ -196,6 +205,8 @@ impl PoolConfig {
             credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
             links_file: crate::linkbook::path_from_env(),
             history_file: crate::history::path_from_env(),
+            fill_pct: var::<u8>("HYVERK_POOL_FILL_PCT").filter(|p| (10..=100).contains(p)).unwrap_or(100),
+            use_ram: std::env::var("HYVERK_POOL_RAM").map(|v| v != "off").unwrap_or(true),
         }
     }
 }
@@ -2040,12 +2051,14 @@ impl PoolHub {
         // any lending node may become head: RAM counts only once every one
         // of them understands it (POOL28).
         let two_devices = eligible.iter().all(|n| n.ram_budget_bytes.is_some());
+        let two_devices = two_devices && self.cfg.use_ram;
+        let fill = |b: u64| (b as u128 * self.cfg.fill_pct as u128 / 100) as u64;
         let candidates: Vec<Candidate> = eligible
             .iter()
             .map(|n| Candidate {
                 node_id: n.hello.node_id.clone(),
-                budget_bytes: n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 },
-                accel_bytes: n.budget_bytes,
+                budget_bytes: fill(n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 }),
+                accel_bytes: fill(n.budget_bytes),
                 cached_models: n.hello.cached_models.clone(),
                 away: n.away_since.is_some(),
                 link: inner
@@ -2398,7 +2411,7 @@ fn adoptable(a: &Adoption, catalog: &Catalog) -> Option<Result<hyverk_pool::plac
     }
     let check = || -> Result<Plan, String> {
         let model = &head.assignment.model;
-        if catalog.get(&model.id) != Some(model) {
+        if !catalog.get(&model.id).is_some_and(|m| m.same_files(model)) {
             return Err(format!("model {} is not this hub's", model.id));
         }
         if a.reports.len() != peers.len() + 1 {
@@ -2727,6 +2740,7 @@ mod tests {
             parallel: 2,
             overhead_pct: 0,
             head_bytes: 0,
+            head_mapped_bytes: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights * GIB,
