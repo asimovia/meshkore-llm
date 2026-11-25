@@ -1346,6 +1346,11 @@ fn resend_assignment(inner: &mut Inner, node_id: &str) {
     let Some(g) = clusters.iter_mut().find(|g| g.plan.members.iter().any(|m| m.node_id == node_id)) else { return };
     if g.plan.head() == node_id {
         if g.head_sent {
+            // The head may be a fresh process (an update, a crash) that
+            // reloads its engine: no new requests until it reports ready
+            // again. A head that kept its engine says so at once.
+            g.serving = false;
+            g.states.remove(node_id);
             g.head_sent = false;
             maybe_send_head(nodes, g);
         }
@@ -1876,6 +1881,25 @@ mod tests {
         hub.admit("nonce-2", hello(&worker.key, "nonce-2", "w", 23), None, tx).unwrap();
         assert!(hub.is_serving(), "back: routable again");
         drop(head);
+    }
+
+    /// A head that comes back on a new session (an app update, a crash)
+    /// takes no requests until it reports ready again: in the field the hub
+    /// kept routing to a head that was reloading its 25 GB and every request
+    /// failed with "the head did not accept the link". Negative control: a
+    /// head that kept its engine reports ready and serves at once.
+    #[test]
+    fn a_returning_head_serves_only_after_it_reports_ready() {
+        let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, reconnect_grace: Duration::from_secs(90), ..PoolConfig::default() });
+        let (head, _worker, gen) = serving_pair(&hub);
+        hub.disconnect(&head.id(), head.session);
+        let (tx, _rx) = unbounded_channel();
+        hub.admit("nonce-2", hello(&head.key, "nonce-2", "h", 23), None, tx).unwrap();
+        assert!(!hub.is_serving(), "a returning head is not routable before it reports");
+        hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Starting });
+        assert!(!hub.is_serving(), "reloading");
+        hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        assert!(hub.is_serving(), "ready again: serving");
     }
 
     /// SEC-1 (audit 2026-11-25): a stranger with a fresh key and an invented
