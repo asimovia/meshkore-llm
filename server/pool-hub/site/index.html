@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>MeshKore LLM · Network Monitor</title>
-<meta name="description" content="Live monitor of the MeshKore LLM network: machines that pool their memory to run large open models together.">
+<meta name="description" content="Live monitor of the MeshKore LLM network: machines that pool their memory to run open models none of them could hold alone.">
 <link rel="stylesheet" href="/style.css?v=@ASSETS@">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
 </head>
@@ -13,218 +13,205 @@
 <header class="top">
   <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
     <span class="logo" aria-hidden="true"></span>
-    <strong>MeshKore LLM</strong>
-    <span class="sep" aria-hidden="true">|</span>
-    <span class="product">Network Monitor</span>
+    <span class="brand-name">MeshKore LLM</span>
+    <span class="brand-sub">Network Monitor</span>
   </a>
   <nav class="actions">
-    <span id="net-status" class="net-status" title="Network status"><i class="dot"></i><span id="net-status-text">connecting</span></span>
-    <a class="btn" href="/try">Try it</a>
-    <a class="btn" href="/docs/join.md">Join network</a>
+    <a href="/try">Try it</a>
+    <a href="/docs/join.md">Join network</a>
     <details class="menu" id="docs-menu">
-      <summary class="btn">Documentation</summary>
+      <summary>Documentation</summary>
       <div class="menu-body">
-        <p class="menu-title">Human documentation</p>
-        <a href="https://meshkore.com/llm">Project page <span class="muted">meshkore.com/llm</span></a>
-        <a href="/docs/index.md">Technical docs <span class="muted">overview, use, security, protocol</span></a>
-        <p class="menu-title">Agent documentation</p>
+        <p class="menu-title">For people</p>
+        <a href="https://meshkore.com/llm">Project page</a>
+        <a href="/docs/index.md">Technical docs</a>
+        <p class="menu-title">For coding agents</p>
         <div class="copy-row">
           <code id="agent-url">https://llm.meshkore.com/llms.txt</code>
-          <button type="button" class="btn small" data-copy="url">Copy URL</button>
+          <button type="button" data-copy="url">Copy URL</button>
         </div>
         <div class="copy-row">
-          <span class="muted">A minimal prompt for a coding agent</span>
-          <button type="button" class="btn small" data-copy="prompt">Copy prompt</button>
+          <span>A prompt that joins and uses the network</span>
+          <button type="button" data-copy="prompt">Copy prompt</button>
         </div>
-        <a href="/llms.txt">Open llms.txt</a>
       </div>
     </details>
   </nav>
 </header>
 
 <main>
-  <section class="overview">
-    <div class="title">
-      <h1>Network Monitor</h1>
-      <p class="muted">Live cooperative inference network</p>
+  <!-- A. State -->
+  <section class="hero" aria-labelledby="sentence">
+    <div class="hero-line">
+      <h1 id="sentence" class="sentence"><span class="skel w60"></span></h1>
+      <p id="status" class="status" role="status"><i class="mark" aria-hidden="true"></i><span id="status-text">Connecting</span></p>
     </div>
-    <div class="global">
-      <span id="state" class="pill">connecting</span>
-      <span id="note" class="muted" aria-live="polite"></span>
-    </div>
+    <p id="note" class="note" aria-live="polite"></p>
+    <dl class="figures">
+      <div class="fig main tip" tabindex="0" data-tip="How fast your answer is written, token by token, on one request.">
+        <dt>Speed per request</dt>
+        <dd><span class="num" id="f-speed">–</span><span class="unit">tok/s</span></dd>
+      </div>
+      <div class="fig tip" tabindex="0" data-tip="Memory the machines lend to the network, and how much of it holds models now.">
+        <dt>Network memory</dt>
+        <dd><span class="num t-mem" id="f-mem">–</span><span class="unit">GiB</span></dd>
+        <p class="sub" id="f-mem-sub"><span class="skel w40"></span></p>
+      </div>
+      <div class="fig tip" tabindex="0" data-tip="Computers connected to the network right now, lending or not.">
+        <dt>Machines</dt>
+        <dd><span class="num" id="f-nodes">–</span><span class="unit">connected</span></dd>
+        <p class="sub" id="f-nodes-sub"><span class="skel w40"></span></p>
+      </div>
+      <div class="fig tip" tabindex="0" data-tip="Every token the network has read and written since its history began.">
+        <dt>Tokens served <span id="f-tok-since" class="since"></span></dt>
+        <dd><span class="num" id="f-tok">–</span><span class="unit">tokens</span></dd>
+        <p class="sub" id="f-tok-sub"><span class="skel w40"></span></p>
+      </div>
+    </dl>
   </section>
 
-  <section class="kpis" aria-label="Network indicators">
-    <article class="kpi c-blue">
-      <p class="k">Connected nodes</p>
-      <p class="v"><span id="k-nodes">0</span></p>
-      <p class="s" id="k-nodes-s"></p>
-    </article>
-    <article class="kpi c-blue">
-      <p class="k">Active clusters</p>
-      <p class="v"><span id="k-clusters">0</span></p>
-      <p class="s" id="k-clusters-s"></p>
-    </article>
-    <article class="kpi c-blue">
-      <p class="k">Shared memory</p>
-      <p class="v"><span id="k-mem">0</span><u>GiB</u></p>
-      <p class="s" id="k-mem-s"></p>
-    </article>
-    <article class="kpi c-blue">
-      <p class="k">Inference capacity <em>est.</em></p>
-      <p class="v"><span id="k-cap">0</span><u>tok/s</u></p>
-      <p class="s" id="k-cap-s"></p>
-    </article>
-    <article class="kpi c-yellow">
-      <p class="k">Live throughput</p>
-      <p class="v"><span id="k-tps">0</span><u>tok/s out</u></p>
-      <p class="s" id="k-tps-s"></p>
-    </article>
-    <article class="kpi c-yellow">
-      <p class="k">Requests</p>
-      <p class="v"><span id="k-rpm">0</span><u>/min</u></p>
-      <p class="s" id="k-rpm-s"></p>
-    </article>
-    <article class="kpi c-yellow">
-      <p class="k">Total tokens served</p>
-      <p class="v"><span id="k-tok">0</span><u>tokens</u></p>
-      <p class="s" id="k-tok-s"></p>
-    </article>
-  </section>
-
-  <section class="live">
-    <div class="panel live-chart">
-      <div class="panel-head">
-        <h2>Live network activity</h2>
-        <p class="legend">
-          <span><i class="key yellow"></i>output <b id="l-out">0</b> tok/s <span class="muted">peak <span id="l-out-peak">0</span></span></span>
-          <span><i class="key blue dashed"></i>capacity <span class="muted">est.</span> <b id="l-cap">0</b></span>
-          <span><i class="key violet"></i>input <b id="l-in">-</b> tok/s <span class="muted">peak <span id="l-in-peak">-</span></span></span>
-          <span class="muted">1-min average · last 10 min</span>
-        </p>
+  <!-- B. Right now -->
+  <section class="now" aria-labelledby="now-h">
+    <div class="block-head"><h2 id="now-h">Right now</h2><span class="window">last 10 minutes</span></div>
+    <div class="now-grid">
+      <div class="live">
+        <svg id="live" class="live-svg" role="img" aria-label="Tokens per second, output above the line and input below, last 10 minutes">
+          <defs>
+            <linearGradient id="g-out" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop-out"/><stop offset="1" class="stop-out" stop-opacity="0"/></linearGradient>
+            <linearGradient id="g-in" x1="0" y1="1" x2="0" y2="0"><stop offset="0" class="stop-in"/><stop offset="1" class="stop-in" stop-opacity="0"/></linearGradient>
+          </defs>
+          <path id="live-out-a" class="area-out"/>
+          <path id="live-out" class="line-out"/>
+          <line id="live-zero" class="zero"/>
+          <path id="live-in-a" class="area-in"/>
+          <path id="live-in" class="line-in"/>
+          <text id="live-out-t" class="lab-out" text-anchor="end"></text>
+          <text id="live-in-t" class="lab-in" text-anchor="end"></text>
+          <text id="live-empty" class="empty" text-anchor="middle"></text>
+        </svg>
       </div>
-      <div class="live-plot">
-        <svg id="live-out" class="plot tall" role="img" aria-label="Output tokens per second, last 10 minutes"></svg>
-        <svg id="live-in" class="plot short" role="img" aria-label="Input tokens per second, last 10 minutes"></svg>
-        <div class="axis"><span>-10 min</span><span>-5 min</span><span>now</span></div>
-      </div>
-    </div>
-    <div class="panel fabric">
-      <div class="panel-head"><h2>Right now</h2></div>
-      <dl class="facts">
-        <div><dt>Slots busy</dt><dd><span id="f-slots">0 / 0</span><span class="bar"><i id="f-slots-bar" class="yellow"></i></span></dd></div>
-        <div><dt>Speed per request</dt><dd id="f-single">-</dd></div>
-        <div><dt>Requests served <span class="muted">since hub start</span></dt><dd id="f-reqs">0</dd></div>
-        <div><dt>Model links</dt><dd id="f-links">-</dd></div>
-        <div><dt>Wait per round trip</dt><dd id="f-wait">-</dd></div>
-        <div><dt>Hub relay traffic</dt><dd id="f-relay">-</dd></div>
+      <dl class="side">
+        <div class="tip" tabindex="0" data-tip="Requests being answered now, out of how many the engines can take at once.">
+          <dt>Slots busy</dt>
+          <dd><span class="num" id="n-slots">–</span><span id="n-pips" class="pips" aria-hidden="true"></span></dd>
+        </div>
+        <div class="tip" tabindex="0" data-tip="Requests waiting for a free slot at the network's front door.">
+          <dt>Queue</dt>
+          <!-- TODO(stats-api): the queue length is only in the authenticated /metrics; the public stats do not carry it yet. -->
+          <dd><span class="num dim" id="n-queue">–</span><span class="unit">not published yet</span></dd>
+        </div>
+        <div class="tip" tabindex="0" data-tip="Tokens the network is writing per second, all clusters together, averaged over the last minute.">
+          <dt>Output now</dt>
+          <dd><span class="num t-out" id="n-out">–</span><span class="unit">tok/s</span></dd>
+        </div>
+        <div class="tip" tabindex="0" data-tip="An estimate: speed per request times the slots every cluster has. Real output is lower unless every slot is busy.">
+          <dt>Capacity, estimated</dt>
+          <dd><span class="num t-out" id="n-cap">–</span><span class="unit">tok/s</span></dd>
+        </div>
+        <div class="tip" tabindex="0" data-tip="Requests finished per minute, averaged over the last minute.">
+          <dt>Requests</dt>
+          <dd><span class="num" id="n-rpm">–</span><span class="unit">/min</span></dd>
+        </div>
       </dl>
     </div>
+    <details class="transport">
+      <summary>Transport details</summary>
+      <dl>
+        <div><dt>Model links</dt><dd id="t-links">–</dd></div>
+        <div><dt>Wait per round trip</dt><dd id="t-wait">–</dd></div>
+        <div><dt>Hub relay traffic</dt><dd id="t-relay">–</dd></div>
+        <div><dt>Requests since the hub started</dt><dd id="t-reqs">–</dd></div>
+        <div><dt>Hub</dt><dd id="t-hub">–</dd></div>
+      </dl>
+    </details>
   </section>
 
-  <section class="panel clusters">
-    <div class="panel-head">
-      <h2>Inference clusters</h2>
-      <p id="clusters-sum" class="muted"></p>
-    </div>
-    <p class="explain muted">A cluster is one complete copy of a model split across several machines: a head that runs the engine and workers that hold layers. Clusters serving the same model are replicas.</p>
-    <div id="waiting" class="waiting hidden"></div>
-    <div class="ctable" role="table" aria-label="Inference clusters">
-      <div class="crow chead" role="row">
-        <span role="columnheader">Cluster</span>
-        <span role="columnheader">Model</span>
-        <span role="columnheader">Machines</span>
-        <span role="columnheader">Memory used / assigned</span>
-        <span role="columnheader">Slots</span>
-        <span role="columnheader">Output now</span>
-        <span role="columnheader">Per request</span>
-        <span role="columnheader">Composition</span>
-      </div>
-      <div id="cluster-rows"></div>
-    </div>
+  <!-- C. The model -->
+  <section class="models" aria-labelledby="models-h">
+    <div class="block-head"><h2 id="models-h">The model</h2><span class="window">now</span></div>
+    <div id="model-cards"><div class="skel-card"><span class="skel w30 tall"></span><span class="skel w60"></span><span class="skel w100 bar"></span></div></div>
   </section>
 
-  <section class="panel history">
-    <div class="panel-head">
-      <h2>Historical performance</h2>
-      <div class="windows" role="group" aria-label="Time window">
+  <!-- D. History -->
+  <section class="history" aria-labelledby="history-h">
+    <div class="block-head">
+      <h2 id="history-h">History</h2>
+      <div class="seg" role="group" aria-label="Time window" id="seg">
+        <span class="seg-bg" id="seg-bg" aria-hidden="true"></span>
         <button type="button" data-window="1h" aria-pressed="false">1h</button>
         <button type="button" data-window="6h" aria-pressed="true">6h</button>
         <button type="button" data-window="24h" aria-pressed="false">24h</button>
         <button type="button" data-window="7d" aria-pressed="false">7d</button>
         <button type="button" data-window="30d" aria-pressed="false">30d</button>
-        <button type="button" data-window="all" aria-pressed="false">All time</button>
+        <button type="button" data-window="all" aria-pressed="false">All</button>
       </div>
     </div>
-    <dl class="hsum">
-      <div><dt>Requests served</dt><dd id="h-req">-</dd></div>
-      <div><dt>Input tokens</dt><dd id="h-in" class="t-violet">-</dd></div>
-      <div><dt>Output tokens</dt><dd id="h-out" class="t-yellow">-</dd></div>
-      <div><dt>Avg output rate <span class="muted">while serving</span></dt><dd id="h-tps">-</dd></div>
-      <div><dt>Serving availability</dt><dd id="h-up" class="t-green">-</dd></div>
-      <div><dt>Errors</dt><dd id="h-err">-</dd></div>
-    </dl>
-    <div class="charts">
-      <figure data-chart="requests"><figcaption><span><i class="key yellow"></i>requests served <i class="key red"></i>errors</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="out"><figcaption><span><i class="key yellow"></i>output tokens / min</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="in"><figcaption><span><i class="key violet"></i>input tokens / min</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="tps"><figcaption><span><i class="key yellow"></i>output rate, mean <i class="key yellow dim"></i>median <span class="muted">tok/s</span></span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="up"><figcaption><span><i class="key green"></i>serving availability %</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="nodes"><figcaption><span><i class="key blue dim"></i>connected <i class="key blue"></i>lending <i class="key blue light"></i>in clusters</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="clusters"><figcaption><span><i class="key blue"></i>clusters serving</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
-      <figure data-chart="mem"><figcaption><span><i class="key blue"></i>shared memory <span class="muted">GiB</span></span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+    <div class="big-charts">
+      <figure class="big" data-chart="tokens">
+        <figcaption>
+          <span class="cap-title">Tokens per minute <span class="window" data-wlabel></span></span>
+          <span class="cap-vals"><span class="t-out" id="h-out">–</span> out · <span class="t-in" id="h-in">–</span> in · <span id="h-req">–</span> requests</span>
+        </figcaption>
+        <svg class="chart" role="img" aria-label="Output tokens per minute above the line, input tokens below"></svg>
+        <div class="hover" aria-hidden="true"></div>
+        <div class="axis"><span class="from"></span><span>now</span></div>
+      </figure>
+      <figure class="big" data-chart="rate">
+        <figcaption>
+          <span class="cap-title tip" tabindex="0" data-tip="How many tokens per second the network wrote while it was serving: mean of each bucket, and the median dashed.">Output rate <span class="window" data-wlabel></span></span>
+          <span class="cap-vals"><span class="t-out" id="h-rate">–</span> tok/s average while serving</span>
+        </figcaption>
+        <svg class="chart" role="img" aria-label="Output rate over time"></svg>
+        <div class="hover" aria-hidden="true"></div>
+        <div class="axis"><span class="from"></span><span>now</span></div>
+      </figure>
     </div>
-    <div class="alltime">
-      <span class="k">Since the network began <span id="a-since" class="muted"></span></span>
-      <span><b id="a-req">-</b> requests</span>
-      <span><b id="a-in" class="t-violet">-</b> input tokens</span>
-      <span><b id="a-out" class="t-yellow">-</b> output tokens</span>
-      <span><b id="a-up" class="t-green">-</b> serving</span>
+    <div class="sparks" id="sparks">
+      <div class="spark tip" tabindex="0" data-key="online" data-tip="Machines connected, the most seen in each bucket.">
+        <p class="sp-k">Machines connected <span class="window" data-wlabel></span></p>
+        <p class="sp-v"><span class="num" id="s-online">–</span><span class="delta" id="s-online-d"></span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </div>
+      <div class="spark tip" tabindex="0" data-key="clusters" data-tip="Clusters serving: each one is a full copy of a model split over several machines.">
+        <p class="sp-k">Clusters serving <span class="window" data-wlabel></span></p>
+        <p class="sp-v"><span class="num" id="s-clusters">–</span><span class="delta" id="s-clusters-d"></span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </div>
+      <div class="spark tip" tabindex="0" data-key="mem" data-tip="Memory lent by the machines that were lending, the most seen in each bucket.">
+        <p class="sp-k">Shared memory <span class="window" data-wlabel></span></p>
+        <p class="sp-v"><span class="num t-mem" id="s-mem">–</span><span class="unit">GiB</span><span class="delta" id="s-mem-d"></span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </div>
+      <div class="spark tip" tabindex="0" data-key="up" data-tip="Share of the time at least one cluster was serving.">
+        <p class="sp-k">Availability <span class="window" data-wlabel></span></p>
+        <p class="sp-v"><span class="num t-ok" id="s-up">–</span><span class="unit">%</span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </div>
     </div>
-    <p id="history-note" class="muted"></p>
+    <div class="incidents" id="incidents" aria-live="polite"></div>
+    <p id="history-note" class="note"></p>
   </section>
 
-  <section class="panel nodes">
-    <div class="panel-head">
-      <h2>Network nodes <span id="node-count" class="muted"></span></h2>
-      <div id="node-tools" class="tools hidden">
-        <input id="node-filter" type="search" placeholder="Filter: id, hardware, OS, cluster, version" aria-label="Filter nodes">
-        <select id="node-status" aria-label="Status">
-          <option value="">All states</option>
-          <option value="active">Active</option>
-          <option value="standby">Standby</option>
-          <option value="unavailable">Unavailable</option>
-          <option value="error">Error</option>
-        </select>
+  <!-- E. Nodes -->
+  <section class="nodes" aria-labelledby="nodes-h">
+    <div class="block-head">
+      <h2 id="nodes-h">Machines <span id="node-count" class="count"></span></h2>
+      <div class="tools">
+        <div class="seg small" role="group" aria-label="Sort machines">
+          <button type="button" data-sort="contrib" aria-pressed="true">Contribution</button>
+          <button type="button" data-sort="mem" aria-pressed="false">Memory</button>
+          <button type="button" data-sort="uptime" aria-pressed="false">Uptime</button>
+        </div>
+        <input id="node-filter" class="hidden" type="search" placeholder="Filter machines" aria-label="Filter machines">
       </div>
     </div>
-    <div class="scroll" id="node-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th data-sort="id">Node</th>
-            <th data-sort="hw">Hardware</th>
-            <th data-sort="os">OS</th>
-            <th data-sort="ram" class="num">Memory</th>
-            <th data-sort="shared" class="num">Shared</th>
-            <th data-sort="alloc" class="num">Allocated</th>
-            <th data-sort="cluster">Cluster</th>
-            <th data-sort="role">Role</th>
-            <th data-sort="link">Link</th>
-            <th data-sort="version">Version</th>
-            <th data-sort="online" class="num">Online</th>
-            <th data-sort="status">Status</th>
-          </tr>
-        </thead>
-        <tbody id="node-rows"></tbody>
-      </table>
-    </div>
-    <p id="empty" class="muted hidden">No machine is connected. <a href="/docs/join.md">Join the network.</a></p>
+    <ol id="node-list" class="board"><li class="row skel-row"><span class="skel w100"></span></li><li class="row skel-row"><span class="skel w100"></span></li></ol>
+    <p id="empty" class="note hidden">No machine is connected. <a href="/docs/join.md">Join the network.</a></p>
   </section>
 </main>
 
 <footer>
-  <span id="hub" class="muted">hub</span>
+  <span id="hub">MeshKore LLM</span>
   <a href="/pool/v1/stats">Stats API</a>
   <a href="/llms.txt">llms.txt</a>
   <a href="/docs/protocol.md">Protocol</a>

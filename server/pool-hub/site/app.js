@@ -304,6 +304,9 @@ function nodeKey(n, key, clusters) {
     case "version": return (versionParts(n.version) || [0, 0, 0]).reduce((a, x) => a * 1000 + x, 0);
     case "online": return n.online_secs || 0;
     case "status": return STATUS_ORDER[nodeStatus(n, clusters).group];
+    case "contrib": return contribution(n);
+    case "mem": return n.lending ? sharedBytes(n) : 0;
+    case "uptime": return n.online_secs || 0;
     default: return 0;
   }
 }
@@ -374,36 +377,109 @@ function timePath(points, t0, t1, w, h, max, maxGap) {
   return parts.join(" ");
 }
 
+/** GiB lent × hours connected in this session: what a machine has given
+ *  the network so far, from data the feed carries. The hub keeps no
+ *  per-node history, so it restarts with each session.
+ *  TODO(stats-api): cumulative uptime and tokens served per node. */
+function contribution(n) {
+  if (!n || !n.lending) return 0;
+  return (sharedBytes(n) / GIB) * ((n.online_secs || 0) / 3600);
+}
+
+/** One line on what a quantization means, for people. */
+const QUANT_NOTES = [
+  [/^Q8/i, "8-bit weights: practically the original model."],
+  [/^Q6/i, "6-bit weights: very close to the original, a third of its size."],
+  [/^Q5/i, "5-bit weights: close to the original."],
+  [/^Q4/i, "4-bit weights: the usual balance of size and quality."],
+  [/^I?Q3/i, "3-bit weights: the smallest that holds up, with some quality loss."],
+  [/^I?Q2/i, "2-bit weights: fits where nothing else would; noticeable quality loss."],
+  [/^(F16|BF16)/i, "16-bit weights: the original model, uncompressed."],
+];
+function quantNote(q) {
+  const hit = QUANT_NOTES.find(([re]) => re.test(String(q || "")));
+  return hit ? hit[1] : "";
+}
+
+/** Published quality checks, by catalog id prefix. Source: the benchmark
+ *  on meshkore.com/llm (30 real posts, compared with a hosted reasoning
+ *  model). A model without one says so. */
+const QUALITY = [
+  { prefix: "qwen3.6-35b-a3b", matched: 24, of: 30, what: "decisions matched a large hosted reference model", source: "https://meshkore.com/llm" },
+];
+function qualityFor(modelId) {
+  return QUALITY.find((q) => String(modelId || "").startsWith(q.prefix)) || null;
+}
+
+/** The hero sentence, from the data. */
+function heroSentence(s) {
+  const clusters = (s && s.clusters) || [];
+  const serving = clusters.filter((c) => c.state === "serving");
+  const t = (s && s.traffic) || {};
+  const nodes = (s && (s.nodes_total || s.nodes_online)) || 0;
+  const machines = (n) => `${n} machine${n === 1 ? "" : "s"}`;
+  if (serving.length) {
+    const members = serving.reduce((a, c) => a + (c.machines || 0), 0);
+    const models = [...new Set(serving.map((c) => splitModel(c.model_name || c.model_id).name))];
+    const speeds = serving.map((c) => c.single_stream_tps || 0).filter((v) => v > 0);
+    const speed = speeds.length ? Math.max(...speeds) : t.single_stream_tps || 0;
+    const what = models.length === 1 ? models[0] : `${models.length} models`;
+    const copies = serving.length > 1 ? ` in ${serving.length} clusters` : "";
+    const upTo = new Set(speeds.map((v) => fmtRate(v))).size > 1 ? "up to " : "";
+    const tail = speed ? `, answering at ${upTo}${fmtRate(speed)} tok/s per request.` : ".";
+    return `${machines(members)} holding ${what} between them${copies}${tail}`;
+  }
+  if (clusters.length) {
+    const c = clusters[0];
+    return `${machines(clusters.reduce((a, x) => a + (x.machines || 0), 0))} loading ${splitModel(c.model_name || c.model_id).name}. Answers start when it is in memory.`;
+  }
+  if (s && s.waiting) {
+    const w = s.waiting;
+    const have = w.nodes_lending ? `${machines(w.nodes_lending)} lending ${fmtGib(w.lent_bytes)} GiB.` : "No machine is lending yet.";
+    return `${have} ${splitModel(w.model_name).name} needs ${fmtGib(w.footprint_bytes)} GiB on at least ${w.min_members}.`;
+  }
+  return nodes ? `${machines(nodes)} connected. No model is loaded yet.` : "No machine is connected yet.";
+}
+
+/** Change of a series over the window: last value minus first. */
+function windowDelta(values) {
+  const v = (values || []).filter(Number.isFinite);
+  return v.length > 1 ? v[v.length - 1] - v[0] : 0;
+}
+
+const WINDOW_TEXT = { "1h": "last hour", "6h": "last 6 h", "24h": "last 24 h", "7d": "last 7 days", "30d": "last 30 days", all: "all time" };
+
 // --- page --------------------------------------------------------------------
 
 const GIB = 1024 ** 3;
-
+function fmtNum(n, digits = 0) {
+  return Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits });
+}
+function fmtRate(n) {
+  n = Number(n || 0);
+  return fmtNum(n, n > 0 && n < 10 ? 1 : 0);
+}
+function fmtGib(bytes) {
+  const g = (bytes || 0) / GIB;
+  return fmtNum(g, g >= 100 ? 0 : 1);
+}
 const fmt = {
-  num(n, digits = 0) {
-    return Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits });
-  },
-  /** One decimal below 10, none above: 2.4, 36, 1,204. */
-  rate(n) {
-    n = Number(n || 0);
-    return fmt.num(n, n > 0 && n < 10 ? 1 : 0);
-  },
-  gib(bytes) {
-    const g = (bytes || 0) / GIB;
-    return fmt.num(g, g >= 100 ? 0 : 1);
-  },
+  num: fmtNum,
+  rate: fmtRate,
+  gib: fmtGib,
   bytes(b) {
     b = Number(b || 0);
-    if (b >= GIB) return `${fmt.num(b / GIB, 1)} GiB`;
-    if (b >= 1024 ** 2) return `${fmt.num(b / 1024 ** 2, 1)} MiB`;
-    return `${fmt.num(b / 1024, 0)} KiB`;
+    if (b >= GIB) return `${fmtNum(b / GIB, 1)} GiB`;
+    if (b >= 1024 ** 2) return `${fmtNum(b / 1024 ** 2, 1)} MiB`;
+    return `${fmtNum(b / 1024, 0)} KiB`;
   },
   compact(n) {
     n = Number(n || 0);
-    if (n >= 1e12) return fmt.num(n / 1e12, 2) + "T";
-    if (n >= 1e9) return fmt.num(n / 1e9, 2) + "B";
-    if (n >= 1e6) return fmt.num(n / 1e6, 2) + "M";
-    if (n >= 1e4) return fmt.num(n / 1e3, 1) + "k";
-    return fmt.num(n);
+    if (n >= 1e12) return fmtNum(n / 1e12, 2) + "T";
+    if (n >= 1e9) return fmtNum(n / 1e9, 2) + "B";
+    if (n >= 1e6) return fmtNum(n / 1e6, 2) + "M";
+    if (n >= 1e4) return fmtNum(n / 1e3, 1) + "k";
+    return fmtNum(n);
   },
   duration(secs) {
     secs = Math.max(0, Math.floor(secs || 0));
@@ -422,22 +498,34 @@ const fmt = {
   dayTime(unix) {
     return `${fmt.day(unix)} ${fmt.clock(unix)}`;
   },
-  year(unix) {
-    return new Date(unix * 1000).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  signed(n, f) {
+    if (!n) return "±0";
+    return (n > 0 ? "+" : "−") + f(Math.abs(n));
   },
 };
 
-const STATE_TEXT = { serving: "serving", forming: "loading model", draining: "draining", idle: "idle", waiting: "waiting for machines" };
-const FEED_TEXT = { live: "", polling: "live updates paused; refreshing every 5 s", stale: "connection went quiet; reconnecting", reconnecting: "reconnecting", offline: "hub unreachable; showing the last data" };
+const STATE_TEXT = { serving: "serving", forming: "loading", draining: "draining", idle: "idle" };
+const FEED_TEXT = { live: "", polling: "Live updates paused; refreshing every 5 s.", stale: "The connection went quiet; reconnecting.", reconnecting: "Reconnecting.", offline: "The hub is unreachable. Showing the last data." };
 const AGENT_PROMPT =
   "Read https://llm.meshkore.com/llms.txt and follow it. It explains how to join the MeshKore LLM network from this machine " +
   "with one signed installer (https://llm.meshkore.com/join) and how to call the shared model. Set up the node, confirm it shows " +
   "in https://llm.meshkore.com/pool/v1/stats, then use the OpenAI-compatible endpoint it opens at http://127.0.0.1:17080/v1.";
-const SVG = "http://www.w3.org/2000/svg";
+const SVG_NS = "http://www.w3.org/2000/svg";
 const LIVE_SECS = 600;
+
+// Small line icons: hardware and operating system, no brand marks.
+const ICONS = {
+  apple: '<path d="M7 3h10v18H7z"/><path d="M10 7h4M10 17h4"/>',
+  cuda: '<rect x="3" y="7" width="18" height="10" rx="1"/><circle cx="9" cy="12" r="2.2"/><circle cx="15.5" cy="12" r="2.2"/><path d="M5 17v2M19 17v2"/>',
+  cpu: '<rect x="6" y="6" width="12" height="12" rx="1"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  macos: '<rect x="4" y="5" width="16" height="11" rx="1"/><path d="M2 19h20"/>',
+  windows: '<rect x="4" y="4" width="7" height="7"/><rect x="13" y="4" width="7" height="7"/><rect x="4" y="13" width="7" height="7"/><rect x="13" y="13" width="7" height="7"/>',
+  linux: '<path d="M4 6l5 5-5 5"/><path d="M12 18h8"/>',
+};
 
 function boot() {
   const $ = (id) => document.getElementById(id);
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const setText = (id, text) => {
     const e = typeof id === "string" ? $(id) : id;
     if (e && e.textContent !== text) e.textContent = text;
@@ -449,15 +537,59 @@ function boot() {
     return e;
   };
   const svgEl = (tag, attrs) => {
-    const e = document.createElementNS(SVG, tag);
-    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    const e = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
     return e;
   };
+  const icon = (key, label) => {
+    const span = el("span", "ic");
+    span.title = label;
+    span.setAttribute("role", "img");
+    span.setAttribute("aria-label", label);
+    const svg = svgEl("svg", { viewBox: "0 0 24 24" });
+    // Fixed markup from ICONS above, never from data.
+    svg.innerHTML = ICONS[key] || ICONS.cpu;
+    span.append(svg);
+    return span;
+  };
+
+  // Numbers tween to their new value (~400 ms, ease-out) instead of jumping.
+  const tweens = new Map();
+  function tween(id, value, format) {
+    const e = $(id);
+    if (!e) return;
+    if (!Number.isFinite(value)) {
+      tweens.delete(id);
+      setText(e, "–");
+      return;
+    }
+    const prev = tweens.get(id);
+    const from = prev ? prev.current : value;
+    if (reduce || !prev || from === value) {
+      tweens.set(id, { current: value });
+      setText(e, format(value));
+      return;
+    }
+    const start = performance.now();
+    const state = { current: from };
+    tweens.set(id, state);
+    const step = (now) => {
+      if (tweens.get(id) !== state) return;
+      const k = Math.min(1, (now - start) / 400);
+      state.current = from + (value - from) * (1 - Math.pow(1 - k, 3));
+      setText(e, format(state.current));
+      if (k < 1) requestAnimationFrame(step);
+      else state.current = value;
+    };
+    requestAnimationFrame(step);
+  }
+
   let view = null;
   let hist = null;
   let feedStatus = "connecting";
+  let lastReqs = null;
 
-  // --- header ----------------------------------------------------------------
+  // --- header ------------------------------------------------------------------
   for (const b of document.querySelectorAll("[data-copy]")) {
     b.addEventListener("click", async () => {
       const text = b.dataset.copy === "url" ? $("agent-url").textContent : AGENT_PROMPT;
@@ -476,144 +608,70 @@ function boot() {
     if (m.open && !m.contains(e.target)) m.open = false;
   });
 
-  function globalState(s) {
-    if (feedStatus === "offline") return { cls: "bad", text: "hub unreachable" };
+  // --- A. state -------------------------------------------------------------------
+  function status(s) {
+    if (feedStatus === "offline") return { cls: "bad", text: "Hub unreachable" };
     const clusters = s.clusters || [];
     const serving = clusters.filter((c) => c.state === "serving").length;
-    if (serving) return { cls: "ok", text: serving === clusters.length ? "operational" : `${serving} of ${clusters.length} clusters serving` };
-    if (clusters.length) return { cls: "warn", text: "loading model" };
-    if (s.waiting) return { cls: "warn", text: "waiting for machines" };
-    return { cls: "", text: STATE_TEXT[s.state] || "idle" };
+    if (serving && serving === clusters.length) return { cls: "ok", text: "Operational" };
+    if (serving) return { cls: "ok", text: `${serving} of ${clusters.length} clusters serving` };
+    if (clusters.length) return { cls: "warn", text: "Loading a model" };
+    if (s.waiting) return { cls: "warn", text: "Forming" };
+    return { cls: "", text: "Idle" };
   }
 
-  // --- live frame -------------------------------------------------------------
   function render(s) {
     const t = s.traffic || {};
     const clusters = s.clusters || [];
-    const nodes = s.nodes || [];
-    const g = globalState(s);
-    $("net-status").className = `net-status ${g.cls}`;
-    setText("net-status-text", g.cls === "ok" ? "Network operational" : g.text);
-    $("state").className = `pill ${g.cls}`;
-    setText("state", g.text);
-    setText("note", [s._note, FEED_TEXT[feedStatus] || ""].filter(Boolean).join(" · "));
+    const st = status(s);
+    const box = $("status");
+    box.className = `status ${st.cls}`;
+    setText("status-text", st.text);
+    // A request came in or finished: one soft pulse, from the data itself.
+    const reqs = (t.requests_total || 0) + (t.requests_active || 0) * 1e-3;
+    if (lastReqs !== null && reqs > lastReqs && st.cls === "ok" && !reduce) {
+      box.classList.remove("pulse");
+      void box.offsetWidth;
+      box.classList.add("pulse");
+    }
+    lastReqs = reqs;
+    setText("sentence", heroSentence(s));
+    setText("note", [s._note, FEED_TEXT[feedStatus] || ""].filter(Boolean).join(" "));
 
-    const total = s.nodes_total || s.nodes_online || 0;
-    setText("k-nodes", fmt.num(total));
-    setText("k-nodes-s", `${fmt.num(s.nodes_lending)} lending · ${fmt.num(s.members)} in clusters`);
-    const serving = clusters.filter((c) => c.state === "serving").length;
-    const models = new Set(clusters.map((c) => c.model_id)).size;
-    setText("k-clusters", fmt.num(clusters.length));
-    setText("k-clusters-s", clusters.length ? `${serving} serving · ${models} model${models === 1 ? "" : "s"}` : s.waiting ? "forming when enough memory is lent" : "none");
-    setText("k-mem", fmt.gib(s.lent_bytes));
+    const speeds = clusters.filter((c) => c.single_stream_tps > 0).map((c) => c.single_stream_tps);
+    tween("f-speed", speeds.length ? Math.max(...speeds) : NaN, fmt.rate);
+    tween("f-mem", (s.lent_bytes || 0) / GIB, (v) => fmt.num(v, v >= 100 ? 0 : 1));
     const used = clusters.reduce((a, c) => a + (c.footprint_bytes || 0), 0);
-    setText("k-mem-s", `${fmt.gib(used)} GiB holding models`);
-    setText("k-cap", fmt.rate(t.capacity_tps));
-    const slots = clusters.reduce((a, c) => a + (c.slots || 0), 0);
-    setText("k-cap-s", t.capacity_tps ? `per-request speed × ${slots} slots` : "measured after the first request");
-    setText("k-tps", fmt.rate(t.tokens_per_sec));
-    setText("k-tps-s", Number.isFinite(t.prompt_tokens_per_sec) ? `${fmt.rate(t.prompt_tokens_per_sec)} tok/s in · 1-min average` : "generated, 1-min average");
-    setText("k-rpm", fmt.num(t.requests_per_min, t.requests_per_min && t.requests_per_min < 10 ? 1 : 0));
-    setText("k-rpm-s", `${fmt.num(t.requests_active)} in progress`);
+    setText("f-mem-sub", `${fmt.gib(used)} GiB holding models now`);
+    tween("f-nodes", s.nodes_total || s.nodes_online || 0, (v) => fmt.num(v));
+    setText("f-nodes-sub", `${fmt.num(s.nodes_lending)} lending · ${fmt.num(s.members)} in clusters`);
     renderServed();
 
     renderLive(s);
-    renderFacts(s, nodes, clusters);
-    renderClusters(clusters, nodes, s.waiting);
+    renderSide(s, clusters);
+    renderModels(clusters, s.nodes || [], s);
     renderNodes();
     if (s.hub) setText("hub", `hub ${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
-    const dot = $("net-status").querySelector(".dot");
-    dot.classList.add("tick");
-    setTimeout(() => dot.classList.remove("tick"), 300);
   }
 
-  /** Total tokens: the history's all-time totals (kept across hub
-   *  restarts); the hub's own counters until the history has loaded. */
+  /** The one place the page shows total tokens: the history's all-time
+   *  totals (kept across hub restarts), else the hub's own counters. */
   function renderServed() {
     const a = hist && hist.totals_all;
     if (a && a.since) {
-      setText("k-tok", fmt.compact((a.tokens_in || 0) + (a.tokens_out || 0)));
-      setText("k-tok-s", `${fmt.compact(a.tokens_in)} in · ${fmt.compact(a.tokens_out)} out`);
-      $("k-tok-s").title = `input and output tokens since ${fmt.year(a.since)}`;
+      tween("f-tok", (a.tokens_in || 0) + (a.tokens_out || 0), fmt.compact);
+      setText("f-tok-since", `since ${fmt.day(a.since)}`);
+      setText("f-tok-sub", `${fmt.compact(a.tokens_in)} in · ${fmt.compact(a.tokens_out)} out`);
     } else if (view) {
       const t = view.traffic || {};
-      setText("k-tok", fmt.compact((t.tokens_total || 0) + (t.prompt_tokens_total || 0)));
-      setText("k-tok-s", `${fmt.compact(t.prompt_tokens_total)} in · ${fmt.compact(t.tokens_total)} out`);
-      $("k-tok-s").title = "input and output tokens since the hub started";
+      tween("f-tok", (t.tokens_total || 0) + (t.prompt_tokens_total || 0), fmt.compact);
+      setText("f-tok-since", "since the hub started");
+      setText("f-tok-sub", `${fmt.compact(t.prompt_tokens_total)} in · ${fmt.compact(t.tokens_total)} out`);
     }
   }
 
-  // Live chart: persistent paths, only their `d` changes (no flicker).
-  const live = {};
-  function liveSvg(id, h) {
-    const svg = $(id);
-    if (!live[id]) {
-      live[id] = {
-        grid: svgEl("g", {}),
-        fill: svgEl("path", { class: id === "live-out" ? "fill-yellow" : "fill-violet" }),
-        ref: svgEl("path", { class: "ref" }),
-        line: svgEl("path", { class: id === "live-out" ? "yellow" : "violet" }),
-      };
-      svg.append(live[id].grid, live[id].fill, live[id].ref, live[id].line);
-    }
-    const w = Math.max(100, svg.clientWidth || 600);
-    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-    return { parts: live[id], w };
-  }
-
-  function grid(g, w, h, max, unit, lines) {
-    const kids = [];
-    for (let i = 0; i <= lines; i++) {
-      const y = Math.round((h * i) / lines) + 0.5;
-      kids.push(svgEl("line", { class: "grid", x1: 0, x2: w, y1: y, y2: y }));
-      const v = max * (1 - i / lines);
-      if (i < lines) {
-        const lab = svgEl("text", { class: "ylab", x: 2, y: y + 11 });
-        lab.textContent = `${v < 10 && v % 1 ? fmt.num(v, 2).replace(/0$/, "") : fmt.compact(v)}${i === 0 && unit ? " " + unit : ""}`;
-        kids.push(lab);
-      }
-    }
-    g.replaceChildren(...kids);
-  }
-
-  function renderLive(s) {
-    const t = s.traffic || {};
-    const samples = (s.history || []).filter((h) => Number.isFinite(h.t));
-    const end = samples.length ? Math.max(...samples.map((h) => h.t)) : Math.floor(Date.now() / 1000);
-    const t0 = end - LIVE_SECS;
-    const recent = samples.filter((h) => h.t >= t0);
-    const out = recent.map((h) => ({ t: h.t, v: h.tokens_per_sec }));
-    const hasIn = recent.some((h) => Number.isFinite(h.prompt_tokens_per_sec));
-    const inp = hasIn ? recent.map((h) => ({ t: h.t, v: h.prompt_tokens_per_sec })) : [];
-    const outPeak = Math.max(0, ...out.map((p) => p.v || 0));
-    const inPeak = Math.max(0, ...inp.map((p) => p.v || 0));
-    setText("l-out", fmt.rate(t.tokens_per_sec));
-    setText("l-out-peak", fmt.rate(outPeak));
-    setText("l-cap", t.capacity_tps ? fmt.rate(t.capacity_tps) : "-");
-    setText("l-in", hasIn ? fmt.rate(t.prompt_tokens_per_sec) : "-");
-    setText("l-in-peak", hasIn ? fmt.rate(inPeak) : "-");
-
-    const H1 = 210, H2 = 72;
-    const a = liveSvg("live-out", H1);
-    const max1 = niceMax(Math.max(outPeak, t.capacity_tps || 0, 1) * 1.08);
-    grid(a.parts.grid, a.w, H1, max1, "tok/s", 4);
-    const line = timePath(out, t0, end, a.w, H1, max1, 30);
-    a.parts.line.setAttribute("d", line);
-    a.parts.fill.setAttribute("d", areaFrom(line, H1));
-    const capY = t.capacity_tps ? (H1 - (t.capacity_tps / max1) * H1).toFixed(1) : null;
-    a.parts.ref.setAttribute("d", capY ? `M0,${capY} L${a.w},${capY}` : "");
-
-    const b = liveSvg("live-in", H2);
-    const max2 = niceMax(Math.max(inPeak, 1) * 1.08);
-    grid(b.parts.grid, b.w, H2, max2, "tok/s in", 2);
-    const line2 = hasIn ? timePath(inp, t0, end, b.w, H2, max2, 30) : "";
-    b.parts.line.setAttribute("d", line2);
-    b.parts.fill.setAttribute("d", areaFrom(line2, H2));
-    b.parts.ref.setAttribute("d", "");
-  }
-
-  /** Close each run of a line path down to the baseline. */
-  function areaFrom(line, h) {
+  // --- B. right now ---------------------------------------------------------------------
+  function areaTo(line, y) {
     if (!line) return "";
     return line
       .split(/(?=M)/)
@@ -621,161 +679,227 @@ function boot() {
         const pts = run.match(/[ML]([\d.]+),/g) || [];
         if (pts.length < 2) return "";
         const x0 = pts[0].slice(1, -1), x1 = pts[pts.length - 1].slice(1, -1);
-        return `${run.trim()} L${x1},${h} L${x0},${h} Z`;
+        return `${run.trim()} L${x1},${y} L${x0},${y} Z`;
       })
       .join(" ");
   }
+  function lastPoint(line) {
+    const m = (line || "").match(/([\d.]+),([\d.]+)\s*$/);
+    return m ? [Number(m[1]), Number(m[2])] : null;
+  }
 
-  function renderFacts(s, nodes, clusters) {
+  function renderLive(s) {
+    const t = s.traffic || {};
+    const svg = $("live");
+    const W = Math.max(200, svg.clientWidth || 800), H = 240, mid = Math.round(H * 0.62), top = 22, bottom = H - 8;
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const samples = (s.history || []).filter((h) => Number.isFinite(h.t));
+    const end = samples.length ? Math.max(...samples.map((h) => h.t)) : Math.floor(Date.now() / 1000);
+    const recent = samples.filter((h) => h.t >= end - LIVE_SECS);
+    const out = recent.map((h) => ({ t: h.t, v: h.tokens_per_sec }));
+    const hasIn = recent.some((h) => Number.isFinite(h.prompt_tokens_per_sec));
+    const inp = hasIn ? recent.map((h) => ({ t: h.t, v: h.prompt_tokens_per_sec })) : [];
+    const outMax = niceMax(Math.max(1, ...out.map((p) => p.v || 0)) * 1.1);
+    const inMax = niceMax(Math.max(1, ...inp.map((p) => p.v || 0)) * 1.1);
+    const labW = 130;
+    const plotW = W - labW;
+    // Output grows up from the line, input down from it; each its own scale.
+    const lo = timePath(out, end - LIVE_SECS, end, plotW, mid - top, outMax, 30).replace(/([ML])([\d.]+),([\d.]+)/g, (_, c, x, y) => `${c}${x},${(Number(y) + top).toFixed(1)}`);
+    const li = hasIn
+      ? timePath(inp, end - LIVE_SECS, end, plotW, bottom - mid, inMax, 30).replace(/([ML])([\d.]+),([\d.]+)/g, (_, c, x, y) => `${c}${x},${(mid + (bottom - mid) - Number(y)).toFixed(1)}`)
+      : "";
+    $("live-out").setAttribute("d", lo);
+    $("live-out-a").setAttribute("d", areaTo(lo, mid));
+    $("live-in").setAttribute("d", li);
+    $("live-in-a").setAttribute("d", areaTo(li, mid));
+    const z = $("live-zero");
+    z.setAttribute("x1", 0);
+    z.setAttribute("x2", plotW);
+    z.setAttribute("y1", mid + 0.5);
+    z.setAttribute("y2", mid + 0.5);
+    const po = lastPoint(lo) || [plotW, mid];
+    const pi = lastPoint(li) || [plotW, mid];
+    const lab = (id, p, text, dy) => {
+      const e = $(id);
+      e.setAttribute("x", W);
+      e.setAttribute("y", Math.max(12, Math.min(H - 2, p[1] + dy)));
+      setText(e, text);
+    };
+    lab("live-out-t", [po[0], Math.min(po[1], mid)], `${fmt.rate(t.tokens_per_sec)} tok/s out`, -6);
+    lab("live-in-t", [pi[0], Math.max(pi[1], mid)], hasIn ? `${fmt.rate(t.prompt_tokens_per_sec)} tok/s in` : "", 16);
+    const empty = $("live-empty");
+    empty.setAttribute("x", plotW / 2);
+    empty.setAttribute("y", mid - 20);
+    setText(empty, recent.length > 1 ? "" : "Waiting for the first measurements.");
+  }
+
+  function renderSide(s, clusters) {
     const t = s.traffic || {};
     const slots = clusters.reduce((a, c) => a + (c.slots || 0), 0);
     const busy = clusters.reduce((a, c) => a + (c.requests_active || 0), 0);
-    setText("f-slots", `${fmt.num(busy)} / ${fmt.num(slots)}`);
-    $("f-slots-bar").style.width = slots ? `${Math.min(100, (100 * busy) / slots)}%` : "0";
-    const speeds = clusters.filter((c) => c.single_stream_tps > 0);
-    const sp = speeds.map((c) => c.single_stream_tps);
-    const lo = Math.min(...sp), hi = Math.max(...sp);
-    setText("f-single", !sp.length ? "measured on first request" : lo === hi ? `${fmt.rate(lo)} tok/s` : `${fmt.rate(lo)} – ${fmt.rate(hi)} tok/s`);
-    setText("f-reqs", fmt.num(t.requests_total));
+    setText("n-slots", `${busy}/${slots}`);
+    const pips = $("n-pips");
+    if (slots <= 24) {
+      const kids = [];
+      for (let i = 0; i < slots; i++) kids.push(el("i", i < busy ? "on" : ""));
+      pips.replaceChildren(...kids);
+    } else pips.replaceChildren();
+    tween("n-out", t.tokens_per_sec || 0, fmt.rate);
+    tween("n-cap", t.capacity_tps || 0, fmt.rate);
+    tween("n-rpm", t.requests_per_min || 0, (v) => fmt.num(v, v && v < 10 ? 1 : 0));
+    // Transport details.
     const paths = {};
     let waits = 0, waitMs = 0;
-    for (const n of nodes) {
+    for (const n of s.nodes || []) {
       if (!n.link) continue;
       paths[n.link.path] = (paths[n.link.path] || 0) + 1;
       waits += n.link.waits || 0;
       waitMs += n.link.wait_ms || 0;
     }
-    const order = ["direct", "relay", "hub"];
-    const linkText = order.filter((p) => paths[p]).map((p) => `${paths[p]} ${p}`).join(" · ");
-    setText("f-links", linkText || (clusters.length ? "single machine or not measured" : "-"));
-    setText("f-wait", waits ? `${fmt.num(waitMs / waits, 0)} ms` : "-");
-    setText("f-relay", `${fmt.bytes(t.relay_bytes)} · ${fmt.num(t.links_active)} open`);
+    setText("t-links", ["direct", "relay", "hub"].filter((p) => paths[p]).map((p) => `${paths[p]} ${p}`).join(" · ") || "–");
+    setText("t-wait", waits ? `${fmt.num(waitMs / waits, 0)} ms` : "–");
+    setText("t-relay", `${fmt.bytes(t.relay_bytes)} · ${fmt.num(t.links_active)} open`);
+    setText("t-reqs", fmt.num(t.requests_total));
+    if (s.hub) setText("t-hub", `${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
   }
 
-  // --- clusters ------------------------------------------------------------------
-  function renderClusters(clusters, nodes, waiting) {
-    const newest = newestVersion(nodes);
+  // --- C. the model ------------------------------------------------------------------------
+  function renderModels(clusters, nodes, s) {
+    const box = $("model-cards");
+    if (!clusters.length) {
+      const w = s.waiting;
+      const card = el("div", "waiting");
+      if (w) {
+        card.append(
+          el("h3", "", `Next: ${splitModel(w.model_name).name}`),
+          el("p", "", `It needs ${fmt.gib(w.footprint_bytes)} GiB on at least ${w.min_members} machines. ${w.nodes_lending} machine${w.nodes_lending === 1 ? "" : "s"} lend ${fmt.gib(w.lent_bytes)} GiB now. The network forms the cluster on its own once the memory is there.`),
+        );
+        const m = el("div", "meter");
+        const i = el("i");
+        i.style.width = `${w.footprint_bytes ? Math.min(100, (100 * w.lent_bytes) / w.footprint_bytes) : 0}%`;
+        m.append(i);
+        card.append(m);
+      } else {
+        card.append(el("h3", "", "No model is loaded"), el("p", "", "The network loads one when enough machines lend memory for it."));
+      }
+      box.replaceChildren(card);
+      return;
+    }
     const byCluster = new Map();
     for (const n of nodes) {
       if (!n.cluster) continue;
       if (!byCluster.has(n.cluster)) byCluster.set(n.cluster, []);
       byCluster.get(n.cluster).push(n);
     }
-    const models = new Map();
-    for (const c of clusters) models.set(c.model_id, (models.get(c.model_id) || 0) + 1);
-    const machines = clusters.reduce((a, c) => a + (c.machines || 0), 0);
-    setText(
-      "clusters-sum",
-      clusters.length
-        ? `${clusters.length} cluster${clusters.length === 1 ? "" : "s"} · ${machines} machines · ` +
-            [...models.entries()].map(([id, n]) => `${splitModel((clusters.find((c) => c.model_id === id) || {}).model_name || id).name} ×${n}`).join(", ")
-        : "",
-    );
-    const expand = clusters.length <= 4;
-    const rows = [];
+    const byModel = new Map();
     for (const c of clusters) {
-      const list = (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : (b.share_bytes || 0) - (a.share_bytes || 0)));
-      const row = el("div", "crow");
-      row.setAttribute("role", "row");
-      const ok = c.state === "serving";
-      const id = el("span", `cid ${ok ? "ok" : "warn"}`);
-      id.append(el("i", "dot"), el("span", "", clusterLabel(c.generation)));
-      id.title = STATE_TEXT[c.state] || c.state;
-      const m = splitModel(c.model_name || c.model_id);
-      const model = el("span", "cmodel");
-      const q = el("span", "q", m.quant || "");
-      q.append(el("span", `st ${ok ? "t-green" : ""}`, STATE_TEXT[c.state] || c.state));
-      model.append(el("strong", "", m.name), q);
-      const mem = el("span", "meter");
-      const bar = el("span", "bar");
-      const fill = el("i", "blue");
-      fill.style.width = c.lent_bytes ? `${Math.min(100, (100 * c.footprint_bytes) / c.lent_bytes)}%` : "0";
-      bar.append(fill);
-      mem.append(el("span", "", `${fmt.gib(c.footprint_bytes)} / ${fmt.gib(c.lent_bytes)} GiB`), bar);
-      mem.title = "Used: the model's footprint. Assigned: memory its machines lend.";
-      const slots = el("span", "slots");
-      const n = c.slots || 0;
-      if (n <= 16) for (let i = 0; i < n; i++) slots.append(el("i", i < (c.requests_active || 0) ? "on" : ""));
-      slots.append(el("span", "", `${c.requests_active || 0}/${n}`));
-      slots.title = "Requests in progress / engine slots";
-      const now = el("span", "cnum t-yellow", Number.isFinite(c.tokens_per_sec) ? fmt.rate(c.tokens_per_sec) : "-");
-      now.append(el("small", "", " tok/s"));
-      const per = el("span", "cnum", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "-");
-      per.append(el("small", "", c.single_stream_tps ? " tok/s" : ""));
-      per.title = "Generation speed of one request, as the head's engine measures it";
-      const comp = el("span", "comp");
-      const total = list.reduce((a, x) => a + (x.share_bytes || 0), 0);
-      for (const x of list) {
-        const seg = el("span", x.role === "head" ? "head" : "worker", `${x.role === "head" ? "H" : "W"} ${fmt.gib(x.share_bytes)}`);
-        seg.style.flex = `${Math.max(1, x.share_bytes || 1)} 1 0`;
-        seg.title = `${publicAlias(x.id)} · ${x.role} · ${HW_TEXT[x.accelerator] || x.accelerator} · ${fmt.gib(x.share_bytes)} GiB allocated`;
-        comp.append(seg);
-      }
-      const missing = (c.machines || 0) - list.length;
-      if (missing > 0) {
-        const seg = el("span", "unknown", `+${missing}`);
-        seg.style.flex = `${total ? (total / Math.max(1, list.length)) * missing : 1} 1 0`;
-        seg.title = `${missing} machine${missing === 1 ? "" : "s"} not in the public node list`;
-        comp.append(seg);
-      }
-      row.append(id, model, el("span", "cnum", String(c.machines || 0)), mem, slots, now, per, comp);
-      rows.push(row);
-      if (expand && list.length) {
-        const mem2 = el("div", "members");
-        for (const x of list) {
-          const old = updatePending(x, newest);
-          const card = el("div", `member ${x.role === "head" ? "head" : ""} ${old ? "old" : ""}`);
-          const res = el("span", "mres");
-          const link = x.link ? ` · ${x.link.path}${x.link.ms_per_wait ? ` ${fmt.num(x.link.ms_per_wait, 0)} ms/wait` : ""}` : "";
-          res.append(el("b", "", `${fmt.gib(x.share_bytes)} GiB`), document.createTextNode(` of ${fmt.gib(sharedBytes(x))} lent · ${HW_TEXT[x.accelerator] || x.accelerator}${link}`));
-          card.append(el("span", "mid", publicAlias(x.id)), el("span", "mrole", x.role === "head" ? "head · engine" : "worker · layers"), res);
-          mem2.append(card);
+      if (!byModel.has(c.model_id)) byModel.set(c.model_id, []);
+      byModel.get(c.model_id).push(c);
+    }
+    const primary = s.model || null;
+    const cards = [];
+    for (const [modelId, list] of byModel) {
+      const m = splitModel(list[0].model_name || modelId);
+      const card = el("article", "model");
+      const idBox = el("div", "model-id");
+      idBox.append(el("h3", "", m.name));
+      const q = el("p", "quant");
+      if (m.quant) q.append(el("span", "mono", m.quant));
+      q.append(document.createTextNode(quantNote(m.quant)));
+      idBox.append(q);
+      const facts = el("dl", "facts");
+      const fact = (k, v, unit, tip) => {
+        const d = el("div", tip ? "tip" : "");
+        if (tip) {
+          d.dataset.tip = tip;
+          d.tabIndex = 0;
         }
-        rows.push(mem2);
+        const dd = el("dd");
+        dd.append(el("span", "num", v));
+        if (unit) dd.append(el("span", "unit", unit));
+        d.append(el("dt", "", k), dd);
+        facts.append(d);
+      };
+      const info = primary && primary.id === modelId ? primary : null;
+      // TODO(stats-api): context and parameters are published for the main model only.
+      fact("Context", info ? fmt.compact(info.context) : "–", info ? "tokens" : "", "How much text the model can read at once, question and answer together.");
+      if (info) fact("Parameters", fmt.num(info.params_total_b), info.params_active_b && info.params_active_b < info.params_total_b ? `B · ${fmt.num(info.params_active_b)}B active` : "B", "The model's size. Mixture-of-experts models use only part of it per token.");
+      fact("Memory", fmt.gib(list[0].footprint_bytes), "GiB per copy", "What one complete copy of the model takes across its machines.");
+      fact("Copies", String(list.length), list.length === 1 ? "cluster" : "clusters", "Each copy is a cluster: the whole model split over several machines. More copies answer more requests at once.");
+      idBox.append(facts);
+      const qual = qualityFor(modelId);
+      const ql = el("p", "quality");
+      if (qual) {
+        ql.append(el("span", "num", `${qual.matched}/${qual.of}`));
+        const a = el("a", "", qual.what);
+        a.href = qual.source;
+        ql.append(a);
+      } else {
+        ql.append(el("span", "", "No published quality check for this model yet."));
       }
-    }
-    if (!clusters.length) rows.push(el("div", "no-clusters", waiting ? "No cluster yet: the network forms one as soon as the lent memory holds a full copy of a model." : "No cluster is running."));
-    $("cluster-rows").replaceChildren(...rows);
-    $("cluster-rows").classList.toggle("tall", clusters.length > 12);
-    document.querySelector(".chead").classList.toggle("hidden", !clusters.length);
+      idBox.append(ql);
 
-    const w = $("waiting");
-    w.classList.toggle("hidden", !waiting || clusters.length > 0);
-    if (waiting && !clusters.length) {
-      const pct = waiting.footprint_bytes ? Math.min(100, (100 * waiting.lent_bytes) / waiting.footprint_bytes) : 0;
-      const bar = el("span", "bar");
-      const fill = el("i", "blue");
-      fill.style.width = `${pct}%`;
-      bar.append(fill);
-      w.replaceChildren(
-        el("span", "", `Next cluster: ${waiting.model_name} needs ${fmt.gib(waiting.footprint_bytes)} GiB on at least ${waiting.min_members} machines.`),
-        bar,
-        el("span", "muted", `${fmt.gib(waiting.lent_bytes)} GiB lent by ${waiting.nodes_lending} machine${waiting.nodes_lending === 1 ? "" : "s"} so far.`),
-      );
+      const reps = el("div", `replicas ${list.length > 6 ? "many" : ""}`);
+      for (const c of list) {
+        const members = (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : (b.share_bytes || 0) - (a.share_bytes || 0)));
+        const rep = el("div", "replica");
+        const head = el("div", "replica-head");
+        const left = el("span");
+        left.append(el("span", "rid", clusterLabel(c.generation)), el("span", `rstate ${c.state === "serving" ? "ok" : ""}`, `${c.state === "serving" ? "● " : "○ "}${STATE_TEXT[c.state] || c.state}`), document.createTextNode(` · ${c.machines} machines`));
+        const stats = el("span", "rstats");
+        const stat = (label, value, cls) => {
+          const sp = el("span");
+          sp.append(el("b", cls || "", value), document.createTextNode(` ${label}`));
+          return sp;
+        };
+        stats.append(
+          stat("slots busy", `${c.requests_active || 0}/${c.slots || 0}`),
+          stat("tok/s out now", Number.isFinite(c.tokens_per_sec) ? fmt.rate(c.tokens_per_sec) : "–", "t-out"),
+          stat("tok/s per request", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "–"),
+        );
+        head.append(left, stats);
+        const split = el("div", "split");
+        split.setAttribute("role", "img");
+        split.setAttribute("aria-label", `Layers split over ${c.machines} machines`);
+        for (const x of members) {
+          const seg = el("span", x.role === "head" ? "head" : "worker");
+          seg.style.flex = `${Math.max(1, x.share_bytes || 1)} 1 0`;
+          const lat = x.role === "head" ? "engine" : x.link && x.link.ms_per_wait ? `${fmt.num(x.link.ms_per_wait, 0)} ms` : x.link ? x.link.path : "";
+          seg.append(el("b", "", `${fmt.gib(x.share_bytes)} GiB`), el("small", "", `${publicAlias(x.id).slice(5)} · ${lat}`));
+          seg.title = `${publicAlias(x.id)} · ${x.role} · ${HW_TEXT[x.accelerator] || x.accelerator} · ${fmt.gib(x.share_bytes)} GiB of layers${x.link && x.link.ms_per_wait ? ` · ${fmt.num(x.link.ms_per_wait, 0)} ms per round trip (${x.link.path})` : ""}`;
+          split.append(seg);
+        }
+        const missing = (c.machines || 0) - members.length;
+        if (missing > 0) {
+          const seg = el("span", "unknown", `+${missing}`);
+          seg.style.flex = `${members.length ? members.reduce((a, x) => a + (x.share_bytes || 0), 0) / members.length * missing : 1} 1 0`;
+          seg.title = `${missing} machine${missing === 1 ? "" : "s"} beyond the public list`;
+          split.append(seg);
+        }
+        rep.append(head, split);
+        reps.append(rep);
+      }
+      const key = el("p", "split-key");
+      key.append(el("i"), document.createTextNode("head: runs the engine"), el("i"), document.createTextNode("worker: holds layers · width is GiB of the model · ms is the wait per round trip"));
+      key.children[0].style.background = "var(--mem)";
+      key.children[1].style.background = "var(--mem-2)";
+      reps.append(key);
+      card.append(idBox, reps);
+      cards.push(card);
     }
+    box.replaceChildren(...cards);
   }
 
-  // --- nodes ------------------------------------------------------------------------
-  let sortKey = "", sortDir = 1;
-  for (const th of document.querySelectorAll("th[data-sort]")) {
-    th.addEventListener("click", () => {
-      const k = th.dataset.sort;
-      if (sortKey === k) sortDir = -sortDir;
-      else {
-        sortKey = k;
-        sortDir = ["ram", "shared", "alloc", "online", "version"].includes(k) ? -1 : 1;
-      }
-      for (const o of document.querySelectorAll("th[data-sort]")) o.removeAttribute("aria-sort");
-      th.setAttribute("aria-sort", sortDir === 1 ? "ascending" : "descending");
+  // --- E. machines ----------------------------------------------------------------------------
+  let sortKey = "contrib";
+  for (const b of document.querySelectorAll("[data-sort]")) {
+    b.addEventListener("click", () => {
+      sortKey = b.dataset.sort;
+      for (const o of document.querySelectorAll("[data-sort]")) o.setAttribute("aria-pressed", String(o === b));
       renderNodes();
     });
   }
   $("node-filter").addEventListener("input", () => renderNodes());
-  $("node-status").addEventListener("change", () => renderNodes());
-
-  function cell(text, cls) {
-    return el("td", cls, text);
-  }
 
   function renderNodes() {
     if (!view) return;
@@ -783,133 +907,159 @@ function boot() {
     const clusters = view.clusters || [];
     const total = view.nodes_total || all.length;
     const newest = newestVersion(all);
-    const tools = all.length > 12;
-    $("node-tools").classList.toggle("hidden", !tools);
-    const shown = sortNodes(tools ? filterNodes(all, $("node-filter").value, $("node-status").value, clusters) : all, sortKey, sortDir, clusters);
-    const rows = shown.map((n) => {
+    $("node-filter").classList.toggle("hidden", all.length <= 12);
+    const filtered = all.length > 12 ? filterNodes(all, $("node-filter").value, "", clusters) : all;
+    const shown = sortNodes(filtered, sortKey, -1, clusters);
+    const maxShared = Math.max(1, ...all.map((n) => sharedBytes(n)));
+    const rows = shown.map((n, i) => {
       const st = nodeStatus(n, clusters);
-      const tr = el("tr", `s-${st.group}`);
-      const old = updatePending(n, newest);
-      const ver = cell(shortVersion(n.version) || "-", old ? "id ver-old" : "id");
-      if (old) {
-        ver.title = `update pending: the network runs ${shortVersion(newest)}`;
-        ver.append(el("span", "pending", "update"));
+      const li = el("li", `row s-${st.group}`);
+      const id = el("span", "nid", publicAlias(n.id));
+      if (updatePending(n, newest)) {
+        const chip = el("span", "chip", "update");
+        chip.title = `Runs ${shortVersion(n.version)}; the network runs ${shortVersion(newest)}`;
+        id.append(chip);
       }
-      const status = el("td", "status");
-      const s = el("span", "status");
-      s.append(el("i", "dot"), document.createTextNode(st.text));
-      status.append(s);
-      const shared = sharedBytes(n);
-      const sharedCell = cell(n.lending && shared ? fmt.gib(shared) + " GiB" : "-", "num");
-      if (n.ram_budget_bytes) sharedCell.title = `${fmt.gib(n.budget_bytes)} GiB accelerator + ${fmt.gib(n.ram_budget_bytes)} GiB system RAM`;
-      const link = n.link ? `${n.link.path}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms` : ""}` : n.role === "head" ? "engine" : "-";
-      tr.append(
-        cell(publicAlias(n.id), "id"),
-        cell(HW_TEXT[n.accelerator] || n.accelerator || "-"),
-        cell(OS_TEXT[n.os] || n.os || "-"),
-        cell(`${fmt.gib(n.ram_bytes)} GiB`, "num"),
-        sharedCell,
-        cell(n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB` : "-", "num"),
-        cell(n.cluster ? clusterLabel(n.cluster) : "-", "id"),
-        cell(n.role || "-", n.role ? `role-${n.role}` : ""),
-        cell(link),
-        ver,
-        cell(fmt.duration(n.online_secs), "num"),
-        status,
-      );
-      return tr;
+      id.title = `version ${shortVersion(n.version) || "unknown"}`;
+      const icons = el("span", "icons");
+      icons.append(icon(n.accelerator, HW_TEXT[n.accelerator] || n.accelerator || "unknown hardware"), icon(n.os, OS_TEXT[n.os] || n.os || "unknown system"));
+      const mem = el("span", "membar");
+      const shared = n.lending ? sharedBytes(n) : 0;
+      const label = el("span");
+      label.append(el("b", "", `${fmt.gib(n.share_bytes || 0)}`), document.createTextNode(` of ${fmt.gib(shared)} GiB lent in use`));
+      const bar = el("span", "bar");
+      const lent = el("i");
+      lent.style.width = `${(100 * shared) / maxShared}%`;
+      const alloc = el("i", "alloc");
+      alloc.style.width = `${(100 * (n.share_bytes || 0)) / maxShared}%`;
+      bar.append(lent, alloc);
+      mem.append(label, bar);
+      mem.title = `${fmt.gib(n.ram_bytes)} GiB in the machine · ${fmt.gib(shared)} GiB lent · ${fmt.gib(n.share_bytes || 0)} GiB holding model layers`;
+      const role = el("span", "role");
+      role.append(el("b", "", n.role ? n.role : "standby"), document.createTextNode(n.cluster ? ` · ${clusterLabel(n.cluster)}` : ""));
+      const up = el("span", "c-uptime tip");
+      up.tabIndex = 0;
+      up.dataset.tip = "Time connected in this session. The total across sessions is not published yet.";
+      // TODO(stats-api): cumulative uptime per node; the feed only has this session's.
+      up.append(el("span", "cell-k", "Online"), el("span", "cell-v", fmt.duration(n.online_secs)));
+      const ct = el("span", "c-contrib tip");
+      ct.tabIndex = 0;
+      ct.dataset.tip = "Memory lent times hours connected, this session. Tokens served per machine are not published yet.";
+      // TODO(stats-api): tokens served per node, cumulative.
+      const c = contribution(n);
+      ct.append(el("span", "cell-k", "GiB·h lent"), el("span", `cell-v ${c ? "" : "dim"}`, c ? fmt.num(c, c < 10 ? 1 : 0) : "–"));
+      const state = el("span", `c-state state ${st.group}`);
+      state.append(el("i"), document.createTextNode(st.text));
+      li.append(el("span", "rank", String(i + 1)), id, icons, mem, role, up, ct, state);
+      return li;
     });
-    $("node-rows").replaceChildren(...rows);
-    $("node-scroll").classList.toggle("tall", shown.length > 20);
-    const listed = all.length < total ? `${fmt.num(all.length)} listed of ${fmt.num(total)} · cluster members first, then the largest lenders` : `${fmt.num(total)}`;
-    setText("node-count", shown.length !== all.length ? `${fmt.num(shown.length)} shown · ${listed}` : listed);
+    $("node-list").replaceChildren(...rows);
+    $("node-list").classList.toggle("tall", shown.length > 14);
+    setText("node-count", all.length < total ? `${fmt.num(all.length)} of ${fmt.num(total)}` : fmt.num(total));
     $("empty").classList.toggle("hidden", all.length > 0);
   }
 
-  // --- history ------------------------------------------------------------------------
+  // --- D. history ----------------------------------------------------------------------------
   let windowName = "6h";
-  const charts = {};
+  const big = {};
   for (const f of document.querySelectorAll("[data-chart]")) {
-    charts[f.dataset.chart] = { fig: f, svg: f.querySelector("svg"), hover: f.querySelector(".hover"), from: f.querySelector(".from"), data: null };
-    f.querySelector("svg").addEventListener("mousemove", (e) => hoverChart(f.dataset.chart, e));
-    f.querySelector("svg").addEventListener("mouseleave", () => hoverChart(f.dataset.chart, null));
+    big[f.dataset.chart] = { fig: f, svg: f.querySelector("svg"), hover: f.querySelector(".hover"), from: f.querySelector(".from"), data: null };
+    const svg = f.querySelector("svg");
+    svg.addEventListener("mousemove", (e) => hoverBig(f.dataset.chart, e));
+    svg.addEventListener("mouseleave", () => hoverBig(f.dataset.chart, null));
   }
 
-  /** Draw a chart: `series` of `{values, cls, kind: line|area|bars, base}`
-   *  over buckets `ts`; `fmtv` formats a value for the axis and hover. */
-  function drawChart(name, ts, series, opts) {
-    const c = charts[name];
-    const H = 132;
-    const W = Math.max(100, c.svg.clientWidth || 300);
+  function moveSeg() {
+    const on = document.querySelector('#seg [aria-pressed="true"]');
+    const bg = $("seg-bg");
+    if (!on) return;
+    bg.style.width = `${on.offsetWidth}px`;
+    bg.style.transform = `translateX(${on.offsetLeft}px)`;
+  }
+
+  /** Diverging chart: `up` above the line, `down` below, each its own scale. */
+  function drawTokens(ts, up, down) {
+    const c = big.tokens;
+    const W = Math.max(200, c.svg.clientWidth || 600), H = 220, mid = 120;
     c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    const n = ts.length;
-    let peak = opts.fixedMax || 0;
-    if (!opts.fixedMax) {
-      for (const s of series) {
-        s.values.forEach((v, i) => {
-          if (Number.isFinite(v)) peak = Math.max(peak, v + (s.base ? s.base[i] : 0));
-        });
-      }
+    const maxUp = niceMax(Math.max(1, ...up.filter(Number.isFinite)));
+    const maxDown = niceMax(Math.max(1, ...down.filter(Number.isFinite)));
+    const lu = linePath(up, W, mid - 6, maxUp).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + 6).toFixed(1)}`);
+    const ld = linePath(down, W, H - mid - 4, maxDown).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(mid + (H - mid - 4) - Number(y)).toFixed(1)}`);
+    const kids = [
+      svgEl("path", { d: areaTo(lu, mid), class: "a-out" }),
+      svgEl("path", { d: lu, class: "l-out" }),
+      svgEl("line", { x1: 0, x2: W, y1: mid + 0.5, y2: mid + 0.5, class: "zero" }),
+      svgEl("path", { d: areaTo(ld, mid), class: "a-in" }),
+      svgEl("path", { d: ld, class: "l-in" }),
+    ];
+    const t1 = svgEl("text", { x: 0, y: 12, class: "scale" });
+    t1.textContent = `${fmt.compact(maxUp)} out/min`;
+    const t2 = svgEl("text", { x: 0, y: H - 6, class: "scale" });
+    t2.textContent = `${fmt.compact(maxDown)} in/min`;
+    const anyTok = up.concat(down).some((v) => v > 0);
+    if (anyTok) kids.push(t1, t2);
+    if (!anyTok) {
+      const e = svgEl("text", { x: W / 2, y: mid - 16, class: "empty", "text-anchor": "middle" });
+      e.textContent = "No tokens in this window.";
+      kids.push(e);
     }
-    const max = opts.fixedMax || (opts.integer ? Math.max(4, Math.ceil(peak / 4) * 4) : niceMax(peak * 1.05));
-    const kids = [];
-    const g = svgEl("g", {});
-    grid(g, W, H, max, opts.unit || "", 4);
-    kids.push(g);
-    const any = series.some((s) => s.values.some((v) => Number.isFinite(v) && v > 0));
-    const step = n > 1 ? W / (n - 1) : W;
-    const bw = n ? W / n : W;
-    for (const s of series) {
-      if (s.kind === "bars") {
-        s.values.forEach((v, i) => {
-          if (!v) return;
-          const base = s.base ? s.base[i] : 0;
-          kids.push(svgEl("rect", {
-            x: (i * bw + bw * 0.12).toFixed(1),
-            width: Math.max(0.8, bw * 0.76).toFixed(1),
-            y: (H - ((base + v) / max) * H).toFixed(1),
-            height: Math.max(0.8, (v / max) * H).toFixed(1),
-            class: s.cls,
-          }));
-        });
-      } else {
-        const d = linePath(s.values, W, H, max);
-        if (s.kind === "area") kids.push(svgEl("path", { d: areaFrom(d, H), class: `fill-${s.cls}` }));
-        kids.push(svgEl("path", { d, class: s.cls }));
-      }
-    }
-    if (!any && !opts.keepEmpty) {
-      const t = svgEl("text", { class: "empty", x: W / 2, y: H / 2, "text-anchor": "middle" });
-      t.textContent = "no activity in this window";
-      kids.push(t);
-    }
-    const cursor = svgEl("line", { class: "cursor hidden", x1: 0, x2: 0, y1: 0, y2: H });
+    const cursor = svgEl("line", { x1: 0, x2: 0, y1: 0, y2: H, class: "cursor", visibility: "hidden" });
     kids.push(cursor);
     c.svg.replaceChildren(...kids);
-    c.data = { ts, series, fmtv: opts.fmtv || ((v) => fmt.compact(v)), W, step, bw, bars: series.some((s) => s.kind === "bars"), cursor };
-    c.from.textContent = ts.length ? (windowName === "1h" || windowName === "6h" ? fmt.clock(ts[0]) : windowName === "all" ? fmt.year(ts[0]) : fmt.dayTime(ts[0])) : "";
-    c.hover.textContent = "";
+    c.data = { ts, W, cursor, text: (i) => `${Number.isFinite(up[i]) ? fmt.compact(up[i]) : "–"} out · ${Number.isFinite(down[i]) ? fmt.compact(down[i]) : "–"} in /min` };
   }
 
-  function hoverChart(name, e) {
-    const c = charts[name];
+  function drawRate(ts, mean, median) {
+    const c = big.rate;
+    const W = Math.max(200, c.svg.clientWidth || 400), H = 220;
+    c.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const max = niceMax(Math.max(1, ...mean.filter(Number.isFinite), ...median.filter(Number.isFinite)) * 1.05);
+    const lm = linePath(mean, W, H - 18, max).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + 18).toFixed(1)}`);
+    const lp = linePath(median, W, H - 18, max).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + 18).toFixed(1)}`);
+    const kids = [svgEl("path", { d: areaTo(lm, H), class: "a-out" }), svgEl("path", { d: lp, class: "l-out-dim" }), svgEl("path", { d: lm, class: "l-out" })];
+    const t = svgEl("text", { x: 0, y: 12, class: "scale" });
+    t.textContent = `${fmt.compact(max)} tok/s`;
+    if (mean.some((v) => v > 0)) kids.push(t);
+    if (!mean.some((v) => v > 0)) {
+      const e = svgEl("text", { x: W / 2, y: H / 2, class: "empty", "text-anchor": "middle" });
+      e.textContent = "Nothing served in this window.";
+      kids.push(e);
+    }
+    const cursor = svgEl("line", { x1: 0, x2: 0, y1: 0, y2: H, class: "cursor", visibility: "hidden" });
+    kids.push(cursor);
+    c.svg.replaceChildren(...kids);
+    c.data = { ts, W, cursor, text: (i) => `${Number.isFinite(mean[i]) ? fmt.rate(mean[i]) : "–"} mean · ${Number.isFinite(median[i]) ? fmt.rate(median[i]) : "–"} median tok/s` };
+  }
+
+  function hoverBig(name, e) {
+    const c = big[name];
     const d = c.data;
     if (!d || !d.ts.length) return;
     if (!e) {
       c.hover.textContent = "";
-      d.cursor.classList.add("hidden");
+      d.cursor.setAttribute("visibility", "hidden");
       return;
     }
     const r = c.svg.getBoundingClientRect();
     const x = ((e.clientX - r.left) / r.width) * d.W;
-    const i = Math.max(0, Math.min(d.ts.length - 1, d.bars ? Math.floor(x / d.bw) : Math.round(x / d.step)));
-    const cx = d.bars ? i * d.bw + d.bw / 2 : i * d.step;
-    d.cursor.setAttribute("x1", cx);
-    d.cursor.setAttribute("x2", cx);
-    d.cursor.classList.remove("hidden");
-    const vals = d.series.map((s) => s.values[i]).map((v) => (Number.isFinite(v) ? d.fmtv(v) : "-"));
+    const step = d.ts.length > 1 ? d.W / (d.ts.length - 1) : d.W;
+    const i = Math.max(0, Math.min(d.ts.length - 1, Math.round(x / step)));
+    d.cursor.setAttribute("x1", i * step);
+    d.cursor.setAttribute("x2", i * step);
+    d.cursor.setAttribute("visibility", "visible");
     const when = windowName === "1h" || windowName === "6h" ? fmt.clock(d.ts[i]) : fmt.dayTime(d.ts[i]);
-    c.hover.textContent = `${when} · ${vals.join(" / ")}`;
+    c.hover.textContent = `${when} · ${d.text(i)}`;
+  }
+
+  function spark(key, values, cls) {
+    const svg = document.querySelector(`.spark[data-key="${key}"] svg`);
+    const W = Math.max(100, svg.clientWidth || 200), H = 44;
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const fin = values.filter(Number.isFinite);
+    const lo = Math.min(0, ...fin), hi = Math.max(1e-9, ...fin);
+    const line = linePath(values.map((v) => (Number.isFinite(v) ? v - lo : v)), W, H - 2, (hi - lo) * 1.1 || 1).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + 2).toFixed(1)}`);
+    svg.replaceChildren(svgEl("path", { d: areaTo(line, H), class: `f-${cls}` }), svgEl("path", { d: line, class: `s-${cls}` }));
   }
 
   function renderHistory(h) {
@@ -917,74 +1067,78 @@ function boot() {
     const pts = h.points || [];
     const ts = pts.map((b) => b.t);
     const done = (b) => b.t + b.secs <= h.now;
-    // Tokens per minute: the bucket still open has only part of its
-    // tokens, left out instead of drawn as a drop.
     const perMin = (b, v) => (done(b) ? (v || 0) / Math.max(1, (b.secs || 60) / 60) : null);
     const seen = (b, v) => (b.observed_secs > 0 ? v : null);
-    const types = pts.map(requestTypes);
-    const served = pts.map((b) => b.head_requests || 0);
-    drawChart("requests", ts, [
-      { values: served, kind: "bars", cls: "yellow" },
-      { values: types.map((t) => t.errors), base: served, kind: "bars", cls: "red" },
-    ], { fmtv: (v) => fmt.num(v), integer: true });
-    drawChart("out", ts, [{ values: pts.map((b) => perMin(b, b.tokens_out)), kind: "area", cls: "yellow" }], {});
-    drawChart("in", ts, [{ values: pts.map((b) => perMin(b, b.tokens_in)), kind: "area", cls: "violet" }], {});
-    drawChart("tps", ts, [
-      { values: pts.map((b) => (b.tps_n ? b.tps_avg : null)), kind: "line", cls: "yellow" },
-      { values: pts.map((b) => (b.tps_n ? b.tps_p50 : null)), kind: "line", cls: "yellow-dim" },
-    ], { unit: "tok/s", fmtv: (v) => fmt.rate(v) });
-    drawChart("up", ts, [
-      { values: pts.map((b) => (b.observed_secs > 0 ? (100 * b.serving_secs) / b.observed_secs : null)), kind: "area", cls: "green" },
-    ], { fixedMax: 100, unit: "%", fmtv: (v) => `${fmt.num(v, 1)}%`, keepEmpty: true });
-    drawChart("nodes", ts, [
-      { values: pts.map((b) => (Number.isFinite(b.online) && b.online > 0 ? seen(b, b.online) : null)), kind: "line", cls: "blue-dim" },
-      { values: pts.map((b) => seen(b, b.lending)), kind: "line", cls: "blue" },
-      { values: pts.map((b) => seen(b, b.members)), kind: "line", cls: "blue-light" },
-    ], { fmtv: (v) => fmt.num(v), integer: true });
-    drawChart("clusters", ts, [{ values: pts.map((b) => seen(b, b.clusters)), kind: "area", cls: "blue" }], { fmtv: (v) => fmt.num(v), integer: true });
-    drawChart("mem", ts, [
-      { values: pts.map((b) => (b.lent_bytes > 0 ? seen(b, b.lent_bytes / GIB) : null)), kind: "area", cls: "blue" },
-    ], { unit: "GiB", fmtv: (v) => `${fmt.num(v, 1)} GiB` });
+    for (const e of document.querySelectorAll("[data-wlabel]")) setText(e, WINDOW_TEXT[windowName] || windowName);
 
-    // The window's totals: from the hub when it sends them, else summed
-    // from the points (an older hub).
+    drawTokens(ts, pts.map((b) => perMin(b, b.tokens_out)), pts.map((b) => perMin(b, b.tokens_in)));
+    drawRate(ts, pts.map((b) => (b.tps_n ? b.tps_avg : null)), pts.map((b) => (b.tps_n ? b.tps_p50 : null)));
+    const from = ts.length ? (windowName === "1h" || windowName === "6h" ? fmt.clock(ts[0]) : fmt.dayTime(ts[0])) : "";
+    for (const c of Object.values(big)) c.from.textContent = from;
+
+    // The window's totals from the hub; summed from the points for an older hub.
     const t = h.totals || sumPoints(pts);
-    const errs = types.reduce((a, x) => a + x.errors, 0);
-    // Requests the heads finished: the front door's and the members' own
-    // endpoints, the same count as the all-time line below.
-    setText("h-req", fmt.compact(t.head_requests));
-    setText("h-in", fmt.compact(t.tokens_in));
     setText("h-out", fmt.compact(t.tokens_out));
-    $("h-tps").replaceChildren(document.createTextNode(t.tps_n || t.avg_tps ? fmt.rate(t.avg_tps) : "-"), el("small", "", "tok/s"));
-    setText("h-up", t.observed_secs ? `${fmt.num(t.uptime_pct, 1)}%` : "-");
-    const failed = pts.reduce((a, b) => a + outcomeCount(b, ["5xx", "not_serving", "queue_full"]), 0);
-    const rejected = pts.reduce((a, b) => a + outcomeCount(b, ["4xx"]), 0);
-    $("h-err").className = failed ? "t-red" : "";
-    $("h-err").replaceChildren(document.createTextNode(fmt.num(errs)), el("small", "", errs ? `${fmt.num(failed)} failed · ${fmt.num(rejected)} rejected` : ""));
+    setText("h-in", fmt.compact(t.tokens_in));
+    setText("h-req", fmt.compact(t.head_requests));
+    setText("h-rate", t.tps_n || t.avg_tps ? fmt.rate(t.avg_tps) : "–");
 
-    const a = h.totals_all || {};
-    setText("a-since", a.since ? `· ${fmt.year(a.since)}` : "");
-    setText("a-req", fmt.compact(a.head_requests));
-    setText("a-in", fmt.compact(a.tokens_in));
-    setText("a-out", fmt.compact(a.tokens_out));
-    setText("a-up", a.observed_secs ? `${fmt.num(a.uptime_pct, 1)}%` : "-");
+    const online = pts.map((b) => (b.online > 0 ? seen(b, b.online) : null));
+    const clustersV = pts.map((b) => seen(b, b.clusters));
+    const memV = pts.map((b) => (b.lent_bytes > 0 ? seen(b, b.lent_bytes / GIB) : null));
+    const upV = pts.map((b) => (b.observed_secs > 0 ? (100 * b.serving_secs) / b.observed_secs : null));
+    const lastOf = (v) => {
+      const f = v.filter(Number.isFinite);
+      return f.length ? f[f.length - 1] : NaN;
+    };
+    const since = ts.length ? ` since ${windowName === "1h" || windowName === "6h" ? fmt.clock(ts[0]) : fmt.day(ts[0])}` : "";
+    tween("s-online", lastOf(online), (v) => fmt.num(v));
+    setText("s-online-d", Number.isFinite(lastOf(online)) ? fmt.signed(windowDelta(online), (v) => fmt.num(v)) + since : "");
+    tween("s-clusters", lastOf(clustersV), (v) => fmt.num(v));
+    setText("s-clusters-d", Number.isFinite(lastOf(clustersV)) ? fmt.signed(windowDelta(clustersV), (v) => fmt.num(v)) + since : "");
+    tween("s-mem", lastOf(memV), (v) => fmt.num(v, v >= 100 ? 0 : 1));
+    setText("s-mem-d", Number.isFinite(lastOf(memV)) ? fmt.signed(windowDelta(memV), (v) => fmt.num(v, 1)) + since : "");
+    tween("s-up", t.observed_secs ? t.uptime_pct : NaN, (v) => fmt.num(v, 1));
+    spark("online", online, "grey");
+    spark("clusters", clustersV, "grey");
+    spark("mem", memV, "mem");
+    spark("up", upV, "ok");
+
+    // Incidents: the front door's failures by cause.
+    const count = (outcomes) => pts.reduce((a, b) => {
+      for (const plan of Object.values(b.requests || {})) for (const o of outcomes) a += plan[o] || 0;
+      return a;
+    }, 0);
+    const c5 = count(["5xx"]), cns = count(["not_serving"]), cq = count(["queue_full"]), c4 = count(["4xx"]);
+    const box = $("incidents");
+    const kids = [el("span", "k", `Errors · ${WINDOW_TEXT[windowName] || windowName}`)];
+    const item = (n, label, isErr) => {
+      const sp = el("span", isErr && n ? "err" : "");
+      sp.append(el("b", "", fmt.num(n)), document.createTextNode(` ${label}`));
+      return sp;
+    };
+    if (c5 + cns + cq + c4 === 0) kids.push(el("span", "none", "No failed or rejected requests."));
+    else {
+      kids.push(
+        item(c5 + cns + cq, "failed", true),
+        el("span", "", `${fmt.num(c5)} server error · ${fmt.num(cns)} no cluster serving · ${fmt.num(cq)} queue full`),
+        item(c4, "rejected", false),
+        el("span", "", "bad request or key"),
+      );
+    }
+    box.replaceChildren(...kids);
 
     const avail = availableWindows(h);
     for (const b of document.querySelectorAll("[data-window]")) {
       b.disabled = !avail.includes(b.dataset.window) && b.dataset.window !== windowName;
       b.title = b.disabled ? "Not enough history yet" : "";
     }
+    moveSeg();
     renderServed();
   }
 
-  function outcomeCount(b, outcomes) {
-    let n = 0;
-    for (const plan of Object.values(b.requests || {})) for (const o of outcomes) n += plan[o] || 0;
-    return n;
-  }
-
   function sumPoints(pts) {
-    const t = { head_requests: 0, tokens_in: 0, tokens_out: 0, observed_secs: 0, serving_secs: 0, tps_n: 0, avg_tps: 0 };
+    const t = { head_requests: 0, tokens_in: 0, tokens_out: 0, observed_secs: 0, serving_secs: 0, tps_n: 0, avg_tps: 0, uptime_pct: 0 };
     let sum = 0;
     for (const b of pts) {
       t.head_requests += b.head_requests || 0;
@@ -1004,40 +1158,40 @@ function boot() {
     try {
       let r = await fetch(`/pool/v1/history?window=${windowName}`, { cache: "no-store" });
       if (r.status === 400 && windowName !== "6h") {
-        // An older hub knows only 6h, 24h and 7d.
         windowName = "6h";
-        pressWindow();
+        press();
         r = await fetch(`/pool/v1/history?window=6h`, { cache: "no-store" });
       }
       if (!r.ok) throw new Error(String(r.status));
       renderHistory(await r.json());
       setText("history-note", "");
     } catch {
-      setText("history-note", "History unavailable; showing the last loaded.");
+      setText("history-note", "History unavailable. Showing the last loaded.");
     }
   }
-  function pressWindow() {
+  function press() {
     for (const o of document.querySelectorAll("[data-window]")) o.setAttribute("aria-pressed", String(o.dataset.window === windowName));
+    moveSeg();
   }
   for (const b of document.querySelectorAll("[data-window]")) {
     b.addEventListener("click", () => {
       if (b.disabled) return;
       windowName = b.dataset.window;
-      pressWindow();
+      press();
       loadHistory();
     });
   }
+  press();
   loadHistory();
   setInterval(loadHistory, 60000);
 
-  // Charts are drawn at their real pixel size: redraw when it changes.
   let resizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (view) render(view);
       if (hist) renderHistory(hist);
-    }, 120);
+    }, 150);
   });
 
   const feed = createFeed({
@@ -1057,7 +1211,6 @@ function boot() {
       try {
         render(view);
       } catch (e) {
-        // A frame we cannot draw leaves the last drawing in place.
         console.warn("render failed", e);
       }
     },
@@ -1070,10 +1223,9 @@ function boot() {
           /* keep the last drawing */
         }
       } else if (s === "offline") {
-        setText("state", "hub unreachable");
-        $("state").className = "pill bad";
-        setText("net-status-text", "hub unreachable");
-        $("net-status").className = "net-status bad";
+        $("status").className = "status bad";
+        setText("status-text", "Hub unreachable");
+        setText("sentence", "The hub cannot be reached right now.");
       }
     },
   });
@@ -1091,6 +1243,7 @@ if (typeof module === "object" && module.exports) {
   module.exports = {
     mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
+    heroSentence, quantNote, qualityFor, contribution, windowDelta,
   };
 } else {
   boot();

@@ -7,6 +7,7 @@ const assert = require("node:assert");
 const {
   mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending,
   publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
+  heroSentence, quantNote, qualityFor, contribution, windowDelta,
 } = require("../app.js");
 
 const frame = (uptime, nodes, extra = {}) =>
@@ -237,4 +238,38 @@ test("the live line follows time and breaks over gaps", () => {
   assert.strictEqual((d.match(/M/g) || []).length, 2, "a 95 s gap starts a new run");
   assert.ok(d.startsWith("M0.0,5.0 L5.0,0.0"));
   assert.strictEqual(timePath([], 0, 1, 1, 1, 1, 1), "");
+});
+
+test("the hero sentence says what the network is doing, from the data", () => {
+  const serving = {
+    nodes_total: 3,
+    traffic: { single_stream_tps: 3.42 },
+    clusters: [{ state: "serving", machines: 2, model_name: "Qwen3.6 35B-A3B (Q6_K)", single_stream_tps: 3.42 }],
+  };
+  assert.strictEqual(heroSentence(serving), "2 machines holding Qwen3.6 35B-A3B between them, answering at 3.4 tok/s per request.");
+  const two = { clusters: [serving.clusters[0], { ...serving.clusters[0], machines: 3 }], traffic: {} };
+  assert.match(heroSentence(two), /^5 machines holding Qwen3.6 35B-A3B between them in 2 clusters, answering at 3\.4 tok\/s per request\.$/);
+  const waiting = { clusters: [], waiting: { nodes_lending: 1, lent_bytes: 48 * 2 ** 30, model_name: "Big (Q4_K_M)", footprint_bytes: 120 * 2 ** 30, min_members: 2 } };
+  assert.strictEqual(heroSentence(waiting), "1 machine lending 48.0 GiB. Big needs 120 GiB on at least 2.");
+  assert.strictEqual(heroSentence({ clusters: [], nodes_total: 0 }), "No machine is connected yet.");
+  // Negative control: a host name in the feed never reaches the sentence.
+  assert.ok(!heroSentence({ ...serving, nodes: [{ name: "DESKTOP-X" }] }).includes("DESKTOP"));
+});
+
+test("quantization notes, published quality, contribution, deltas", () => {
+  assert.match(quantNote("Q6_K"), /^6-bit/);
+  assert.match(quantNote("IQ3_XXS"), /^3-bit/);
+  assert.strictEqual(quantNote("weird"), "");
+  assert.strictEqual(qualityFor("qwen3.6-35b-a3b-q6").matched, 24);
+  assert.strictEqual(qualityFor("qwen3.8-flash-next-iq3"), null, "no check published for another model");
+  const g = 2 ** 30;
+  assert.strictEqual(contribution({ lending: true, budget_bytes: 10 * g, ram_budget_bytes: 2 * g, online_secs: 7200 }), 24);
+  assert.strictEqual(contribution({ lending: false, budget_bytes: 10 * g, online_secs: 7200 }), 0, "not lending, no contribution");
+  assert.strictEqual(windowDelta([null, 2, 3, null, 5]), 3);
+  assert.strictEqual(windowDelta([4]), 0);
+  const nodes = [
+    { id: "a", lending: true, budget_bytes: g, online_secs: 3600 },
+    { id: "b", lending: true, budget_bytes: 8 * g, online_secs: 3600 },
+  ];
+  assert.deepStrictEqual(sortNodes(nodes, "contrib", -1, []).map((n) => n.id), ["b", "a"], "a leaderboard by contribution");
 });
