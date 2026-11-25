@@ -657,8 +657,10 @@ pub struct NodeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caps: Option<hyverk_pool::protocol::HostCaps>,
     /// What the ledger credits this machine with (POOL37): tokens of its
-    /// clusters weighted by its share of the model. Spending is counted per
-    /// key, not per machine, so it is not here.
+    /// clusters weighted by its share of the model. TODO(credits): spent,
+    /// granted and balance come from `Ledger::balance(node_id)` once the
+    /// per-node spend (branch claude/pool-agent-credits) is on main; the
+    /// owner's local endpoint is free and never counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<NodeCreditInfo>,
     /// While its engine downloads the model: bytes done and total.
@@ -676,7 +678,8 @@ pub struct NodeInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct NodeCreditInfo {
-    /// Credits earned, rounded to whole tokens.
+    /// Credits earned (1 credit = 1 token), truncated: the ledger's
+    /// `NodeCredit.credits`.
     pub earned: u64,
     /// Tokens served by the clusters it was in.
     pub tokens_served: u64,
@@ -1839,7 +1842,7 @@ impl PoolHub {
                     credits: {
                         let c = self.ledger.node(id);
                         (c.tokens_served > 0 || c.credits > 0.0).then(|| NodeCreditInfo {
-                            earned: c.credits.round() as u64,
+                            earned: c.credits.floor() as u64,
                             tokens_served: c.tokens_served,
                             tokens_as_head: c.tokens_as_head,
                         })
@@ -4804,6 +4807,12 @@ mod tests {
         assert_eq!((c.earned, c.tokens_served, c.tokens_as_head), (750, 1000, 1000));
         let c = st.nodes.iter().find(|n| n.id == short(&old.id())).unwrap().credits.unwrap();
         assert_eq!((c.earned, c.tokens_as_head), (250, 0));
+        // Truncated, never rounded up (the balance uses floor too): 2/3 of 1000.
+        let hub2 = hub_with(pair_cfg());
+        let (a, b) = (join(&hub2, "a", 23), join(&hub2, "b", 23));
+        hub2.ledger.credit(&[(a.id(), 2 * GIB), (b.id(), GIB)], 1000);
+        let earned = hub2.stats().nodes.iter().find(|n| n.id == short(&a.id())).unwrap().credits.unwrap().earned;
+        assert_eq!(earned, 666);
     }
 
     /// The head's view of where a direct link runs reaches the feed.

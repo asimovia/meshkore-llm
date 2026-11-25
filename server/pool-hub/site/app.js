@@ -1072,7 +1072,9 @@ function boot() {
     if (upd) add("Updates", upd, "txt");
     // Credits: what the hub's ledger holds for this machine (POOL37).
     // TODO(credits): per-machine spending, once the ledger counts it.
-    add("Credits earned", n.credits ? `${fmt.compact(n.credits.earned)} · ${fmt.compact(n.credits.tokens_served)} tokens served` : "none yet");
+    add("Credits earned", n.credits ? `${fmt.num(n.credits.earned)} credits (1 credit = 1 token) · ${fmt.compact(n.credits.tokens_served)} tokens served by its clusters` : "none yet", "txt");
+    // TODO(credits): credits spent and the balance, from the ledger's
+    // per-node balance once it is published; until then only what it earned.
     const dl = el("dl", "caps");
     for (const [k, v, cls] of items) {
       const d = el("div");
