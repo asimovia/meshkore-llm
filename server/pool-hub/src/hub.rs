@@ -631,11 +631,20 @@ pub struct NodeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkInfo>,
     pub engine: Option<&'static str>,
+    /// While its engine downloads the model: bytes done and total.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<DownloadInfo>,
     pub online_secs: u64,
     pub version: String,
     /// Its last update check (POOL43). Absent from nodes before 0.1.24.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DownloadInfo {
+    pub done_bytes: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1764,6 +1773,12 @@ impl PoolHub {
                         })
                     }),
                     engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
+                    download: member.and_then(|(g, _)| match g.states.get(id) {
+                        Some(EngineState::Downloading { done_bytes, total_bytes }) => {
+                            Some(DownloadInfo { done_bytes: *done_bytes, total_bytes: *total_bytes })
+                        }
+                        _ => None,
+                    }),
                     online_secs: now.duration_since(n.joined).as_secs(),
                     version: n.hello.version.clone(),
                     update: n.update_check.as_ref().map(|(c, at)| UpdateInfo {
@@ -4653,6 +4668,22 @@ mod tests {
         drop(slot);
         hub.inner.lock().unwrap().leases.clear();
         assert_eq!(ask(&mut head), Some(true), "nothing in flight: goes at once");
+    }
+
+    /// A downloading member shows its bytes in the monitor; a ready one
+    /// shows none (negative control).
+    #[test]
+    fn download_progress_shows_per_node() {
+        let hub = hub_with(pair_cfg());
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        let gen = hub.status().generation.unwrap();
+        let worker = if in_gen(&x.drain(), gen).is_some() { x.id() } else { y.drain(); y.id() };
+        hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Downloading { done_bytes: 30, total_bytes: 84 } });
+        let d = hub.stats().nodes.iter().find(|n| n.id == short(&worker)).and_then(|n| n.download);
+        assert_eq!(d, Some(DownloadInfo { done_bytes: 30, total_bytes: 84 }));
+        hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        assert!(hub.stats().nodes.iter().all(|n| n.download.is_none()));
     }
 
     /// The node's last update check shows in the monitor.

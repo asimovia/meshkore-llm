@@ -283,7 +283,7 @@ function nodeStatus(n, clusters) {
   const c = n.cluster ? (clusters || []).find((x) => x.generation === n.cluster) : null;
   if (n.engine === "failed") return { group: "error", text: "engine failed" };
   if (c) {
-    if (n.engine === "downloading") return { group: "standby", text: "downloading model" };
+    if (n.engine === "downloading") return { group: "standby", text: downloadText(n.download) };
     if (n.engine === "starting") return { group: "standby", text: "starting engine" };
     if (n.engine === "stopped") return { group: "unavailable", text: "engine stopped" };
     if (c.state === "serving") return { group: "active", text: "serving" };
@@ -292,6 +292,15 @@ function nodeStatus(n, clusters) {
   if (n.paused) return { group: "unavailable", text: PAUSE_TEXT[n.paused] || "paused" };
   if (n.lending) return { group: "standby", text: "standby" };
   return { group: "unavailable", text: "not lending" };
+}
+
+/** "downloading model 36% (30.0 of 83.6 GB)", or without numbers when the
+ *  hub does not send them (before the progress field). */
+function downloadText(d) {
+  if (!d || !(d.total_bytes > 0)) return "downloading model";
+  const pct = Math.min(100, Math.floor((100 * d.done_bytes) / d.total_bytes));
+  const gb = (b) => (b / 1e9).toFixed(1);
+  return `downloading model ${pct}% (${gb(d.done_bytes)} of ${gb(d.total_bytes)} GB)`;
 }
 
 const PAUSE_TEXT = { on_battery: "paused: on battery", low_power: "paused: low power", memory_pressure: "paused: memory" };
@@ -1387,7 +1396,7 @@ function boot() {
 
 if (typeof module === "object" && module.exports) {
   module.exports = {
-    mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, SETTLE_SECS,
+    mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, downloadText, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
     heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta,
   };

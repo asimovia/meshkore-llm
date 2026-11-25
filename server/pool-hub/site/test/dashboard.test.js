@@ -294,3 +294,10 @@ test("update line: how a node keeps current and when it last checked", () => {
     "source build, updated by hand · checked 2 h ago",
   );
 });
+
+test("download text: percent and bytes while a node fetches the model", () => {
+  const { downloadText } = require("../app.js");
+  assert.equal(downloadText(undefined), "downloading model");
+  assert.equal(downloadText({ done_bytes: 30e9, total_bytes: 83.6e9 }), "downloading model 35% (30.0 of 83.6 GB)");
+  assert.equal(downloadText({ done_bytes: 0, total_bytes: 0 }), "downloading model");
+});
