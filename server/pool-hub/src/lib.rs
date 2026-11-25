@@ -8,6 +8,7 @@
 //! clusters; the `hyverk-pool-hub` binary serves it with the site and
 //! nothing else.
 
+pub mod agent;
 pub mod api;
 pub mod credits;
 pub mod demo;
@@ -44,6 +45,8 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
     let relay = hub.relay.clone();
     let (feed_tx, feed) = watch::channel::<Arc<str>>(snapshot(&hub));
     front::QUEUE.set_uncapped(front::KEYS.internal_holders());
+
+    agent::spawn_heartbeat(hub.clone(), shutdown.clone());
 
     let (h, r) = (hub.clone(), relay.clone());
     tokio::spawn(async move {

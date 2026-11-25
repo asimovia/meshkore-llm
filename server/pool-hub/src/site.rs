@@ -50,6 +50,7 @@ const DOCS: &[(&str, &str)] = &[
     ("use.md", include_str!("../site/docs/use.md")),
     ("security.md", include_str!("../site/docs/security.md")),
     ("credits.md", include_str!("../site/docs/credits.md")),
+    ("agent.md", include_str!("../site/docs/agent.md")),
     ("protocol.md", include_str!("../site/docs/protocol.md")),
     ("faq.md", include_str!("../site/docs/faq.md")),
 ];

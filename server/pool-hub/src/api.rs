@@ -68,6 +68,17 @@ pub fn router() -> Router<AppState> {
             "/pool/v1/chat/completions",
             post(crate::front::chat).layer(axum::extract::DefaultBodyLimit::max(crate::front::MAX_BODY)),
         )
+        // The pool as one MeshKore agent (POOL46): its card and its skills at
+        // the standard's path, POST /v1/<skill-id>.
+        .route(crate::agent::CARD_PATH, get(crate::agent::card).options(crate::agent::preflight))
+        .route(
+            crate::agent::ASK_PATH,
+            post(crate::agent::skill_ask).options(crate::agent::preflight).layer(axum::extract::DefaultBodyLimit::max(crate::front::MAX_BODY)),
+        )
+        .route(
+            crate::agent::CHAT_PATH,
+            post(crate::agent::skill_chat).options(crate::agent::preflight).layer(axum::extract::DefaultBodyLimit::max(crate::front::MAX_BODY)),
+        )
         .route("/v1/models", get(crate::front::models))
         .route("/pool/v1/credits", get(crate::front::credits))
         .route("/pool/v1/status", get(status))

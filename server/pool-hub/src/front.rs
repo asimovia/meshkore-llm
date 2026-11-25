@@ -502,7 +502,7 @@ pub async fn wait_turn<'q>(
 /// The error type of a refusal, kept on the response for the history
 /// (never sent: extensions stay in the hub).
 #[derive(Clone)]
-struct ErrorKind(String);
+pub(crate) struct ErrorKind(pub(crate) String);
 
 /// Marks a response whose outcome is already in the history.
 #[derive(Clone)]
@@ -514,6 +514,7 @@ fn plan_name(plan: &crate::credits::KeyPlan) -> &'static str {
         crate::credits::Plan::Internal => "internal",
         crate::credits::Plan::Metered => "metered",
         crate::credits::Plan::Demo => "demo",
+        crate::credits::Plan::Credits => "credits",
     }
 }
 
@@ -527,7 +528,7 @@ fn record_outcome(hub: &PoolHub, plan: &str, r: &mut Response, ttfb_ms: Option<u
     r.extensions_mut().insert(Recorded);
 }
 
-fn openai_error(code: StatusCode, kind: &str, message: &str, retry_after: Option<u64>) -> Response {
+pub(crate) fn openai_error(code: StatusCode, kind: &str, message: &str, retry_after: Option<u64>) -> Response {
     crate::metrics::count_rejection(kind);
     let mut r = (code, Json(serde_json::json!({ "error": { "message": message, "type": kind } }))).into_response();
     r.extensions_mut().insert(ErrorKind(kind.to_string()));
@@ -637,11 +638,15 @@ pub fn demo_admit(recent: &Mutex<HashMap<std::net::IpAddr, Vec<Instant>>>, ip: O
 /// dispatched answers when they end ([`Spend`]).
 pub async fn chat(State(s): State<AppState>, ip: crate::api::ClientIp, headers: HeaderMap, body: Body) -> Response {
     let hub = s.hub.clone();
-    let (mut r, plan) = chat_inner(s, ip, headers, body).await;
-    // A streamed answer was accepted (200 plus keepalives): its outcome is
-    // recorded when it ends.
+    let (r, plan) = chat_inner(s, ip, headers, body).await;
+    finish(&hub, r, plan)
+}
+
+/// Record a refused or failed request. A streamed answer was accepted (200
+/// plus keepalives): its outcome is recorded when it ends.
+pub(crate) fn finish(hub: &PoolHub, mut r: Response, plan: &'static str) -> Response {
     if r.extensions().get::<ErrorKind>().is_some() || r.status() != StatusCode::OK {
-        record_outcome(&hub, plan, &mut r, None);
+        record_outcome(hub, plan, &mut r, None);
     }
     r
 }
@@ -667,8 +672,28 @@ async fn chat_inner(
         None => return (openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None), "none"),
     };
     let plan = KEYS.plan(holder);
+    let body = match read_body(body).await {
+        Ok(b) => b,
+        Err(r) => return (r, plan_name(&plan)),
+    };
+    serve(s, holder.to_string(), plan, body).await
+}
+
+/// An authenticated caller's chat request, from its quota or balance to the
+/// answer. `holder` is an issued key's name, or a signed caller's account
+/// ([`crate::credits::account_holder`]) with [`KeyPlan::credits`].
+pub(crate) async fn serve(s: AppState, holder: String, plan: KeyPlan, body: Bytes) -> (Response, &'static str) {
+    let holder = holder.as_str();
     let label = plan_name(&plan);
-    if let Err(q) = s.hub.ledger.allow(holder, &plan, crate::hub::unix_now()) {
+    // What a signed caller has left, when it pays with credits.
+    let mut left = None;
+    if plan.plan == crate::credits::Plan::Credits {
+        let b = s.hub.ledger.balance(holder.strip_prefix(crate::credits::ACCOUNT_PREFIX).unwrap_or(holder));
+        if b.balance <= 0 {
+            return (crate::agent::out_of_credits(&b), label);
+        }
+        left = Some(b.balance as u64);
+    } else if let Err(q) = s.hub.ledger.allow(holder, &plan, crate::hub::unix_now()) {
         return (openai_error(
             StatusCode::TOO_MANY_REQUESTS,
             "insufficient_quota",
@@ -676,16 +701,19 @@ async fn chat_inner(
             Some(3600),
         ), label);
     }
-    let body = match read_body(body).await {
-        Ok(b) => b,
-        Err(r) => return (r, label),
-    };
     let Ok(serde_json::Value::Object(mut parsed)) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return (openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None), label);
     };
     let stream = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     // Only the fields we know go to a head (SEC-2).
     let dropped = hyverk_pool::protocol::allow_chat_fields(&mut parsed);
+    // An answer never costs more than the caller has: the head stops at the
+    // balance (the prompt is not known yet, so the last answer may still
+    // leave it slightly below zero).
+    if let Some(left) = left {
+        let asked = parsed.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+        parsed.insert("max_tokens".into(), asked.min(left).max(16).into());
+    }
     if !dropped.is_empty() {
         info!(holder, dropped = ?dropped, "Front door: unknown request fields dropped");
     }
@@ -934,8 +962,15 @@ impl Drop for Spend {
 /// `GET /pool/v1/credits` (POOL37). With a front-door key: what that key
 /// spent, its plan and today's quota; an internal key sees the whole
 /// ledger. Signed by a node (the pool's request signature): what that node
-/// earned.
+/// earned. Signed with `MeshKore-Sig` (POOL46): that caller's balance.
 pub async fn credits(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    // A signed caller (POOL46): its credit balance.
+    if let Some(view) = crate::agent::credits_view(&s, &headers) {
+        return match view {
+            Ok(body) => Json(body).into_response(),
+            Err(r) => r,
+        };
+    }
     if let Some(holder) = authorise(&KEYS.current(), &headers) {
         let plan = KEYS.plan(holder);
         let usage = s.hub.ledger.key(holder);

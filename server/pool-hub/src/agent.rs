@@ -1,0 +1,706 @@
+//! The whole pool as one MeshKore agent (POOL46).
+//!
+//! Individual nodes are not agents. The service is: any agent on the
+//! MeshKore network reads one card, calls one URL and gets an answer from
+//! whichever machines hold the model at that moment.
+//!
+//! - `GET /.well-known/agent.json`: the A2A card. Its availability is the
+//!   pool's real state, read when the card is asked for.
+//! - `POST /v1/ask` and `POST /v1/chat-completions`: the two skills, at the
+//!   path the standard fixes (`POST <card.url>/v1/<skill-id>`, §26). While
+//!   no cluster serves they answer 503 before anything else, so a prober
+//!   (§27) sees the agent as not operational exactly when it is not.
+//! - Callers sign with their own key (`MeshKore-Sig`, the network's
+//!   identity header) and pay in credits, one per token. A key seen for the
+//!   first time gets [`FREE_CREDITS`]; the node with the same key adds what
+//!   it earned by lending. No money, no token, no account to create.
+//! - A heartbeat keeps the registry entry current when the operator has set
+//!   the agent's id and key in the environment; without them it does not
+//!   run.
+
+use crate::credits::{account_holder, Balance, KeyPlan, FREE_CREDITS};
+use crate::front::{authorise, openai_error, KEYS};
+use crate::AppState;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::Engine;
+use hyverk_pool::identity;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+pub const CARD_PATH: &str = "/.well-known/agent.json";
+pub const SKILL_ASK: &str = "ask";
+pub const SKILL_CHAT: &str = "chat-completions";
+pub const ASK_PATH: &str = "/v1/ask";
+pub const CHAT_PATH: &str = "/v1/chat-completions";
+
+/// The identity header every MeshKore agent signs with.
+pub const SIG_HEADER: &str = "meshkore-sig";
+/// New keys that may get free credits from one address in a UTC day. Keys
+/// are free to make, so this is what bounds the giveaway.
+pub const GRANTS_PER_IP_DAY: u32 = 2;
+/// New keys that may get free credits in a UTC day, from everywhere.
+pub const GRANTS_PER_DAY: u32 = 300;
+/// Signed requests remembered against replay. Kept apart from the nodes'
+/// replay cache, so strangers cannot fill the one the pool itself needs.
+const MAX_NONCES: usize = 50_000;
+/// Longest prompt `ask` takes, in bytes.
+pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
+/// Whole answers are read back to build the `ask` reply.
+const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+/// The registry marks an agent offline after five quiet minutes.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(240);
+
+/// Where the agent is reached. One place decides it for the card, the
+/// registry entry and the contact links.
+pub fn public_url() -> String {
+    std::env::var("HYVERK_PUBLIC_URL")
+        .ok()
+        .map(|u| u.trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "https://llm.meshkore.com".to_string())
+}
+
+// ── Identity ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SigError {
+    Malformed,
+    Stale,
+    Mismatch,
+}
+
+/// The string a caller signs: `MK1`, method, path, body hash, time, nonce.
+pub fn canonical(method: &str, path: &str, body: &[u8], ts: u64, nonce: &str) -> String {
+    format!("MK1\n{method}\n{path}\n{}\n{ts}\n{nonce}", hex::encode(Sha256::digest(body)))
+}
+
+/// Check `MeshKore-Sig: v1 <pubkey_b64> <ts> <nonce> <sig_b64>` against this
+/// request. Returns the caller's public key in hex (the form a node id has)
+/// and the nonce, which the caller of this function must refuse to see twice.
+pub fn verify_sig(value: &str, method: &str, path: &str, body: &[u8], now: u64) -> Result<(String, String), SigError> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let [version, pubkey, ts, nonce, sig] = parts[..] else { return Err(SigError::Malformed) };
+    if version != "v1" || nonce.is_empty() || nonce.len() > 128 {
+        return Err(SigError::Malformed);
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let pubkey: [u8; 32] = b64.decode(pubkey).ok().and_then(|v| v.try_into().ok()).ok_or(SigError::Malformed)?;
+    let sig: [u8; 64] = b64.decode(sig).ok().and_then(|v| v.try_into().ok()).ok_or(SigError::Malformed)?;
+    let ts: u64 = ts.parse().map_err(|_| SigError::Malformed)?;
+    if ts.abs_diff(now) > identity::MAX_SKEW_SECS {
+        return Err(SigError::Stale);
+    }
+    let pubkey = hex::encode(pubkey);
+    identity::verify(&pubkey, canonical(method, path, body, ts, nonce).as_bytes(), &hex::encode(sig))
+        .map_err(|_| SigError::Mismatch)?;
+    Ok((pubkey, nonce.to_string()))
+}
+
+/// Nonces of signed requests still inside the accepted window.
+#[derive(Default)]
+pub struct Nonces(Mutex<HashMap<String, u64>>);
+
+impl Nonces {
+    /// False when this key already used this nonce, or when the cache is
+    /// full of live entries (refusing is safer than forgetting).
+    pub fn remember(&self, pubkey: &str, nonce: &str, now: u64) -> bool {
+        let mut seen = self.0.lock().unwrap();
+        if seen.len() >= MAX_NONCES {
+            seen.retain(|_, exp| *exp > now);
+            if seen.len() >= MAX_NONCES {
+                return false;
+            }
+        }
+        seen.insert(format!("{pubkey}:{nonce}"), now + 2 * identity::MAX_SKEW_SECS).is_none()
+    }
+}
+
+static NONCES: LazyLock<Nonces> = LazyLock::new(Nonces::default);
+
+/// How many new keys got free credits today, by address and in all.
+#[derive(Default)]
+pub struct GrantGate(Mutex<(u64, u32, HashMap<Option<IpAddr>, u32>)>);
+
+impl GrantGate {
+    /// May one more new key from `ip` get free credits today? Counts it
+    /// when the answer is yes. An unknown address shares one bucket.
+    pub fn admit(&self, ip: Option<IpAddr>, now: u64) -> bool {
+        let mut g = self.0.lock().unwrap();
+        let today = crate::credits::utc_day(now);
+        if g.0 != today {
+            *g = (today, 0, HashMap::new());
+        }
+        if g.1 >= GRANTS_PER_DAY || g.2.get(&ip).copied().unwrap_or(0) >= GRANTS_PER_IP_DAY {
+            return false;
+        }
+        g.1 += 1;
+        *g.2.entry(ip).or_default() += 1;
+        true
+    }
+}
+
+static GRANTS: LazyLock<GrantGate> = LazyLock::new(GrantGate::default);
+
+// ── Card ──────────────────────────────────────────────────────────────────
+
+/// The A2A card. `serving` and `model` come from the pool as it is now.
+pub fn public_card(url: &str, serving: bool, model: Option<(&str, &str)>) -> Value {
+    let mut card = json!({
+        "name": "MeshKore LLM",
+        "url": url,
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "A network of computers that lend memory and together run one open-weight language model. The whole network is one agent: send a prompt, get the answer. Paid in credits, never money. A new caller gets free credits to try it.",
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json", "text/event-stream"],
+        "protocols": ["http", "a2a"],
+        "pricing": {
+            "unit": "token",
+            "amount": 1,
+            "currency": "credits",
+            "free_credits": FREE_CREDITS,
+            "note": "One credit per token, prompt and answer. Credits are not money and cannot be bought: a new key gets free ones, and a machine that lends memory to the network earns more.",
+        },
+        "availability": { "now": serving },
+        "auth": {
+            "schemes": ["MeshKore-Sig"],
+            "note": "Sign each request with your agent's Ed25519 key (MeshKore-Sig v1). The key is the account; nothing to register.",
+            "identity": "https://meshkore.com/reference/agents/identity.md",
+            "balance": format!("{url}/pool/v1/credits"),
+        },
+        "contact": {
+            "http": format!("{url}{ASK_PATH}"),
+            "a2a": format!("{url}{CARD_PATH}"),
+        },
+        "documentationUrl": "https://meshkore.com/llm.md",
+        "skills": [
+            {
+                "id": SKILL_ASK,
+                "name": "Ask the model",
+                "description": "Send one prompt, get one answer. Body: {\"prompt\": string, \"system\"?: string, \"max_tokens\"?: integer, \"thinking\"?: boolean}.",
+                "examples": [
+                    "Classify this message as spam or not spam, and say why in one line: ...",
+                    "Summarize this text in three sentences: ...",
+                ],
+                "returns": ["output", "model", "usage.prompt_tokens", "usage.completion_tokens", "credits.balance"],
+            },
+            {
+                "id": SKILL_CHAT,
+                "name": "Chat completions",
+                "description": "OpenAI-compatible chat completions: {\"messages\": [...], \"stream\"?: boolean, ...}. The answer has the OpenAI shape; with \"stream\": true it is server-sent events.",
+                "examples": [
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"Draft a two-day plan for Lisbon.\"}]}",
+                ],
+                "returns": ["choices", "model", "usage.prompt_tokens", "usage.completion_tokens"],
+            },
+        ],
+    });
+    if let Some((id, name)) = model {
+        card["model"] = json!({ "id": id, "name": name });
+    }
+    card
+}
+
+/// The short entry the registry indexes, pushed with each heartbeat.
+pub fn discovery_card(url: &str, serving: bool) -> Value {
+    json!({
+        "name": "MeshKore LLM",
+        "endpoint": url,
+        "category": "ai-infra.llm-inference",
+        "description": "A network of computers that together run one open-weight language model. Send a prompt, get the answer. Paid in credits, never money; new callers get free credits.",
+        "tags": ["llm", "text-generation", "chat-completions", "summarization", "classification", "open-weights", "distributed-inference"],
+        "accepts": ["application/json"],
+        "produces": ["application/json", "text/event-stream"],
+        "protocols": ["http", "a2a"],
+        "pricing": { "unit": "token", "amount": 1, "currency": "credits" },
+        "availability": { "now": serving },
+        "owner_class": "core",
+        "brand": "meshkore",
+    })
+}
+
+fn open_cors(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type, authorization, meshkore-sig"));
+    r
+}
+
+/// Preflight for the card and the skills: the mesh is open by design.
+pub async fn preflight() -> Response {
+    open_cors(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `GET /.well-known/agent.json`.
+pub async fn card(State(s): State<AppState>) -> Response {
+    let st = s.hub.status();
+    let serving = s.hub.is_serving();
+    let model = match (&st.model_id, &st.model_name) {
+        (Some(id), Some(name)) if serving => Some((id.as_str(), name.as_str())),
+        _ => None,
+    };
+    let mut r = Json(public_card(&public_url(), serving, model)).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
+    open_cors(r)
+}
+
+// ── Skills ────────────────────────────────────────────────────────────────
+
+/// The answer to a signed caller with nothing left.
+pub(crate) fn out_of_credits(b: &Balance) -> Response {
+    let mut r = (
+        StatusCode::PAYMENT_REQUIRED,
+        Json(json!({ "error": {
+            "type": "insufficient_credits",
+            "message": "this key has no credits left. Credits are not sold: lend a machine to the network to earn more (https://meshkore.com/llm#join).",
+            "credits": b,
+        }})),
+    )
+        .into_response();
+    r.extensions_mut().insert(crate::front::ErrorKind("insufficient_credits".into()));
+    r
+}
+
+/// Who signed this request, and whether it may ask: an issued key (ours and
+/// our partners', as on the front door), or a MeshKore-Sig caller with its
+/// credit account. `Err` is the refusal to send back.
+#[allow(clippy::result_large_err)]
+fn caller(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, body: &[u8]) -> Result<(String, KeyPlan), Response> {
+    if let Some(holder) = authorise(&KEYS.current(), headers) {
+        return Ok((holder.to_string(), KEYS.plan(holder)));
+    }
+    let Some(sig) = headers.get(SIG_HEADER).and_then(|v| v.to_str().ok()) else {
+        return Err(openai_error(
+            StatusCode::UNAUTHORIZED,
+            "missing_signature",
+            "sign the request with your agent key (MeshKore-Sig v1): https://meshkore.com/reference/agents/identity.md",
+            None,
+        ));
+    };
+    let now = crate::hub::unix_now();
+    let (pubkey, nonce) = verify_sig(sig, "POST", path, body, now).map_err(|e| {
+        let why = match e {
+            SigError::Malformed => "MeshKore-Sig is malformed; expected: v1 <pubkey_b64> <ts> <nonce> <sig_b64>",
+            SigError::Stale => "MeshKore-Sig timestamp is more than 120 s from now",
+            SigError::Mismatch => "MeshKore-Sig does not verify for this method, path and body",
+        };
+        openai_error(StatusCode::UNAUTHORIZED, "invalid_signature", why, None)
+    })?;
+    if !NONCES.remember(&pubkey, &nonce, now) {
+        return Err(openai_error(StatusCode::UNAUTHORIZED, "invalid_signature", "nonce already used", None));
+    }
+    // First time this key is seen: free credits, within today's limits.
+    if !s.hub.ledger.has_account(&pubkey) && GRANTS.admit(ip, now) && s.hub.ledger.grant(&pubkey, FREE_CREDITS, now) {
+        info!(account = &pubkey[..12], credits = FREE_CREDITS, "New caller: free credits granted");
+    }
+    let b = s.hub.ledger.balance(&pubkey);
+    if b.balance <= 0 {
+        // No account means the giveaway is closed for this address today,
+        // and this key has earned nothing by lending either.
+        if !s.hub.ledger.has_account(&pubkey) {
+            return Err(openai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "free_credits_limited",
+                "free credits for new keys are used up for your address today; try tomorrow, or lend a machine to earn credits",
+                Some(3600),
+            ));
+        }
+        return Err(out_of_credits(&b));
+    }
+    Ok((account_holder(&pubkey), KeyPlan::credits()))
+}
+
+/// What both skills do first. 503 while no cluster serves comes before the
+/// caller is even looked at: a prober with no key learns the pool's state.
+async fn admit(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, body: Body) -> Result<(String, KeyPlan, Bytes), Response> {
+    if s.hub.is_draining() || !s.hub.is_serving() {
+        return Err(crate::front::not_serving());
+    }
+    let body = crate::front::read_body(body).await?;
+    let (holder, plan) = caller(s, headers, ip, path, &body)?;
+    Ok((holder, plan, body))
+}
+
+/// `POST /v1/chat-completions`: the front door's chat, for signed callers.
+pub async fn skill_chat(State(s): State<AppState>, crate::api::ClientIp(ip): crate::api::ClientIp, headers: HeaderMap, body: Body) -> Response {
+    let hub = s.hub.clone();
+    let (holder, plan, body) = match admit(&s, &headers, ip, CHAT_PATH, body).await {
+        Ok(v) => v,
+        Err(r) => return open_cors(crate::front::finish(&hub, r, "none")),
+    };
+    let (r, label) = crate::front::serve(s, holder, plan, body).await;
+    open_cors(crate::front::finish(&hub, r, label))
+}
+
+/// The chat request `ask` turns a prompt into. Thinking is off unless
+/// asked for: the caller wants the answer, not the reasoning before it.
+pub fn ask_to_chat(req: &Value) -> Result<Value, &'static str> {
+    let Some(obj) = req.as_object() else { return Err("body must be a JSON object") };
+    let prompt = obj.get("prompt").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if prompt.is_empty() {
+        return Err("\"prompt\" is required: a non-empty string");
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err("\"prompt\" is too long");
+    }
+    let mut messages = Vec::new();
+    if let Some(system) = obj.get("system").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    messages.push(json!({ "role": "user", "content": prompt }));
+    let thinking = obj.get("thinking").and_then(Value::as_bool).unwrap_or(false);
+    let mut chat = json!({
+        "messages": messages,
+        "stream": false,
+        "chat_template_kwargs": { "enable_thinking": thinking },
+    });
+    if let Some(n) = obj.get("max_tokens").and_then(Value::as_u64) {
+        chat["max_tokens"] = n.into();
+    }
+    Ok(chat)
+}
+
+/// The `ask` reply built from a chat completion.
+pub fn chat_to_ask(chat: &Value, balance: Option<&Balance>) -> Option<Value> {
+    let output = chat.pointer("/choices/0/message/content")?.as_str()?;
+    let mut out = json!({
+        "output": output,
+        "model": chat.get("model").cloned().unwrap_or(Value::Null),
+        "usage": {
+            "prompt_tokens": chat.pointer("/usage/prompt_tokens").cloned().unwrap_or(Value::Null),
+            "completion_tokens": chat.pointer("/usage/completion_tokens").cloned().unwrap_or(Value::Null),
+        },
+    });
+    if let Some(b) = balance {
+        out["credits"] = json!({ "balance": b.balance });
+    }
+    Some(out)
+}
+
+/// `POST /v1/ask`: one prompt in, one answer out.
+pub async fn skill_ask(State(s): State<AppState>, crate::api::ClientIp(ip): crate::api::ClientIp, headers: HeaderMap, body: Body) -> Response {
+    let hub = s.hub.clone();
+    let (holder, plan, body) = match admit(&s, &headers, ip, ASK_PATH, body).await {
+        Ok(v) => v,
+        Err(r) => return open_cors(crate::front::finish(&hub, r, "none")),
+    };
+    let chat = match serde_json::from_slice::<Value>(&body).map_err(|_| "body must be a JSON object").and_then(|v| ask_to_chat(&v)) {
+        Ok(c) => c,
+        Err(why) => return open_cors(openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", why, None)),
+    };
+    let account = holder.strip_prefix(crate::credits::ACCOUNT_PREFIX).map(str::to_string);
+    let chat = Bytes::from(serde_json::to_vec(&chat).expect("json"));
+    let (r, label) = crate::front::serve(s, holder, plan, chat).await;
+    let r = crate::front::finish(&hub, r, label);
+    if r.status() != StatusCode::OK {
+        return open_cors(r);
+    }
+    let (parts, body) = r.into_parts();
+    let reply = match axum::body::to_bytes(body, MAX_ANSWER_BYTES).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+            // The balance after this answer was booked (its Spend ran when
+            // the body ended).
+            let b = account.as_deref().map(|a| hub.ledger.balance(a));
+            chat_to_ask(&v, b.as_ref())
+        }),
+        Err(_) => None,
+    };
+    let Some(reply) = reply else {
+        return open_cors(openai_error(StatusCode::BAD_GATEWAY, "bad_answer", "the model returned no answer text", Some(5)));
+    };
+    let mut out = Json(reply).into_response();
+    if let Some(rid) = parts.headers.get("x-request-id") {
+        out.headers_mut().insert("x-request-id", rid.clone());
+    }
+    open_cors(out)
+}
+
+/// What `GET /pool/v1/credits` says to a signed caller: its balance. Asking
+/// neither opens an account nor grants anything.
+#[allow(clippy::result_large_err)]
+pub fn credits_view(s: &AppState, headers: &HeaderMap) -> Option<Result<Value, Response>> {
+    let sig = headers.get(SIG_HEADER)?.to_str().ok()?;
+    let now = crate::hub::unix_now();
+    let checked = verify_sig(sig, "GET", "/pool/v1/credits", b"", now)
+        .ok()
+        .filter(|(pubkey, nonce)| NONCES.remember(pubkey, nonce, now));
+    Some(match checked {
+        Some((pubkey, _)) => Ok(json!({
+            "account": format!("did:key:{pubkey}"),
+            "credits": s.hub.ledger.balance(&pubkey),
+            "unit": "1 credit = 1 token (prompt and answer)",
+            "free_credits_for_a_new_key": FREE_CREDITS,
+        })),
+        None => Err(openai_error(StatusCode::UNAUTHORIZED, "invalid_signature", "MeshKore-Sig does not verify for GET /pool/v1/credits", None)),
+    })
+}
+
+// ── Registry heartbeat ────────────────────────────────────────────────────
+
+/// What the heartbeat needs. `None` (no id or no key in the environment)
+/// means the hub does not announce itself: nothing is registered by code.
+pub struct Registry {
+    pub api: String,
+    pub agent_id: String,
+    api_key: String,
+}
+
+impl Registry {
+    pub fn from_env() -> Option<Self> {
+        let get = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Some(Self {
+            api: get("MESHKORE_API").unwrap_or_else(|| "https://api.meshkore.com".into()).trim_end_matches('/').to_string(),
+            agent_id: get("MESHKORE_AGENT_ID")?,
+            api_key: get("MESHKORE_AGENT_API_KEY")?,
+        })
+    }
+
+    pub fn new(api: &str, agent_id: &str, api_key: &str) -> Self {
+        Self { api: api.trim_end_matches('/').to_string(), agent_id: agent_id.into(), api_key: api_key.into() }
+    }
+
+    /// One beat: a fresh token (which marks the agent online), then the
+    /// discovery card with the pool's state as it is now.
+    pub async fn beat(&self, http: &reqwest::Client, url: &str, serving: bool) -> Result<(), String> {
+        let token: Value = http
+            .post(format!("{}/v1/agents/token", self.api))
+            .json(&json!({ "agent_id": self.agent_id, "api_key": self.api_key }))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("token: {}", e.without_url()))?
+            .json()
+            .await
+            .map_err(|e| format!("token: {}", e.without_url()))?;
+        let token = token.get("token").and_then(Value::as_str).ok_or("token: no token in the answer")?;
+        let card = discovery_card(url, serving);
+        http.patch(format!("{}/v1/agents/me", self.api))
+            .bearer_auth(token)
+            .json(&json!({
+                "description": card["description"],
+                "capabilities": card["tags"],
+                "agent_card": card,
+            }))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("card: {}", e.without_url()))?;
+        Ok(())
+    }
+}
+
+/// Keep the registry entry current until `shutdown`. Does nothing when the
+/// environment names no agent.
+pub fn spawn_heartbeat(hub: std::sync::Arc<crate::hub::PoolHub>, shutdown: CancellationToken) {
+    let Some(reg) = Registry::from_env() else {
+        info!("MeshKore registry heartbeat off: MESHKORE_AGENT_ID and MESHKORE_AGENT_API_KEY are not both set");
+        return;
+    };
+    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(20)).build() else { return };
+    info!(agent = %reg.agent_id, "MeshKore registry heartbeat on");
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(HEARTBEAT_EVERY);
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = every.tick() => {}
+            }
+            match reg.beat(&http, &public_url(), hub.is_serving()).await {
+                Ok(()) => failing = false,
+                // Say it once per outage, not every four minutes.
+                Err(e) if !failing => {
+                    failing = true;
+                    warn!(error = %e, "MeshKore registry heartbeat failed");
+                }
+                Err(_) => {}
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyverk_pool::identity::NodeKey;
+
+    fn header(key: &NodeKey, method: &str, path: &str, body: &[u8], ts: u64, nonce: &str) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let sig = hex::decode(key.sign(canonical(method, path, body, ts, nonce).as_bytes())).unwrap();
+        format!("v1 {} {ts} {nonce} {}", b64.encode(hex::decode(key.node_id()).unwrap()), b64.encode(sig))
+    }
+
+    /// The header the network's agents send verifies, and names the same
+    /// key a node with that secret would have. Negative controls: another
+    /// path, another body, a late clock, a cut header.
+    #[test]
+    fn meshkore_sig_binds_method_path_body_and_time() {
+        let key = NodeKey::generate();
+        let h = header(&key, "POST", ASK_PATH, b"{}", 1000, "n1");
+        assert_eq!(verify_sig(&h, "POST", ASK_PATH, b"{}", 1000), Ok((key.node_id(), "n1".to_string())));
+        assert_eq!(verify_sig(&h, "POST", ASK_PATH, b"{}", 1100).map(|v| v.0), Ok(key.node_id()), "inside the window");
+        assert_eq!(verify_sig(&h, "POST", CHAT_PATH, b"{}", 1000), Err(SigError::Mismatch));
+        assert_eq!(verify_sig(&h, "GET", ASK_PATH, b"{}", 1000), Err(SigError::Mismatch));
+        assert_eq!(verify_sig(&h, "POST", ASK_PATH, b"{ }", 1000), Err(SigError::Mismatch));
+        assert_eq!(verify_sig(&h, "POST", ASK_PATH, b"{}", 1000 + identity::MAX_SKEW_SECS + 1), Err(SigError::Stale));
+        assert_eq!(verify_sig("v1 abc 1000 n1", "POST", ASK_PATH, b"{}", 1000), Err(SigError::Malformed));
+        assert_eq!(verify_sig(&h.replacen("v1", "v2", 1), "POST", ASK_PATH, b"{}", 1000), Err(SigError::Malformed));
+        // Someone else's signature under this key's name.
+        let other = header(&NodeKey::generate(), "POST", ASK_PATH, b"{}", 1000, "n1");
+        let forged = format!("v1 {} 1000 n1 {}", h.split(' ').nth(1).unwrap(), other.split(' ').nth(4).unwrap());
+        assert_eq!(verify_sig(&forged, "POST", ASK_PATH, b"{}", 1000), Err(SigError::Mismatch));
+    }
+
+    /// The canonical string is the one api.meshkore.com signs and checks.
+    #[test]
+    fn canonical_string_matches_the_network() {
+        assert_eq!(
+            canonical("POST", "/v1/ask", b"", 7, "x"),
+            "MK1\nPOST\n/v1/ask\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n7\nx"
+        );
+    }
+
+    #[test]
+    fn a_nonce_is_good_once_per_key() {
+        let n = Nonces::default();
+        assert!(n.remember("a", "1", 10));
+        assert!(!n.remember("a", "1", 11), "replay");
+        assert!(n.remember("b", "1", 11), "another key, same nonce");
+        // Full of live entries: refuse. Once they expire: room again.
+        for i in 0..MAX_NONCES {
+            n.0.lock().unwrap().insert(format!("x:{i}"), 1000);
+        }
+        assert!(!n.remember("c", "1", 20));
+        assert!(n.remember("c", "1", 1001));
+    }
+
+    /// Free credits are bounded per address and per day. Negative control:
+    /// the third key from one address gets none, and the day turning opens
+    /// the gate again.
+    #[test]
+    fn free_credits_are_limited_per_address_and_day() {
+        let g = GrantGate::default();
+        let ip: Option<IpAddr> = Some("203.0.113.7".parse().unwrap());
+        let day = 86_400;
+        for _ in 0..GRANTS_PER_IP_DAY {
+            assert!(g.admit(ip, day));
+        }
+        assert!(!g.admit(ip, day + 5), "this address had its share today");
+        assert!(g.admit(Some("203.0.113.8".parse().unwrap()), day + 5), "another address still may");
+        assert!(g.admit(ip, 2 * day), "next day");
+        // The whole network's daily share.
+        let g = GrantGate::default();
+        for i in 0..GRANTS_PER_DAY {
+            assert!(g.admit(Some(IpAddr::from([10, 0, (i >> 8) as u8, i as u8])), day));
+        }
+        assert!(!g.admit(Some("198.51.100.1".parse().unwrap()), day));
+    }
+
+    fn app() -> AppState {
+        let hub = std::sync::Arc::new(crate::hub::PoolHub::new(hyverk_pool::catalog::Catalog::builtin(), crate::hub::PoolConfig::default()));
+        let relay = hub.relay.clone();
+        let (_tx, feed) = tokio::sync::watch::channel::<std::sync::Arc<str>>("{}".into());
+        AppState { hub, relay, feed }
+    }
+
+    fn signed(key: &NodeKey, body: &[u8], nonce: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(SIG_HEADER, header(key, "POST", ASK_PATH, body, crate::hub::unix_now(), nonce).parse().unwrap());
+        h
+    }
+
+    fn refusal(r: Result<(String, KeyPlan), Response>) -> (StatusCode, String) {
+        let r = r.expect_err("refused");
+        (r.status(), r.extensions().get::<crate::front::ErrorKind>().map(|k| k.0.clone()).unwrap_or_default())
+    }
+
+    /// The loop a new caller goes through: unsigned is refused, the first
+    /// signed request opens an account with free credits, a replay is
+    /// refused, and with the credits spent the answer is 402. Negative
+    /// control: the third new key from the same address gets no credits.
+    #[test]
+    fn a_new_signed_caller_gets_free_credits_once_and_then_pays() {
+        let s = app();
+        let ip: Option<IpAddr> = Some("192.0.2.41".parse().unwrap());
+        assert_eq!(refusal(caller(&s, &HeaderMap::new(), ip, ASK_PATH, b"{}")).0, StatusCode::UNAUTHORIZED);
+
+        let key = NodeKey::generate();
+        let (holder, plan) = caller(&s, &signed(&key, b"{}", "a"), ip, ASK_PATH, b"{}").expect("admitted");
+        assert_eq!(holder, account_holder(&key.node_id()));
+        assert_eq!(plan, KeyPlan::credits());
+        assert_eq!(s.hub.ledger.balance(&key.node_id()).balance, FREE_CREDITS as i64);
+
+        assert_eq!(refusal(caller(&s, &signed(&key, b"{}", "a"), ip, ASK_PATH, b"{}")), (StatusCode::UNAUTHORIZED, "invalid_signature".into()));
+        // A signature for another body does not pass for this one.
+        assert_eq!(refusal(caller(&s, &signed(&key, b"{}", "b"), ip, ASK_PATH, b"{\"x\":1}")).0, StatusCode::UNAUTHORIZED);
+
+        s.hub.ledger.spend(&holder, FREE_CREDITS, 0, crate::hub::unix_now());
+        assert_eq!(refusal(caller(&s, &signed(&key, b"{}", "c"), ip, ASK_PATH, b"{}")), (StatusCode::PAYMENT_REQUIRED, "insufficient_credits".into()));
+        // No second grant for the same key, ever.
+        assert_eq!(s.hub.ledger.balance(&key.node_id()).granted, FREE_CREDITS);
+
+        // Same address: one more new key is welcome, the one after is not.
+        assert!(caller(&s, &signed(&NodeKey::generate(), b"{}", "a"), ip, ASK_PATH, b"{}").is_ok());
+        let late = NodeKey::generate();
+        assert_eq!(refusal(caller(&s, &signed(&late, b"{}", "a"), ip, ASK_PATH, b"{}")), (StatusCode::TOO_MANY_REQUESTS, "free_credits_limited".into()));
+        assert!(!s.hub.ledger.has_account(&late.node_id()), "a refused key leaves nothing in the ledger");
+        // But a key whose node earned credits by lending pays with them.
+        s.hub.ledger.credit(&[(late.node_id(), 1)], 500);
+        assert!(caller(&s, &signed(&late, b"{}", "b"), ip, ASK_PATH, b"{}").is_ok());
+    }
+
+    /// §26: every skill in the card is served at /v1/<id>, and the card's
+    /// availability is the pool's state, not a constant.
+    #[test]
+    fn card_advertises_what_is_served_and_the_real_state() {
+        let up = public_card("https://x.test", true, Some(("m1", "Model One")));
+        let ids: Vec<&str> = up["skills"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [SKILL_ASK, SKILL_CHAT]);
+        assert_eq!(format!("/v1/{}", ids[0]), ASK_PATH);
+        assert_eq!(format!("/v1/{}", ids[1]), CHAT_PATH);
+        assert_eq!(up["url"], "https://x.test");
+        assert_eq!(up["availability"]["now"], true);
+        assert_eq!(up["model"]["id"], "m1");
+        assert_eq!(up["pricing"]["currency"], "credits");
+        let down = public_card("https://x.test", false, None);
+        assert_eq!(down["availability"]["now"], false);
+        assert!(down.get("model").is_none(), "no model named while none serves");
+        assert_eq!(discovery_card("https://x.test", false)["availability"]["now"], false);
+        assert_eq!(discovery_card("https://x.test", true)["endpoint"], "https://x.test");
+    }
+
+    #[test]
+    fn ask_becomes_a_chat_request_and_back() {
+        let chat = ask_to_chat(&json!({ "prompt": " hi ", "system": "be brief", "max_tokens": 50 })).unwrap();
+        assert_eq!(chat["messages"], json!([{ "role": "system", "content": "be brief" }, { "role": "user", "content": "hi" }]));
+        assert_eq!(chat["max_tokens"], 50);
+        assert_eq!(chat["stream"], false);
+        assert_eq!(chat["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(ask_to_chat(&json!({ "prompt": "x", "thinking": true })).unwrap()["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(ask_to_chat(&json!({ "prompt": "  " })).is_err());
+        assert!(ask_to_chat(&json!({})).is_err(), "an empty body is a 400, not a 404: the route exists");
+        assert!(ask_to_chat(&json!([1])).is_err());
+
+        let answer = json!({ "model": "m1", "choices": [{ "message": { "content": "hello" } }], "usage": { "prompt_tokens": 3, "completion_tokens": 1 } });
+        let b = Balance { granted: 10, earned: 0, spent: 4, balance: 6 };
+        let out = chat_to_ask(&answer, Some(&b)).unwrap();
+        assert_eq!(out, json!({ "output": "hello", "model": "m1", "usage": { "prompt_tokens": 3, "completion_tokens": 1 }, "credits": { "balance": 6 } }));
+        // Every path the card promises in `returns` is in the reply.
+        let card = public_card("u", true, None);
+        for path in card["skills"][0]["returns"].as_array().unwrap() {
+            let pointer = format!("/{}", path.as_str().unwrap().replace('.', "/"));
+            assert!(out.pointer(&pointer).is_some_and(|v| !v.is_null()), "{pointer} missing");
+        }
+        assert!(chat_to_ask(&json!({ "choices": [] }), None).is_none());
+    }
+}
