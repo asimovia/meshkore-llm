@@ -96,9 +96,8 @@ fn remote_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(super::REMOTE_SLOTS)
-            // No total timeout: a reasoning answer can stream for many minutes.
-            // Stalls are caught by the read timeout instead.
-            .read_timeout(Duration::from_secs(300))
+            // No timeout here: `head::send_bounded` bounds each kind of
+            // request (audit INT-1).
             .build()
             .expect("remote http client")
     })
@@ -135,8 +134,9 @@ async fn proxy(State(rt): State<Arc<Runtime>>, uri: Uri, headers: HeaderMap, bod
         if let Some(a) = &accept {
             req = req.header(header::ACCEPT, a);
         }
-        match req.send().await {
-            Ok(resp) => return head::stream_back(resp, permit),
+        let stream = head::wants_stream(&body);
+        match head::send_bounded(req, stream, head::STREAM_STALL).await.map_err(|e| e.message) {
+            Ok(resp) => return head::stream_back(resp, permit, stream.then_some(head::STREAM_STALL)),
             // The hub refuses a link by closing it, and a new generation
             // closes the old ones, so a dropped connection means "look again".
             Err(e) if attempt == 0 => {

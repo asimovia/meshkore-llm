@@ -48,6 +48,17 @@ const ATTEMPTS: usize = 3;
 /// starts only when it is complete).
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// A head's gate sets this on the one failure worth another cluster: its
+/// engine could not be reached at all (the node's `head::RETRY_HEADER`).
+pub const RETRY_HEADER: &str = "x-hyverk-retry";
+
+/// Whether an answer from a head means "try another cluster". A 5xx with a
+/// body is the answer (a template error, a timeout after minutes of work):
+/// sending it three more times burns the pool and hides the error from the
+/// client (audit INT-1). Only an engine that never ran the request retries.
+pub fn retry_elsewhere(status: StatusCode, headers: &HeaderMap) -> bool {
+    status.is_server_error() && headers.contains_key(RETRY_HEADER)
+}
 
 static KEYS: LazyLock<Vec<(String, [u8; 32])>> = LazyLock::new(|| parse_keys(include_str!("../api-keys.txt")));
 
@@ -234,8 +245,8 @@ async fn forward(s: &AppState, slot: FrontSlot, body: Bytes) -> Result<Response,
         .map_err(|_| "the head took too long to answer".to_string())?
         .map_err(|e| e.to_string())?;
     let status = resp.status();
-    if status.is_server_error() {
-        return Err(format!("the head answered {status}"));
+    if retry_elsewhere(status, resp.headers()) {
+        return Err(format!("the head answered {status}: its engine is unreachable"));
     }
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let sse = content_type.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
@@ -321,6 +332,18 @@ mod tests {
         assert_eq!(authorise(&k, &bearer("secret-1")), None, "scheme required");
         assert_eq!(authorise(&k, &bearer("Bearer ")), None);
         assert_eq!(authorise(&k, &HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn only_a_marked_5xx_goes_to_another_cluster() {
+        let mut marked = HeaderMap::new();
+        marked.insert(RETRY_HEADER, HeaderValue::from_static("1"));
+        assert!(retry_elsewhere(StatusCode::BAD_GATEWAY, &marked));
+        // Negative controls: the head's own 5xx is the answer, and the mark
+        // means nothing on a success.
+        assert!(!retry_elsewhere(StatusCode::BAD_GATEWAY, &HeaderMap::new()));
+        assert!(!retry_elsewhere(StatusCode::INTERNAL_SERVER_ERROR, &HeaderMap::new()));
+        assert!(!retry_elsewhere(StatusCode::OK, &marked));
     }
 
     #[test]
