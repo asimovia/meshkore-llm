@@ -377,6 +377,12 @@ struct Inner {
     first_generation: u64,
     /// Clusters from an earlier hub whose members are reporting back.
     adopting: HashMap<u64, Adoption>,
+    /// The hub is stopping (set by [`PoolHub::begin_drain`]): placement is
+    /// frozen and no node is told to stop its engine. Sessions close one by
+    /// one as the hub goes; replanning on each close released live
+    /// clusters to members still connected, and the next hub found nothing
+    /// to adopt (seen on the v66 to v67 deploy).
+    frozen: bool,
     /// Each node's RPC link as its last head measured it (ESC-2).
     links: HashMap<String, (Instant, placement::LinkQuality)>,
     /// Requests waiting at the front door, and since when it has not been
@@ -628,6 +634,7 @@ impl PoolHub {
                 next_generation: first_generation(unix_now()),
                 first_generation: first_generation(unix_now()),
                 adopting: HashMap::new(),
+                frozen: false,
                 links: HashMap::new(),
                 queued: 0,
                 queued_since: None,
@@ -962,6 +969,9 @@ impl PoolHub {
     pub fn tick(&self) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
+        if inner.frozen {
+            return;
+        }
         let gone: Vec<String> = inner
             .nodes
             .iter()
@@ -1131,8 +1141,14 @@ impl PoolHub {
 
     /// The hub is about to stop: the front door refuses new requests and
     /// finishes the ones it holds (audit INT-2).
+    ///
+    /// From here on the pool's layout is frozen: no replan, no release, no
+    /// new assignment. Whatever runs keeps running for the next hub to
+    /// adopt (INT-2 phase 3); requests already accepted finish on it.
     pub fn begin_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
+        self.inner.lock().unwrap().frozen = true;
+        info!("Hub stopping: placement frozen, engines left running for the next hub");
     }
 
     pub fn is_draining(&self) -> bool {
@@ -1593,6 +1609,9 @@ impl PoolHub {
             return;
         }
         if generation >= inner.first_generation {
+            if inner.frozen {
+                return;
+            }
             if let Some(n) = inner.nodes.get(node_id) {
                 let _ = n.tx.send(ToNode::Release { generation });
             }
@@ -1682,6 +1701,9 @@ impl PoolHub {
     }
 
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
+        if inner.frozen {
+            return;
+        }
         self.replans.fetch_add(1, Ordering::Relaxed);
         let eligible: Vec<&NodeEntry> = inner
             .nodes
@@ -1969,6 +1991,9 @@ fn candidate_fingerprint(candidates: &[Candidate]) -> u64 {
 /// Give up on adopting `generation`: every member that reported it stops
 /// its engine, and placement may use them again.
 fn abandon_adoption(inner: &mut Inner, generation: u64) {
+    if inner.frozen {
+        return;
+    }
     let Some(a) = inner.adopting.remove(&generation) else { return };
     for id in a.reports.keys() {
         if let Some(n) = inner.nodes.get(id) {
@@ -2029,6 +2054,11 @@ fn adoptable(a: &Adoption, catalog: &Catalog) -> Option<Result<hyverk_pool::plac
 
 fn release(inner: &mut Inner, g: Generation) {
     inner.traffic.last.remove(&g.id);
+    if inner.frozen {
+        // A stopping hub tells no one to stop: the next hub adopts or
+        // releases what still runs.
+        return;
+    }
     for m in &g.plan.members {
         if let Some(n) = inner.nodes.get(&m.node_id) {
             let _ = n.tx.send(ToNode::Release { generation: g.id });
@@ -3980,5 +4010,68 @@ mod tests {
         }
         assert_eq!(heads.len(), 6, "three trusted copies, two slots each");
         assert!(heads.iter().all(|h| trusted.contains(h)));
+    }
+
+    /// The v66 to v67 deploy, as it happened: head on this Mac, worker on
+    /// the PC, the work Mac (0.1.19, reports no `running`) in reserve. The
+    /// old hub drains; its sessions close one by one, the worker's first
+    /// (with no grace, or after the grace runs out during a long drain).
+    /// The old hub must not release the cluster to the head that is still
+    /// connected; the new hub then adopts it as it runs, and the work Mac
+    /// that came in between the two reports stays out of it.
+    ///
+    /// Negative control: the same closes on a hub that is not stopping
+    /// release the cluster, which is what stopped the head's engine.
+    #[test]
+    fn a_stopping_hub_leaves_the_cluster_for_the_next_one() {
+        for (case, stopping) in [("no_grace", true), ("grace_out", true), ("no_grace", false), ("grace_out", false)] {
+            let grace = if case == "no_grace" { Duration::ZERO } else { Duration::from_secs(30) };
+            let old = hub_with(PoolConfig { reconnect_grace: grace, ..pair_cfg() });
+            let mut x = join(&old, "x", 23);
+            let mut y = join(&old, "y", 23);
+            let gen = old.status().generation.unwrap();
+            let (xm, ym) = (x.drain(), y.drain());
+            let (mut head, mut pc, wa) = match in_gen(&xm, gen) {
+                Some(a) => (y, x, a.clone()),
+                None => (x, y, in_gen(&ym, gen).unwrap().clone()),
+            };
+            old.on_message(&pc.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+            let ha = in_gen(&head.drain(), gen).unwrap().clone();
+            old.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+            let mut work = join(&old, "work", 23);
+            assert!(old.is_serving());
+            (head.drain(), pc.drain(), work.drain());
+
+            if stopping {
+                old.begin_drain();
+            }
+            old.disconnect_as(&pc.id(), pc.session, Departure::Closed);
+            if case == "grace_out" {
+                old.inner.lock().unwrap().nodes.get_mut(&pc.id()).unwrap().away_since = Some(Instant::now() - Duration::from_secs(31));
+                old.tick();
+            }
+            old.disconnect_as(&work.id(), work.session, Departure::Closed);
+            let told = head.drain();
+            if !stopping {
+                assert!(released(&told, gen), "{case}: control: a hub that stays replans and releases the head");
+                continue;
+            }
+            assert!(!released(&told, gen) && told.is_empty(), "{case}: the stopping hub tells the head nothing: {told:?}");
+            old.disconnect_as(&head.id(), head.session, Departure::Closed);
+
+            // The new hub: the PC at 12:02:06, the work Mac at :08, this Mac at :09.
+            let new = restarted_hub(pair_cfg(), gen);
+            let mut pc2 = rejoin(&new, pc.key, "pc", Some(wa.clone()));
+            let mut work2 = rejoin(&new, work.key, "work", None);
+            assert!(!new.has_clusters(), "{case}: nothing forms while the head has not reported");
+            assert!(assignment(&work2.drain()).is_none(), "{case}: the work Mac is not placed alone");
+            let mut head2 = rejoin(&new, head.key, "head", Some(ha.clone()));
+            assert!(new.is_serving(), "{case}: adopted, serving without a reload");
+            assert_eq!(new.status().generation, Some(gen), "{case}");
+            assert_eq!(assignment(&head2.drain()), Some(&ha), "{case}: the head keeps its engine");
+            let pm = pc2.drain();
+            assert!(!released(&pm, gen) && assignment(&pm).is_none_or(|a| *a == wa), "{case}");
+            assert!(work2.drain().iter().all(|m| !matches!(m, ToNode::Assign(a) if a.generation == gen)), "{case}");
+        }
     }
 }
