@@ -26,7 +26,7 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
-const API: &str = "http://127.0.0.1:17080";
+pub const API: &str = "http://127.0.0.1:17080";
 const DEFAULT_HUB: &str = "https://llm.meshkore.com";
 const SHARES: [u8; 4] = [25, 50, 75, 90];
 const POLL: Duration = Duration::from_secs(3);
@@ -202,7 +202,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             }
             "updates" => {
                 // Installs and restarts when a newer signed build exists.
-                if let Err(e) = update::check_and_install(&app).await {
+                if let Err(e) = update::check_and_install(&app, false).await {
                     eprintln!("Update check failed: {e}");
                 }
             }

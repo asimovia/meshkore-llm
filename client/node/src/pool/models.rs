@@ -234,6 +234,48 @@ impl ModelStore {
         (missing, check_space(&self.model_dir(model).join("x"), missing).is_ok())
     }
 
+    /// Make room for `model` when the disk is short (POOL43): first link
+    /// the parts another model shares with it, then, if removing the other
+    /// models frees enough, remove them before the download instead of
+    /// after it. Never removes anything when that would still not be
+    /// enough: a worker then keeps its model and takes its share over the
+    /// link, and a head reports the shortage. `true`: the model fits now.
+    pub fn make_room(&self, model: &ModelSpec) -> bool {
+        if self.room_for(model).1 {
+            return true;
+        }
+        let free = disk_space(&self.dir).map_or(0, |(available, _)| available);
+        self.make_room_with(model, free)
+    }
+
+    /// [`Self::make_room`] against `free` bytes on the disk.
+    fn make_room_with(&self, model: &ModelSpec, free: u64) -> bool {
+        for f in &model.files {
+            if self.locate(model, f).is_none() {
+                self.link_shared(model, f);
+            }
+        }
+        let missing: u64 = model.files.iter().filter(|f| self.locate(model, f).is_none()).map(|f| f.bytes).sum();
+        let need = missing + SPACE_MARGIN + missing / 50;
+        if missing == 0 || free >= need {
+            return true;
+        }
+        let others: u64 = stored_models(&self.dir).iter().filter(|m| m.id != model.id).map(|m| m.bytes).sum();
+        if free + others < need {
+            warn!(
+                model = %model.id,
+                need_gib = need / GIB,
+                free_gib = free / GIB,
+                others_gib = others / GIB,
+                "Not enough disk for the model even without the old ones; keeping them"
+            );
+            return false;
+        }
+        info!(model = %model.id, freed_gib = others / GIB, "Disk short: removing the old models before the download");
+        self.prune(&model.id);
+        true
+    }
+
     fn locate(&self, model: &ModelSpec, file: &ModelFile) -> Option<PathBuf> {
         let single = model.files.len() == 1;
         let mut candidates = Vec::with_capacity(3);
@@ -1061,6 +1103,27 @@ mod tests {
         huge.id = "huge".into();
         huge.files[0].bytes = 1 << 60;
         assert_eq!(store.room_for(&huge), (1 << 60, false));
+    }
+
+    /// POOL43: with too little disk for the new model, the old ones go
+    /// before the download when that makes it fit, and stay when it would
+    /// not (negative control).
+    #[test]
+    fn make_room_removes_old_models_only_when_that_is_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("old")).unwrap();
+        std::fs::write(dir.path().join("old/m.gguf"), vec![0u8; 4096]).unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let mut new = spec(b"x", vec![]);
+        new.id = "new".into();
+        new.files[0].bytes = 1000;
+        let need = 1000 + SPACE_MARGIN + 1000 / 50;
+
+        assert!(!store.make_room_with(&new, need - 4097), "the old model would not free enough");
+        assert!(dir.path().join("old/m.gguf").is_file(), "so it stays");
+        assert!(store.make_room_with(&new, need - 4000));
+        assert!(!dir.path().join("old").exists(), "it frees enough: it goes before the download");
+        assert!(store.make_room_with(&new, need), "room already: nothing to do");
     }
 
     #[tokio::test]

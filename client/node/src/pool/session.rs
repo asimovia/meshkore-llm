@@ -251,6 +251,8 @@ impl Session {
         // Messages other parts of the node send the hub (update leases).
         let (hub_tx, mut hub_rx) = unbounded_channel::<ToCoordinator>();
         *self.rt.updates.to_hub.lock().unwrap() = Some(hub_tx);
+        // The monitor shows when this node last checked for an update.
+        self.rt.updates.tell_hub();
 
         let result = loop {
             tokio::select! {
@@ -563,7 +565,8 @@ impl Session {
                 // cannot hold the model (the PC on 2026-11-25: 13 GB free
                 // for an 84 GB model) takes its share over the link instead
                 // of failing the copy, and keeps the model it has.
-                let (missing, room) = self.store.room_for(&a.model);
+                let room = self.direct || self.store.make_room(&a.model);
+                let missing = self.store.room_for(&a.model).0;
                 if !self.direct && !room {
                     warn!(
                         model = %a.model.id,
@@ -642,6 +645,8 @@ impl Session {
                 if head_share > budget {
                     return Err(format!("head share {head_share} B exceeds local budget {budget} B"));
                 }
+                // Disk short: the old models go first when that is enough.
+                self.store.make_room(&a.model);
                 let model_path = tokio::select! {
                     _ = cancel.cancelled() => return Ok(None),
                     r = self.store.ensure(&a.model, |done, total| {

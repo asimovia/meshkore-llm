@@ -273,3 +273,16 @@ test("quantization notes, published quality, contribution, deltas", () => {
   ];
   assert.deepStrictEqual(sortNodes(nodes, "contrib", -1, []).map((n) => n.id), ["b", "a"], "a leaderboard by contribution");
 });
+
+test("update line: how a node keeps current and when it last checked", () => {
+  const { updateLine } = require("../app.js");
+  assert.equal(updateLine({ version: "0.1.23" }), null, "nodes before 0.1.24 report nothing");
+  assert.equal(
+    updateLine({ update: { mode: "app", checked_secs_ago: 240, state: "up_to_date" } }),
+    "self-updates (app) · checked 4 min ago · up to date",
+  );
+  assert.equal(
+    updateLine({ update: { mode: "source", checked_secs_ago: 7200, state: "" } }),
+    "source build, updated by hand · checked 2 h ago",
+  );
+});

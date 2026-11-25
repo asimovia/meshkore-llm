@@ -220,6 +220,19 @@ function updatePending(node, newest) {
   return !!newest && !!versionParts(node.version) && compareVersions(node.version, newest) < 0;
 }
 
+/** How a node keeps itself current (POOL43), for its tooltip:
+ *  "self-updates (app) · checked 4 min ago · up to date". Null from nodes
+ *  that do not report it (before 0.1.24). */
+function updateLine(node) {
+  const u = node && node.update;
+  if (!u) return null;
+  const how = { app: "self-updates (app)", headless: "self-updates (headless)", source: "source build, updated by hand" }[u.mode] || u.mode;
+  const secs = Math.max(0, u.checked_secs_ago | 0);
+  const ago = secs < 90 ? "just now" : secs < 5400 ? `${Math.round(secs / 60)} min ago` : `${Math.round(secs / 3600)} h ago`;
+  const state = (u.state || "").replace(/_/g, " ");
+  return `${how} · checked ${ago}${state ? " · " + state : ""}`;
+}
+
 /** Requests of a history bucket by type, front door plans plus the
  *  members' own endpoints (what the heads finished beyond the front door). */
 function requestTypes(b) {
@@ -920,7 +933,8 @@ function boot() {
         chip.title = `Runs ${shortVersion(n.version)}; the network runs ${shortVersion(newest)}`;
         id.append(chip);
       }
-      id.title = `version ${shortVersion(n.version) || "unknown"}`;
+      const upd = updateLine(n);
+      id.title = `version ${shortVersion(n.version) || "unknown"}` + (upd ? `\n${upd}` : "");
       const icons = el("span", "icons");
       icons.append(icon(n.accelerator, HW_TEXT[n.accelerator] || n.accelerator || "unknown hardware"), icon(n.os, OS_TEXT[n.os] || n.os || "unknown system"));
       const mem = el("span", "membar");
@@ -1241,7 +1255,7 @@ function boot() {
 
 if (typeof module === "object" && module.exports) {
   module.exports = {
-    mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, SETTLE_SECS,
+    mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
     heroSentence, quantNote, qualityFor, contribution, windowDelta,
   };
