@@ -248,6 +248,9 @@ impl Session {
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
         let mut heard = tokio::time::Instant::now();
+        // Messages other parts of the node send the hub (update leases).
+        let (hub_tx, mut hub_rx) = unbounded_channel::<ToCoordinator>();
+        *self.rt.updates.to_hub.lock().unwrap() = Some(hub_tx);
 
         let result = loop {
             tokio::select! {
@@ -295,6 +298,11 @@ impl Session {
                         ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
                     };
                     if let Err(e) = send(&mut sink, &msg).await {
+                        break Err(e);
+                    }
+                }
+                Some(m) = hub_rx.recv() => {
+                    if let Err(e) = send(&mut sink, &m).await {
                         break Err(e);
                     }
                 }
@@ -354,6 +362,7 @@ impl Session {
                         ToNode::Link(offer) => {
                             tokio::spawn(self.clone().on_link(offer));
                         }
+                        ToNode::UpdateLease { granted, .. } => self.rt.updates.on_lease(granted),
                         ToNode::Reject { reason } => break Err(format!("rejected: {reason}")),
                         ToNode::Challenge { .. } | ToNode::Welcome { .. } => {}
                     }
@@ -361,6 +370,7 @@ impl Session {
             }
         };
 
+        *self.rt.updates.to_hub.lock().unwrap() = None;
         let kept = match running.take() {
             // The session dropped but the node keeps running: hold the engine
             // for the hub to hand it back, and stop it if it does not. Also

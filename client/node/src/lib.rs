@@ -1,9 +1,7 @@
-/// Version of this build: the desktop app's version when the packaging
-/// script sets `HYVERK_VERSION`, else the crate's own.
-pub const VERSION: &str = match option_env!("HYVERK_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
+/// Version of this build, set by `build.rs`: exactly `HYVERK_VERSION` when
+/// the packaging scripts set it, else the product version from
+/// `tauri.conf.json` plus the commit (`0.1.21+8cc553c`) for a source build.
+pub const VERSION: &str = env!("HYVERK_BUILD_VERSION");
 
 pub mod coordinator_client;
 pub mod inference_worker;
@@ -207,5 +205,22 @@ async fn connect_with_retry(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    /// A source build no longer reports the crate's `0.1.0`: it carries the
+    /// product version and, outside packaging, the commit. Fits the hub's
+    /// 32-character limit.
+    #[test]
+    fn version_is_the_product_one() {
+        let v = super::VERSION;
+        assert!(v.len() <= 32 && !v.is_empty(), "{v}");
+        let tauri = include_str!("../../tray/src-tauri/tauri.conf.json");
+        let product = tauri.split("\"version\"").nth(1).and_then(|r| r.split('"').nth(1)).unwrap();
+        assert!(v.starts_with(product), "{v} should start with {product}");
+        assert_ne!(v, env!("CARGO_PKG_VERSION"), "not the crate's own version");
+        assert!(hyverk_pool::release::parse_version(v).is_some(), "{v} still parses as X.Y.Z");
     }
 }

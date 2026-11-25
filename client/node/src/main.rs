@@ -15,6 +15,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = std::env::args().skip(1);
     let node: NodeConfig = match args.next().as_deref() {
+        Some("ctl") => return hyverk_node::pool::ctl::ctl(args.collect()).await.map_err(Into::into),
+        Some("release") => return hyverk_node::pool::ctl::release_cmd(args.collect()).map_err(Into::into),
+        Some("version" | "--version" | "-V") => {
+            println!("{}", hyverk_node::VERSION);
+            return Ok(());
+        }
         Some("pool") => {
             let parsed = cli::parse_args(args)?;
             if parsed.help {
@@ -24,7 +30,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cli::node_config(&parsed, std::env::var("HYVERK_HUB").ok(), std::env::var("HYVERK_STATE_DIR").ok())?
         }
         Some("-h" | "--help") => {
-            println!("Usage: hyverk-node [pool [options]]\n\nWithout arguments, reads HYVERK_CONFIG or ./config.toml.\n\n{}", cli::USAGE);
+            println!(
+                "Usage: hyverk-node [pool [options] | ctl COMMAND | release COMMAND | version]\n\nWithout arguments, reads HYVERK_CONFIG or ./config.toml.\n\n{}\n\n{}\n\n{}",
+                cli::USAGE,
+                hyverk_node::pool::ctl::CTL_USAGE,
+                hyverk_node::pool::ctl::RELEASE_USAGE
+            );
             return Ok(());
         }
         Some(other) => return Err(format!("unknown command {other}; try hyverk-node --help").into()),
