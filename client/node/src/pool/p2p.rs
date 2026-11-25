@@ -238,7 +238,7 @@ impl P2p {
             .map_err(|_| "direct connect timed out".to_string())?
             .map_err(|e| e.to_string())?;
         let (path, rtt) = path_of(&conn);
-        info!(peer = %addr.id.fmt_short(), path, rtt_ms = rtt.as_millis() as u64, "Direct link up");
+        info!(peer = %addr.id.fmt_short(), path, net = network_of(&conn), rtt_ms = rtt.as_millis() as u64, "Direct link up");
         self.conns.lock().unwrap().insert(addr.id, conn.clone());
         Ok(conn)
     }
@@ -307,6 +307,26 @@ impl P2p {
 }
 
 /// Label of the path a connection uses now: direct IP or iroh relay.
+/// Whether the selected direct path runs inside the local network (a
+/// private address) or across the internet (a public one, NAT hairpin
+/// included): `lan`, `internet`, or `relay`.
+pub fn network_of(conn: &Connection) -> &'static str {
+    let paths = conn.paths();
+    match paths.iter().find(|p| p.is_selected()).map(|p| p.remote_addr().clone()) {
+        Some(iroh::TransportAddr::Ip(a)) if is_lan(a.ip()) => "lan",
+        Some(iroh::TransportAddr::Ip(_)) => "internet",
+        Some(_) => "relay",
+        None => "unknown",
+    }
+}
+
+fn is_lan(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
+        std::net::IpAddr::V6(v) => (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80 || v.is_loopback(),
+    }
+}
+
 pub fn path_of(conn: &Connection) -> (&'static str, Duration) {
     let paths = conn.paths();
     match paths.iter().find(|p| p.is_selected()) {
@@ -332,7 +352,7 @@ async fn accept_loop(p2p: Arc<P2p>) {
                 return conn.close(1u32.into(), b"not your worker");
             }
             let (path, rtt) = path_of(&conn);
-            info!(generation = gate.generation, path, rtt_ms = rtt.as_millis() as u64, "Head connected directly");
+            info!(generation = gate.generation, path, net = network_of(&conn), rtt_ms = rtt.as_millis() as u64, "Head connected directly");
             p2p.accepted.lock().unwrap().push((gate.generation, gate.head, conn.clone()));
             while let Ok((send, recv)) = conn.accept_bi().await {
                 // Each stream checks the gate as it is now, not as it was
@@ -437,5 +457,16 @@ mod relay_tests {
         gave_up.record(a, false, t0);
         gave_up.record(a, true, t0);
         assert_eq!(gave_up.attempts(&a, t0), DIRECT_ATTEMPTS, "reaching it clears the memory");
+    }
+
+    #[test]
+    fn private_addresses_are_the_lan() {
+        for ip in ["192.168.1.37", "10.0.0.2", "172.20.1.1", "fd12::1", "fe80::1"] {
+            assert!(is_lan(ip.parse().unwrap()), "{ip}");
+        }
+        // Negative controls: public addresses, a NAT hairpin's included.
+        for ip in ["203.0.113.10", "66.241.124.8", "2a01:4f8::1"] {
+            assert!(!is_lan(ip.parse().unwrap()), "{ip}");
+        }
     }
 }
