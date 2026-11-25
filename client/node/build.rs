@@ -1,18 +1,48 @@
 use std::process::Command;
 
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten().map(|s| s.trim().to_string())
+}
+
+/// The product version in `client/tray/src-tauri/tauri.conf.json`: what the
+/// app and the packages ship as.
+fn product_version() -> Option<String> {
+    let text = std::fs::read_to_string("../tray/src-tauri/tauri.conf.json").ok()?;
+    let at = text.find("\"version\"")?;
+    let rest = &text[at + "\"version\"".len()..];
+    let start = rest.find('"')? + 1;
+    let end = start + rest[start..].find('"')?;
+    Some(rest[start..end].to_string()).filter(|v| !v.is_empty() && v.len() <= 16)
+}
+
+/// What the node reports as its version (hello, `/status`, `version`):
+/// `HYVERK_VERSION` when the packaging scripts set it (exactly the shipped
+/// version); otherwise a source build reports the product version it was
+/// built from plus the commit, e.g. `0.1.21+8cc553c` (`.dirty` with local
+/// changes), so the hub shows what each machine really runs. It used to
+/// report the crate's own `0.1.0`.
+fn build_version(hash: Option<&str>, dirty: bool) -> String {
+    if let Some(v) = std::env::var("HYVERK_VERSION").ok().filter(|v| !v.is_empty()) {
+        return v;
+    }
+    let base = product_version().unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    match hash {
+        Some(h) => format!("{base}+{h}{}", if dirty { ".dirty" } else { "" }),
+        None => base,
+    }
+}
+
 fn main() {
     // Embed git short hash so the dashboard can verify every node runs the same commit.
     // Falls back to "unknown" in environments without git (CI containers, etc.).
-    let hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-
-    println!("cargo:rustc-env=GIT_HASH={hash}");
+    let hash = git(&["rev-parse", "--short=7", "HEAD"]).filter(|s| !s.is_empty());
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    println!("cargo:rustc-env=GIT_HASH={}", hash.as_deref().unwrap_or("unknown"));
+    let version: String = build_version(hash.as_deref(), dirty).chars().filter(|c| c.is_ascii_graphic()).take(32).collect();
+    println!("cargo:rustc-env=HYVERK_BUILD_VERSION={version}");
+    println!("cargo:rerun-if-env-changed=HYVERK_VERSION");
+    println!("cargo:rerun-if-changed=../tray/src-tauri/tauri.conf.json");
     // Re-run whenever HEAD changes (new commit / checkout)
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs");
