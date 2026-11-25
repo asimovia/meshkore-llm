@@ -76,6 +76,22 @@ pub struct PoolConfig {
     /// it to reconnect. Company proxies reset long sockets every few
     /// minutes; the member's engine keeps running meanwhile.
     pub reconnect_grace: Duration,
+    /// Node ids the operator trusts (SEC-1, audit 2026-11-25). Only copies
+    /// made entirely of them take front-door traffic, and placement never
+    /// mixes them with other nodes. `None` trusts every node (tests, a
+    /// fully open pool).
+    pub trusted: Option<std::collections::HashSet<String>>,
+}
+
+/// `trusted-nodes.txt`: `<label> <node id hex>` per line.
+pub fn parse_trusted(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|id| id.to_ascii_lowercase())
+        .collect()
 }
 
 impl Default for PoolConfig {
@@ -94,6 +110,7 @@ impl Default for PoolConfig {
             p2p_links: true,
             // Off by default (and in tests); `from_env` turns it on.
             reconnect_grace: Duration::ZERO,
+            trusted: None,
         }
     }
 }
@@ -124,6 +141,7 @@ impl PoolConfig {
             link_burst: base.link_burst,
             p2p_links: std::env::var("HYVERK_POOL_P2P").map(|v| v != "off").unwrap_or(base.p2p_links),
             reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(90)),
+            trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
         }
     }
 }
@@ -773,10 +791,20 @@ impl PoolHub {
     /// Open an API link from the hub itself to the current head, for the
     /// public try-it page. The head serves it like any member's link; the
     /// opener id is [`DEMO_OPENER`], which is never a node.
-    /// Whether any cluster answers requests now.
+    /// Whether the operator trusts this node (SEC-1).
+    pub fn is_trusted(&self, node_id: &str) -> bool {
+        self.cfg.trusted.as_ref().is_none_or(|t| t.contains(&node_id.to_ascii_lowercase()))
+    }
+
+    /// Whether any cluster takes front-door requests now: whole, serving,
+    /// and made only of trusted nodes.
     pub fn is_serving(&self) -> bool {
         let inner = self.inner.lock().unwrap();
-        inner.clusters.iter().any(|g| routable(g, &inner.nodes))
+        inner.clusters.iter().any(|g| routable(g, &inner.nodes) && self.all_trusted(g))
+    }
+
+    fn all_trusted(&self, g: &Generation) -> bool {
+        g.plan.members.iter().all(|m| self.is_trusted(&m.node_id))
     }
 
     /// Whether a cluster serves or is forming: requests already accepted
@@ -795,6 +823,7 @@ impl PoolHub {
         let g = clusters
             .iter()
             .filter(|g| routable(g, nodes))
+            .filter(|g| g.plan.members.iter().all(|m| self.is_trusted(&m.node_id)))
             .filter(|g| front_active.get(&g.id).copied().unwrap_or(0) < g.model.parallel.max(1))
             .max_by(|a, b| {
                 let free = |g: &Generation| g.model.parallel.max(1) - front_active.get(&g.id).copied().unwrap_or(0);
@@ -1102,8 +1131,23 @@ impl PoolHub {
             .collect();
 
         let upgrade_allowed = now.duration_since(inner.pool_changed_at) >= self.cfg.upgrade_after;
-        let plans: Vec<&Plan> = inner.clusters.iter().map(|g| &g.plan).collect();
-        let decision = placement::decide_clusters(&self.catalog, &candidates, &plans, upgrade_allowed, &self.cfg.policy);
+        // Trusted and other nodes are planned apart, so a copy is never
+        // mixed (SEC-1). With no trust list there is one group.
+        let trusted = |id: &str| self.is_trusted(id);
+        let mut decision = placement::ClusterDecision::default();
+        for group in [true, false] {
+            let cands: Vec<Candidate> = candidates.iter().filter(|c| trusted(&c.node_id) == group).cloned().collect();
+            let idx: Vec<usize> = (0..inner.clusters.len())
+                .filter(|&i| inner.clusters[i].plan.members.iter().all(|m| trusted(&m.node_id)) == group)
+                .collect();
+            let plans: Vec<&Plan> = idx.iter().map(|&i| &inner.clusters[i].plan).collect();
+            let d = placement::decide_clusters(&self.catalog, &cands, &plans, upgrade_allowed, &self.cfg.policy);
+            decision.keep.extend(d.keep.into_iter().map(|k| idx[k]));
+            decision.start.extend(d.start);
+            if self.cfg.trusted.is_none() {
+                break;
+            }
+        }
 
         if decision.keep.len() < inner.clusters.len() || !decision.start.is_empty() {
             let old = std::mem::take(&mut inner.clusters);
@@ -1758,6 +1802,27 @@ mod tests {
         hub.is_serving().then_some(gen)
     }
 
+    /// Every forming copy to serving: workers ready, then each head once
+    /// it is assigned. A few rounds cover copies formed by the first ones.
+    fn bring_up_all(hub: &Arc<PoolHub>, nodes: &mut [FakeNode]) {
+        for _ in 0..4 {
+            let mut heads = Vec::new();
+            for n in nodes.iter_mut() {
+                for m in n.drain() {
+                    if let ToNode::Assign(a) = m {
+                        match a.role {
+                            Role::Worker { .. } => hub.on_message(&n.id(), ToCoordinator::Engine { generation: a.generation, state: EngineState::Ready }),
+                            Role::Head { .. } => heads.push((n.id(), a.generation)),
+                        }
+                    }
+                }
+            }
+            for (h, g) in heads {
+                hub.on_message(&h, ToCoordinator::Engine { generation: g, state: EngineState::Ready });
+            }
+        }
+    }
+
     /// POOL30, the operator's churn rules with three machines (two hold a
     /// copy): one down keeps serving on the other two, two down stands by
     /// (no queue, 503), all back serves again; no step needs a human.
@@ -1811,6 +1876,58 @@ mod tests {
         hub.admit("nonce-2", hello(&worker.key, "nonce-2", "w", 23), None, tx).unwrap();
         assert!(hub.is_serving(), "back: routable again");
         drop(head);
+    }
+
+    /// SEC-1 (audit 2026-11-25): a stranger with a fresh key and an invented
+    /// budget forms its own copy at most; it never joins a trusted copy and
+    /// never receives front-door requests. Negative control: with no trust
+    /// list (open pool), the stranger's copy does take them.
+    #[test]
+    fn strangers_never_head_front_door_traffic() {
+        for (trust_list, stranger_gets_traffic) in [(true, false), (false, true)] {
+            let a = NodeKey::generate();
+            let b = NodeKey::generate();
+            let trusted = trust_list.then(|| [a.node_id(), b.node_id()].into_iter().collect());
+            let hub = hub_with(PoolConfig {
+                upgrade_after: Duration::ZERO,
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+                trusted,
+                ..PoolConfig::default()
+            });
+            let admit = |key: &NodeKey, name: &str, gib: u64, cached: bool| {
+                let (tx, rx) = unbounded_channel();
+                let mut h = hello(key, "nonce-1", name, gib);
+                if cached {
+                    h.cached_models = vec!["mid".into()];
+                }
+                let session = hub.admit("nonce-1", h, None, tx).unwrap();
+                FakeNode { key: NodeKey::from_secret(&key.secret_bytes()).unwrap(), rx, session }
+            };
+            let mut nodes = vec![admit(&a, "a", 23, false), admit(&b, "b", 23, false)];
+            bring_up(&hub, &mut nodes).expect("honest copy serves");
+            // A stranger and its friend, claiming a huge budget and the model on disk.
+            let s1 = NodeKey::generate();
+            let s2 = NodeKey::generate();
+            nodes.push(admit(&s1, "s1", 1000, true));
+            nodes.push(admit(&s2, "s2", 23, false));
+            bring_up_all(&hub, &mut nodes);
+            let inner = hub.inner.lock().unwrap();
+            let mixed = inner.clusters.iter().any(|g| {
+                let t = g.plan.members.iter().filter(|m| m.node_id == a.node_id() || m.node_id == b.node_id()).count();
+                t > 0 && t < g.plan.members.len()
+            });
+            drop(inner);
+            if trust_list {
+                assert!(!mixed, "a trusted copy never takes a stranger");
+            }
+            let mut heads = Vec::new();
+            while let Some(slot) = hub.reserve_front_slot() {
+                heads.push(slot.head.clone());
+                std::mem::forget(slot);
+            }
+            let stranger_head = heads.iter().any(|h| *h == s1.node_id() || *h == s2.node_id());
+            assert_eq!(stranger_head, stranger_gets_traffic, "trust list: {trust_list}");
+        }
     }
 
     /// POOL29: a cluster takes as many front-door requests as its engine has
