@@ -12,6 +12,7 @@
 #   APPLE_ID, APPLE_PASSWORD (app-specific), APPLE_TEAM_ID   for notarization,
 #   or APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_PATH (Tauri, the .app)
 #   plus NOTARY_PROFILE (a `notarytool store-credentials` profile, the .dmg)
+#   TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) also writes dist/updates/ (POOL32)
 #
 # Tauri signs the app and the node sidecar and notarizes the bundle when
 # those are set; this script signs the bundled llama.cpp engines first,
@@ -159,6 +160,33 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --verify --deep --strict "$APP" && echo "app signature ok"
   spctl --assess --type execute -vv "$APP" 2>&1 | head -2 || true
   spctl --assess --type open --context context:primary-signature -vv "$DMG" 2>&1 | head -2 || true
+fi
+
+# Self-update (POOL32): Tauri signs the app archive with our updater key
+# when TAURI_SIGNING_PRIVATE_KEY is set; publish the archive and a manifest
+# under data.meshkore.com/downloads/updates/.
+TARBALL="$TRAY_TARGET/$TRIPLE/release/bundle/macos/MeshKore LLM.app.tar.gz"
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -f "$TARBALL" ] && [ -f "$TARBALL.sig" ]; then
+  echo "==> update artifacts"
+  UPD="$DIST/updates"
+  mkdir -p "$UPD"
+  NAME="meshkore-llm-${VERSION}-darwin-aarch64.app.tar.gz"
+  cp "$TARBALL" "$UPD/$NAME"
+  python3 - "$UPD" "$NAME" "$VERSION" "$TARBALL.sig" <<'PY'
+import json, sys, datetime
+upd, name, version, sig = sys.argv[1:]
+manifest = {
+    "version": version,
+    "notes": f"MeshKore LLM {version}",
+    "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "platforms": {"darwin-aarch64": {
+        "signature": open(sig).read().strip(),
+        "url": f"https://data.meshkore.com/downloads/updates/{name}",
+    }},
+}
+json.dump(manifest, open(f"{upd}/darwin-aarch64.json", "w"), indent=2)
+print(f"{upd}/darwin-aarch64.json")
+PY
 fi
 
 echo

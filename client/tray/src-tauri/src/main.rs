@@ -9,6 +9,7 @@
 
 mod status;
 mod takeover;
+mod update;
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -199,6 +200,12 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                 let auto = app.autolaunch();
                 let _ = if auto.is_enabled().unwrap_or(false) { auto.disable() } else { auto.enable() };
             }
+            "updates" => {
+                // Installs and restarts when a newer signed build exists.
+                if let Err(e) = update::check_and_install(&app).await {
+                    eprintln!("Update check failed: {e}");
+                }
+            }
             "quit" => {
                 stop_node(&app).await;
                 app.exit(0);
@@ -231,11 +238,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, login_on, None::<&str>)?;
     let dashboard = MenuItem::with_id(app, "dashboard", "Open pool dashboard", true, None::<&str>)?;
     let log = MenuItem::with_id(app, "log", "Show node log", true, None::<&str>)?;
+    let updates = MenuItem::with_id(
+        app,
+        "updates",
+        format!("Check for updates (v{})", app.package_info().version),
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit MeshKore LLM", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(
         app,
-        &[&this_machine, &pool, &sep()?, &lend, &share_menu, &pause_on_battery, &pause_on_low_power, &sep()?, &dashboard, &log, &login, &sep()?, &quit],
+        &[&this_machine, &pool, &sep()?, &lend, &share_menu, &pause_on_battery, &pause_on_low_power, &sep()?, &dashboard, &log, &login, &updates, &sep()?, &quit],
     )?;
 
     #[cfg(target_os = "macos")]
@@ -278,6 +292,7 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Node::default())
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -291,6 +306,7 @@ fn main() {
                 let _ = auto.enable();
             }
             build_tray(app.handle())?;
+            update::spawn(app.handle().clone());
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if get_status().await.is_none() {

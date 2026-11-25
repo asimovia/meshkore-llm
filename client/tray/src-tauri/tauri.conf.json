@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MeshKore LLM",
   "mainBinaryName": "hyverk",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "identifier": "com.meshkore.hyverk",
   "build": {
     "frontendDist": "../ui"
@@ -28,8 +28,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/hyverk-node"],
-    "resources": ["engines/*"],
+    "externalBin": [
+      "binaries/hyverk-node"
+    ],
+    "resources": [
+      "engines/*"
+    ],
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "entitlements.plist"
@@ -38,6 +42,15 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA5MUIwMzQ2OUZDRDFGOEEKUldTS0g4MmZSZ01iQ2NEZzUvdEN4RG9ReGtITmFPL09kODUvYkJadXhrNElNdEFmWDl4bEczaTUK",
+      "endpoints": [
+        "https://data.meshkore.com/downloads/updates/{{target}}-{{arch}}.json"
+      ]
     }
   }
 }
