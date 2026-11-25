@@ -393,6 +393,10 @@ pub const CHAT_FIELDS: &[&str] = &[
     "logprobs",
     "top_logprobs",
     "user",
+    // Only `enable_thinking` survives inside it (see `allow_chat_fields`):
+    // our agents turn Qwen's thinking off with it, and without it every
+    // answer starts with minutes of reasoning.
+    "chat_template_kwargs",
 ];
 
 /// Keep only [`CHAT_FIELDS`] of a chat request. Returns the names dropped.
@@ -400,6 +404,15 @@ pub fn allow_chat_fields(obj: &mut serde_json::Map<String, serde_json::Value>) -
     let dropped: Vec<String> = obj.keys().filter(|k| !CHAT_FIELDS.contains(&k.as_str())).cloned().collect();
     for k in &dropped {
         obj.remove(k);
+    }
+    if let Some(kw) = obj.get_mut("chat_template_kwargs") {
+        let thinking = kw.get("enable_thinking").and_then(|v| v.as_bool());
+        match thinking {
+            Some(t) => *kw = serde_json::json!({ "enable_thinking": t }),
+            None => {
+                obj.remove("chat_template_kwargs");
+            }
+        }
     }
     if let Some(n) = obj.get("top_logprobs").and_then(|v| v.as_u64()) {
         obj.insert("top_logprobs".into(), n.min(20).into());
@@ -411,6 +424,19 @@ pub fn allow_chat_fields(obj: &mut serde_json::Map<String, serde_json::Value>) -
 mod tests {
     use super::*;
     use crate::budget::Accelerator;
+
+    /// Our agents send `chat_template_kwargs.enable_thinking=false`; it must
+    /// reach the head. Negative control: any other template key is dropped.
+    #[test]
+    fn enable_thinking_passes_and_nothing_else_in_template_kwargs() {
+        let mut o = serde_json::json!({"messages": [], "chat_template_kwargs": {"enable_thinking": false, "x": 1}, "id_slot": 3});
+        let dropped = allow_chat_fields(o.as_object_mut().unwrap());
+        assert_eq!(dropped, vec!["id_slot".to_string()]);
+        assert_eq!(o["chat_template_kwargs"], serde_json::json!({"enable_thinking": false}));
+        let mut o = serde_json::json!({"chat_template_kwargs": {"x": 1}});
+        allow_chat_fields(o.as_object_mut().unwrap());
+        assert!(o.get("chat_template_kwargs").is_none());
+    }
 
     /// SEC-4: direct RPC only on private networks. Negative controls: a
     /// public address and a host name are not private.
