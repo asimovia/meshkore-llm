@@ -36,6 +36,61 @@ use tracing::{debug, info, warn};
 pub const ALPN: &[u8] = b"meshkore-llm/rpc/1";
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Tries at a direct connection before an RPC stream settles for the hub
+/// link, and the pause between them. llama.cpp opens its RPC connections
+/// once, when the model loads, and keeps them for the life of the cluster:
+/// a stream that falls back stays on the hub (two internet trips per token)
+/// until the cluster reforms. Half a minute of patience at load time is
+/// cheap against that (audit PERF-1).
+const DIRECT_ATTEMPTS: usize = 3;
+const DIRECT_PAUSE: Duration = Duration::from_secs(2);
+/// After a peer could not be reached with full patience, later streams to
+/// it try once: on a network that blocks QUIC, every connection would
+/// otherwise wait the whole time again.
+const GAVE_UP_FOR: Duration = Duration::from_secs(300);
+
+/// Run `attempt` up to `attempts` times, `pause` apart, until it succeeds.
+pub async fn with_patience<T, F, Fut>(attempts: usize, pause: Duration, mut attempt: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut last = String::from("no attempt made");
+    for i in 0..attempts.max(1) {
+        if i > 0 {
+            tokio::time::sleep(pause).await;
+        }
+        match attempt().await {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Peers a patient connect failed for, and when.
+#[derive(Default)]
+pub struct GaveUp(Mutex<HashMap<EndpointId, std::time::Instant>>);
+
+impl GaveUp {
+    /// How many tries a stream to `peer` gets now.
+    pub fn attempts(&self, peer: &EndpointId, now: std::time::Instant) -> usize {
+        match self.0.lock().unwrap().get(peer) {
+            Some(at) if now.duration_since(*at) < GAVE_UP_FOR => 1,
+            _ => DIRECT_ATTEMPTS,
+        }
+    }
+
+    pub fn record(&self, peer: EndpointId, reached: bool, now: std::time::Instant) {
+        let mut m = self.0.lock().unwrap();
+        if reached {
+            m.remove(&peer);
+        } else {
+            m.insert(peer, now);
+        }
+    }
+}
+
 /// Longest address string accepted from the hub.
 pub const MAX_ADDR_LEN: usize = 2048;
 
@@ -53,6 +108,7 @@ pub struct P2p {
     pub endpoint: Endpoint,
     gate: Mutex<Option<WorkerGate>>,
     conns: Mutex<HashMap<EndpointId, Connection>>,
+    gave_up: GaveUp,
 }
 
 /// The node's iroh key, created once next to the identity key.
@@ -120,7 +176,7 @@ impl P2p {
         // The relay makes the address reachable behind NAT; without it the
         // address still carries the local candidates.
         let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
-        let p2p = Arc::new(Self { endpoint, gate: Mutex::new(None), conns: Mutex::new(HashMap::new()) });
+        let p2p = Arc::new(Self { endpoint, gate: Mutex::new(None), conns: Mutex::new(HashMap::new()), gave_up: GaveUp::default() });
         tokio::spawn(accept_loop(p2p.clone()));
         info!(id = %p2p.endpoint.id().fmt_short(), "Direct links ready");
         Some(p2p)
@@ -161,10 +217,15 @@ impl P2p {
         addr: &EndpointAddr,
         meter: Option<Arc<super::link::LinkMeter>>,
     ) -> Result<(), TcpStream> {
-        let conn = match self.connection(addr).await {
-            Ok(c) => c,
+        let attempts = self.gave_up.attempts(&addr.id, std::time::Instant::now());
+        let conn = match with_patience(attempts, DIRECT_PAUSE, || self.connection(addr)).await {
+            Ok(c) => {
+                self.gave_up.record(addr.id, true, std::time::Instant::now());
+                c
+            }
             Err(e) => {
-                debug!(error = %e, "No direct path; using the hub link");
+                self.gave_up.record(addr.id, false, std::time::Instant::now());
+                warn!(peer = %addr.id.fmt_short(), attempts, error = %e, "No direct path to this worker; its RPC stream goes through the hub for the life of the cluster");
                 return Err(tcp);
             }
         };
@@ -289,5 +350,38 @@ mod relay_tests {
         // neither case falls back to the default (number 0) relays.
         assert!(matches!(relay_mode("http://127.0.0.1:8090"), iroh::RelayMode::Disabled));
         assert!(!matches!(relay_mode("https://llm.meshkore.com"), iroh::RelayMode::Default));
+    }
+
+    /// Audit PERF-1: a direct path that is not up at the first try is
+    /// tried again before the stream settles for the hub. Negative control:
+    /// with one try the same peer falls back.
+    #[tokio::test]
+    async fn a_direct_path_that_comes_up_late_is_still_used() {
+        let late = |fails: usize| {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            move || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { if n < fails { Err(format!("try {n} timed out")) } else { Ok(n) } }
+            }
+        };
+        let pause = Duration::from_millis(5);
+        assert_eq!(with_patience(DIRECT_ATTEMPTS, pause, late(2)).await, Ok(2));
+        assert_eq!(with_patience(1, pause, late(2)).await, Err("try 0 timed out".into()));
+        assert_eq!(with_patience(DIRECT_ATTEMPTS, pause, late(9)).await, Err("try 2 timed out".into()));
+    }
+
+    #[test]
+    fn a_peer_that_could_not_be_reached_is_tried_once_for_a_while() {
+        let (a, b) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let gave_up = GaveUp::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(gave_up.attempts(&a, t0), DIRECT_ATTEMPTS);
+        gave_up.record(a, false, t0);
+        assert_eq!(gave_up.attempts(&a, t0 + Duration::from_secs(10)), 1);
+        assert_eq!(gave_up.attempts(&b, t0), DIRECT_ATTEMPTS, "other peers keep their patience");
+        assert_eq!(gave_up.attempts(&a, t0 + GAVE_UP_FOR), DIRECT_ATTEMPTS);
+        gave_up.record(a, false, t0);
+        gave_up.record(a, true, t0);
+        assert_eq!(gave_up.attempts(&a, t0), DIRECT_ATTEMPTS, "reaching it clears the memory");
     }
 }

@@ -241,6 +241,8 @@ struct Generation {
     /// it has not moved while requests were in flight.
     activity: u64,
     idle_since: Option<Instant>,
+    /// Said once per generation: a worker's RPC goes through the hub.
+    hub_path_logged: bool,
 }
 
 #[derive(Default)]
@@ -470,6 +472,9 @@ pub struct ClusterInfo {
     pub slots: u32,
     pub single_stream_tps: f64,
     pub capacity_tps: f64,
+    /// Workers whose RPC stream runs through the hub relay instead of a
+    /// direct link, as the head reports it (audit PERF-1). 0 is the goal.
+    pub rpc_through_hub: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -692,6 +697,12 @@ impl PoolHub {
                 // stuck (a worker that vanished without closing its socket
                 // blocks llama.cpp for good) while its node keeps pinging.
                 // Heads that report no links give no signal and are left alone.
+                if !g.hub_path_logged {
+                    if let Some(l) = s.links.iter().find(|l| l.path == "hub") {
+                        g.hub_path_logged = true;
+                        warn!(generation = g.id, worker = %short(&l.node_id), "RPC to this worker goes through the hub relay: two extra internet trips per token until the cluster reforms");
+                    }
+                }
                 let activity = head_activity(&s);
                 let working = s.requests_active > 0 && !s.links.is_empty();
                 if !working || activity != g.activity {
@@ -1099,6 +1110,7 @@ impl PoolHub {
                     slots: g.model.parallel,
                     single_stream_tps: single,
                     capacity_tps: single * g.model.parallel as f64,
+                    rpc_through_hub: g.stats.as_ref().map_or(0, |s| s.links.iter().filter(|l| l.path == "hub").count()),
                 }
             })
             .collect();
@@ -1259,6 +1271,7 @@ impl PoolHub {
             stats: None,
             activity: 0,
             idle_since: None,
+            hub_path_logged: false,
         });
     }
 }
@@ -2494,5 +2507,21 @@ mod tests {
         hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
         assert_eq!(hub.replans.load(Ordering::Relaxed), before + 1);
         assert!(matches!(assignment(&head.drain()).unwrap().role, Role::Head { .. }));
+    }
+
+    /// Audit PERF-1: a cluster whose head reports an RPC stream on the hub
+    /// relay says so in the public stats. Negative control: a direct one.
+    #[test]
+    fn a_cluster_whose_rpc_goes_through_the_hub_says_so() {
+        let hub = hub(Duration::ZERO);
+        let (head, worker, gen) = serving_pair(&hub);
+        let report = |path: &str| {
+            let mut s = HeadStats { generation: gen, ..Default::default() };
+            s.links = vec![hyverk_pool::protocol::LinkStats { node_id: worker.id(), path: path.into(), ..Default::default() }];
+            hub.on_message(&head.id(), ToCoordinator::Stats(s));
+            hub.stats().clusters[0].rpc_through_hub
+        };
+        assert_eq!(report("direct"), 0);
+        assert_eq!(report("hub"), 1);
     }
 }
