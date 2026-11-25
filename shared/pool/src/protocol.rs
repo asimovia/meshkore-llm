@@ -164,6 +164,47 @@ pub struct Hello {
     /// Present only while the engine is loaded or ready (a head: ready).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<Running>,
+    /// What the machine is, for the public monitor (POOL42): chip or GPU
+    /// model, CPU, cores, operating system version, free disk. Never a
+    /// host name, a user name or a path. Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<HostCaps>,
+}
+
+/// See [`Hello::caps`]. Every field is optional: a node sends what it
+/// could read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCaps {
+    /// The accelerator's model: `Apple M5 Pro`, `NVIDIA GeForce RTX 4060`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    /// The CPU's brand string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// `macOS 26.1`, `Windows 11 (26100)`, `Linux (Ubuntu 24.04)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    /// Free space on the disk that holds the models, when the node joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_bytes: Option<u64>,
+}
+
+impl HostCaps {
+    /// Bound what a stranger's node may put on the public monitor: short,
+    /// printable text only.
+    pub fn sanitized(mut self) -> Self {
+        let clean = |v: Option<String>| {
+            v.map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(64).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+        self.gpu = clean(self.gpu);
+        self.cpu = clean(self.cpu);
+        self.os_version = clean(self.os_version);
+        self.cpu_cores = self.cpu_cores.filter(|c| (1..=4096).contains(c));
+        self
+    }
 }
 
 /// What a node reports in [`Hello::running`].
@@ -345,6 +386,10 @@ pub struct LinkStats {
     /// `direct` (iroh, IP path), `relay` (iroh through our relay) or `hub`
     /// (WebSocket link through the hub).
     pub path: String,
+    /// Where a direct path runs: `lan` (private addresses) or `internet`.
+    /// Empty from older heads and for relay or hub links.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub net: String,
     /// Round trip the transport reports; 0 when unknown (hub links).
     pub rtt_ms: u64,
     /// Times the head sent commands and then waited for an answer.
@@ -466,6 +511,27 @@ pub fn allow_chat_fields(obj: &mut serde_json::Map<String, serde_json::Value>) -
 
 #[cfg(test)]
 mod tests {
+
+    /// POOL42: a hello from a node before `caps` still parses, and caps
+    /// are bounded before anyone shows them. Negative control: an empty
+    /// or control-only string becomes nothing; a zero core count too.
+    #[test]
+    fn host_caps_are_optional_and_bounded() {
+        // A hello as an older node writes it: every field it had, no `caps`.
+        let mut old: serde_json::Value = serde_json::from_str(
+            r#"{"protocol":2,"node_id":"ab","sig":"x","name":"n","version":"0.1.20","os":"macos","budget_bytes":1,"lending":true}"#,
+        )
+        .unwrap();
+        old["host"] = serde_json::to_value(crate::budget::HostMemory { total_ram_bytes: 1, accelerator: crate::budget::Accelerator::AppleUnified }).unwrap();
+        let h: Hello = serde_json::from_value(old).unwrap();
+        assert!(h.caps.is_none());
+        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5) }.sanitized();
+        assert_eq!(c.gpu, Some("[31m".into()), "control characters dropped");
+        assert_eq!(c.cpu.as_deref(), Some("Apple M5 Pro"));
+        assert_eq!(c.cpu_cores, None);
+        assert_eq!(HostCaps { gpu: Some("\u{7}".into()), ..Default::default() }.sanitized().gpu, None);
+    }
+
     use super::*;
     use crate::budget::Accelerator;
 
@@ -515,6 +581,7 @@ mod tests {
     #[test]
     fn messages_round_trip_with_stable_tags() {
         let hello = ToCoordinator::Hello(Hello {
+            caps: None,
             protocol: PROTOCOL_VERSION,
             node_id: "ab".into(),
             sig: "cd".into(),

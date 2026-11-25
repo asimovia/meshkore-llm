@@ -277,6 +277,10 @@ impl P2p {
         if let Some(m) = &meter {
             let (path, rtt) = path_of(&conn);
             *m.path.lock().unwrap() = path;
+            *m.net.lock().unwrap() = match network_of(&conn) {
+                n @ ("lan" | "internet") => n,
+                _ => "",
+            };
             m.rtt_ms.store(rtt.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let (m_up, m_down) = (meter.clone(), meter);

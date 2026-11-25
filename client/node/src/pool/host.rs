@@ -12,6 +12,37 @@ pub fn detect() -> HostMemory {
     HostMemory { total_ram_bytes, accelerator: detect_accelerator() }
 }
 
+/// What the machine is, for the public monitor: chip or GPU model, CPU,
+/// cores and OS version. No host name, user name or path is read.
+pub fn caps(disk_free_bytes: Option<u64>) -> hyverk_pool::protocol::HostCaps {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
+    let cpu = sys.cpus().first().map(|c| c.brand().trim().to_string()).filter(|b| !b.is_empty());
+    let gpu = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // On Apple silicon the CPU brand is the chip: "Apple M5 Pro".
+        cpu.clone()
+    } else {
+        nvidia_gpu_name()
+    };
+    hyverk_pool::protocol::HostCaps {
+        gpu,
+        cpu,
+        cpu_cores: sys.physical_core_count().map(|c| c as u32),
+        os_version: sysinfo::System::long_os_version(),
+        disk_free_bytes,
+    }
+    .sanitized()
+}
+
+/// Name of the first NVIDIA GPU, from `nvidia-smi`.
+fn nvidia_gpu_name() -> Option<String> {
+    let out = std::process::Command::new("nvidia-smi").args(["--query-gpu=name", "--format=csv,noheader"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+
 /// System RAM free right now (what the OS could hand out without swapping).
 pub fn free_ram_bytes() -> u64 {
     let mut sys = sysinfo::System::new();
@@ -117,6 +148,18 @@ pub async fn detect_advertise_host(coordinator_url: &str) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// POOL42: what this machine tells the monitor is short text and no
+    /// path. Negative control: the free disk passed in comes back as is.
+    #[test]
+    fn caps_are_short_and_carry_no_path() {
+        let c = caps(Some(42));
+        assert_eq!(c.disk_free_bytes, Some(42));
+        for v in [&c.gpu, &c.cpu, &c.os_version].into_iter().flatten() {
+            assert!(v.chars().count() <= 64, "{v}");
+            assert!(!v.contains('/') && !v.contains('\\'), "no path: {v}");
+        }
+    }
 
     #[test]
     fn parses_nvidia_smi_output() {

@@ -635,6 +635,19 @@ pub struct NodeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkInfo>,
     pub engine: Option<&'static str>,
+    /// Memory of a discrete GPU; absent on Apple silicon (unified memory,
+    /// see `ram_bytes`) and on CPU-only machines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_bytes: Option<u64>,
+    /// What the machine reports it is (POOL42): chip or GPU model, CPU,
+    /// cores, OS version, free disk. Bounded text, no names or paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caps: Option<hyverk_pool::protocol::HostCaps>,
+    /// What the ledger credits this machine with (POOL37): tokens of its
+    /// clusters weighted by its share of the model. Spending is counted per
+    /// key, not per machine, so it is not here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits: Option<NodeCreditInfo>,
     /// While its engine downloads the model: bytes done and total.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<DownloadInfo>,
@@ -646,6 +659,16 @@ pub struct NodeInfo {
     /// Its last update check (POOL43). Absent from nodes before 0.1.24.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct NodeCreditInfo {
+    /// Credits earned, rounded to whole tokens.
+    pub earned: u64,
+    /// Tokens served by the clusters it was in.
+    pub tokens_served: u64,
+    /// Of those, as head.
+    pub tokens_as_head: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -667,6 +690,9 @@ pub struct UpdateInfo {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LinkInfo {
     pub path: String,
+    /// `lan` or `internet` for a direct path, as the head sees it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub net: String,
     pub rtt_ms: u64,
     pub waits: u64,
     pub wait_ms: u64,
@@ -1784,6 +1810,7 @@ impl PoolHub {
                         let l = g.stats.as_ref()?.links.iter().find(|l| &l.node_id == id)?;
                         Some(LinkInfo {
                             path: l.path.clone(),
+                            net: l.net.clone(),
                             rtt_ms: l.rtt_ms,
                             waits: l.waits,
                             wait_ms: l.wait_ms,
@@ -1791,6 +1818,19 @@ impl PoolHub {
                         })
                     }),
                     engine: member.and_then(|(g, _)| g.states.get(id)).map(engine_label),
+                    vram_bytes: match n.hello.host.accelerator {
+                        Accelerator::Cuda { vram_bytes } => Some(vram_bytes),
+                        _ => None,
+                    },
+                    caps: n.hello.caps.clone().map(|c| c.sanitized()),
+                    credits: {
+                        let c = self.ledger.node(id);
+                        (c.tokens_served > 0 || c.credits > 0.0).then(|| NodeCreditInfo {
+                            earned: c.credits.round() as u64,
+                            tokens_served: c.tokens_served,
+                            tokens_as_head: c.tokens_as_head,
+                        })
+                    },
                     download: member.and_then(|(g, _)| match g.states.get(id) {
                         Some(EngineState::Downloading { done_bytes, total_bytes }) => {
                             Some(DownloadInfo { done_bytes: *done_bytes, total_bytes: *total_bytes })
@@ -2767,6 +2807,7 @@ mod tests {
 
     fn hello(key: &NodeKey, nonce: &str, name: &str, budget_gib: u64) -> Hello {
         Hello {
+            caps: None,
             protocol: PROTOCOL_VERSION,
             node_id: key.node_id(),
             sig: key.sign_hello(nonce),
@@ -3379,7 +3420,7 @@ mod tests {
                 generation: gen,
                 requests_total: 10,
                 predicted_tokens_total: 100,
-                links: vec![hyverk_pool::protocol::LinkStats {
+                links: vec![hyverk_pool::protocol::LinkStats { net: String::new(),
                     node_id: worker.clone(),
                     path: "relay".into(),
                     rtt_ms: worker_ms,
@@ -3675,7 +3716,7 @@ mod tests {
         let hub = hub_with(pair_cfg());
         let (head, worker, gen) = serving_pair(&hub);
         let _slot = hub.reserve_front_slot().unwrap();
-        let link = hyverk_pool::protocol::LinkStats { node_id: worker.id(), path: "relay".into(), rtt_ms: 30, waits: 100, wait_ms: 4000 };
+        let link = hyverk_pool::protocol::LinkStats { net: String::new(), node_id: worker.id(), path: "relay".into(), rtt_ms: 30, waits: 100, wait_ms: 4000 };
         hub.on_message(&head.id(), ToCoordinator::Stats(HeadStats { generation: gen, predicted_tps: 6.5, links: vec![link], ..Default::default() }));
         let text = crate::metrics::render(&hub.metrics(2));
         for line in [
@@ -3801,7 +3842,7 @@ mod tests {
     fn head_link_measurements_reach_the_worker_row() {
         let hub = hub(Duration::ZERO);
         let (head, worker, gen) = serving_pair(&hub);
-        let link = hyverk_pool::protocol::LinkStats {
+        let link = hyverk_pool::protocol::LinkStats { net: String::new(),
             node_id: worker.id(),
             path: "direct".into(),
             rtt_ms: 9,
@@ -4705,6 +4746,61 @@ mod tests {
         assert!(hub.stats().nodes.iter().all(|n| n.download.is_none()));
     }
 
+    /// POOL42: what a machine reports it is reaches the public feed,
+    /// bounded; with its GPU memory, the link's network, and what the
+    /// ledger credits it. Negative controls: an older node sends no caps
+    /// and shows none; a node that served nothing shows no credits; a long
+    /// string is cut and control characters dropped.
+    #[test]
+    fn machine_capabilities_and_credits_reach_the_feed() {
+        let hub = hub_with(pair_cfg());
+        let key = NodeKey::generate();
+        let (tx, _rx) = unbounded_channel();
+        let mut h = hello(&key, "nonce-1", "DESKTOP-SECRET", 23);
+        h.host = HostMemory { total_ram_bytes: 32 * GIB, accelerator: Accelerator::Cuda { vram_bytes: 8 * GIB } };
+        h.caps = Some(hyverk_pool::protocol::HostCaps {
+            gpu: Some("NVIDIA GeForce RTX 4060".into()),
+            cpu: Some(format!("AMD Ryzen 7\u{7} {}", "x".repeat(200))),
+            cpu_cores: Some(8),
+            os_version: Some("Windows 11 (26100)".into()),
+            disk_free_bytes: Some(120 * GIB),
+        });
+        hub.admit("nonce-1", h, None, tx).unwrap();
+        let old = join(&hub, "old", 23);
+        let st = hub.stats();
+        let pc = st.nodes.iter().find(|n| n.id == short(&key.node_id())).unwrap();
+        let caps = pc.caps.as_ref().unwrap();
+        assert_eq!(caps.gpu.as_deref(), Some("NVIDIA GeForce RTX 4060"));
+        assert_eq!(caps.cpu.as_ref().unwrap().chars().count(), 64, "bounded");
+        assert!(!caps.cpu.as_ref().unwrap().contains('\u{7}'), "no control characters");
+        assert_eq!((caps.cpu_cores, caps.disk_free_bytes), (Some(8), Some(120 * GIB)));
+        assert_eq!(pc.vram_bytes, Some(8 * GIB));
+        let o = st.nodes.iter().find(|n| n.id == short(&old.id())).unwrap();
+        assert!(o.caps.is_none() && o.vram_bytes.is_none(), "an older node reports nothing; Apple has no VRAM");
+        assert!(st.nodes.iter().all(|n| n.credits.is_none()), "nothing served, nothing credited");
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("DESKTOP-SECRET"), "the host name stays out");
+
+        // Credits: what the ledger holds for each machine, by its full id.
+        hub.ledger.credit(&[(key.node_id(), 3 * GIB), (old.id(), GIB)], 1000);
+        let st = hub.stats();
+        let c = st.nodes.iter().find(|n| n.id == short(&key.node_id())).unwrap().credits.unwrap();
+        assert_eq!((c.earned, c.tokens_served, c.tokens_as_head), (750, 1000, 1000));
+        let c = st.nodes.iter().find(|n| n.id == short(&old.id())).unwrap().credits.unwrap();
+        assert_eq!((c.earned, c.tokens_as_head), (250, 0));
+    }
+
+    /// The head's view of where a direct link runs reaches the feed.
+    #[test]
+    fn a_links_network_reaches_the_feed() {
+        let hub = hub_with(pair_cfg());
+        let (head, worker, gen) = serving_pair(&hub);
+        let link = hyverk_pool::protocol::LinkStats { node_id: worker.id(), path: "direct".into(), net: "lan".into(), rtt_ms: 2, waits: 10, wait_ms: 30 };
+        hub.on_message(&head.id(), ToCoordinator::Stats(HeadStats { generation: gen, links: vec![link], ..Default::default() }));
+        let l = hub.stats().nodes.into_iter().find_map(|n| n.link).unwrap();
+        assert_eq!((l.path.as_str(), l.net.as_str()), ("direct", "lan"));
+    }
+
     /// A node whose disk cannot hold its model says so in the monitor,
     /// and the warning goes once it fits (negative control).
     #[test]
@@ -4819,7 +4915,7 @@ mod tests {
             head,
             ToCoordinator::Stats(HeadStats {
                 generation: gen,
-                links: vec![hyverk_pool::protocol::LinkStats {
+                links: vec![hyverk_pool::protocol::LinkStats { net: String::new(),
                     node_id: worker.into(),
                     path: "direct".into(),
                     rtt_ms: 8,

@@ -701,6 +701,13 @@ fn set_short(v: Option<hyverk_pool::protocol::DiskShort>) {
     *SHORT.lock().unwrap() = v;
 }
 
+impl ModelStore {
+    /// Free space on the disk that holds the models.
+    pub fn disk_free_bytes(&self) -> Option<u64> {
+        disk_space(&self.dir).map(|(free, _)| free)
+    }
+}
+
 fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let dir = plain_path(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));

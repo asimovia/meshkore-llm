@@ -172,6 +172,8 @@ pub async fn splice_seeding(tcp: TcpStream, ws: Ws, seeder: Arc<super::seed::See
 #[derive(Default)]
 pub struct LinkMeter {
     pub path: std::sync::Mutex<&'static str>,
+    /// `lan` or `internet` for a direct path; empty otherwise.
+    pub net: std::sync::Mutex<&'static str>,
     pub rtt_ms: std::sync::atomic::AtomicU64,
     pub waits: std::sync::atomic::AtomicU64,
     pub wait_us: std::sync::atomic::AtomicU64,
@@ -207,6 +209,7 @@ impl LinkMeter {
         hyverk_pool::protocol::LinkStats {
             node_id: node_id.to_string(),
             path: self.path.lock().unwrap().to_string(),
+            net: self.net.lock().unwrap().to_string(),
             rtt_ms: self.rtt_ms.load(Relaxed),
             waits: self.waits.load(Relaxed),
             wait_ms: self.wait_us.load(Relaxed) / 1000,

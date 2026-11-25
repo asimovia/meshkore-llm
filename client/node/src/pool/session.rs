@@ -299,6 +299,7 @@ impl Session {
             paused: self.rt.paused().map(Into::into),
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
             running: self.running_report(),
+            caps: Some(super::host::caps(self.store.disk_free_bytes())),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
