@@ -102,6 +102,9 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
         Err(LinkError::NotServing) => {
             return error(StatusCode::SERVICE_UNAVAILABLE, "the pool is not serving a model right now")
         }
+        Err(LinkError::Busy) => {
+            return error(StatusCode::TOO_MANY_REQUESTS, "every engine slot is busy; try again in a moment")
+        }
         Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e.as_str()),
     };
     let accepted = s.relay.expect(stream.clone(), head);

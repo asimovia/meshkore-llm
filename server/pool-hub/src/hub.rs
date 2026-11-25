@@ -342,8 +342,13 @@ struct Inner {
     traffic: Traffic,
     /// Endpoint ids a connected node invited onto our relay, until when.
     relay_guests: HashMap<String, Instant>,
-    /// Front-door requests running, per generation (POOL29).
-    front_active: HashMap<u64, u32>,
+    /// API requests running on each cluster, by generation: the front
+    /// door's, members' API links and the demo's, one counter for all so
+    /// none of them oversubscribes the engine's slots behind the others'
+    /// backs (ESC-6).
+    active: HashMap<u64, u32>,
+    /// Of those, the front door's (what a stopping hub waits for).
+    front_in_flight: u32,
     /// The first generation id of this hub's life: anything below was
     /// handed out by an earlier hub and may be adopted (INT-2 phase 3).
     first_generation: u64,
@@ -390,16 +395,26 @@ pub struct LinkGuard {
     hub: Arc<PoolHub>,
     from: String,
     purpose: LinkPurpose,
+    /// The cluster whose engine slot this link holds, when it counts one.
+    slot: Option<u64>,
 }
 
 impl Drop for LinkGuard {
     fn drop(&mut self) {
-        let mut inner = self.hub.inner.lock().unwrap();
-        inner.traffic.links_active = inner.traffic.links_active.saturating_sub(1);
-        if self.purpose == LinkPurpose::Api {
-            if let Some(n) = inner.nodes.get_mut(&self.from) {
-                n.api_links = n.api_links.saturating_sub(1);
+        {
+            let mut inner = self.hub.inner.lock().unwrap();
+            inner.traffic.links_active = inner.traffic.links_active.saturating_sub(1);
+            if self.purpose == LinkPurpose::Api {
+                if let Some(n) = inner.nodes.get_mut(&self.from) {
+                    n.api_links = n.api_links.saturating_sub(1);
+                }
             }
+            if let Some(n) = self.slot.and_then(|g| inner.active.get_mut(&g)) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        if self.slot.is_some() {
+            self.hub.front_notify.notify_waiters();
         }
     }
 }
@@ -422,9 +437,10 @@ impl Drop for FrontSlot {
     fn drop(&mut self) {
         {
             let mut inner = self.hub.inner.lock().unwrap();
-            if let Some(n) = inner.front_active.get_mut(&self.generation) {
+            if let Some(n) = inner.active.get_mut(&self.generation) {
                 *n = n.saturating_sub(1);
             }
+            inner.front_in_flight = inner.front_in_flight.saturating_sub(1);
         }
         self.hub.front_notify.notify_waiters();
     }
@@ -584,7 +600,8 @@ impl PoolHub {
                 candidate_set: 0,
                 benched_until: HashMap::new(),
                 relay_guests: HashMap::new(),
-                front_active: HashMap::new(),
+                active: HashMap::new(),
+                front_in_flight: 0,
                 traffic: Traffic::default(),
             }),
             replay: Mutex::new(HashMap::new()),
@@ -922,13 +939,18 @@ impl PoolHub {
         if !inner.nodes.contains_key(node_id) {
             return Err(RouteError::UnknownNode);
         }
-        // The serving cluster with the most free slots; the strongest model
-        // first among equals.
+        // The serving cluster with the most free slots now, by the live
+        // count of requests on it (ESC-6): a head's own report is up to 5 s
+        // old, and every node asking in that window went to one cluster.
+        // The strongest model first among equals.
         let g = inner
             .clusters
             .iter()
             .filter(|g| g.serving && !g.draining && inner.nodes.contains_key(g.plan.head()))
-            .min_by(|a, b| a.load().partial_cmp(&b.load()).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| {
+                let (la, lb) = (live_load(a, &inner.active), live_load(b, &inner.active));
+                la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal).then(b.model.rank.cmp(&a.model.rank))
+            })
             .ok_or(RouteError::NotServing)?;
         Ok(Route {
             generation: g.id,
@@ -950,7 +972,7 @@ impl PoolHub {
     ) -> Result<(String, LinkGuard), LinkError> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let Inner { nodes, clusters, traffic, .. } = &mut *inner;
+        let Inner { nodes, clusters, traffic, active, .. } = &mut *inner;
         let opener_api_links = {
             let opener = nodes.get_mut(from).ok_or(LinkError::UnknownNode)?;
             if !opener.links.take(now, self.cfg.link_rate_per_sec, self.cfg.link_burst) {
@@ -981,13 +1003,19 @@ impl PoolHub {
         let offer = ToNode::Link(LinkOffer { stream: stream.clone(), from: from.to_string(), purpose, generation });
         let target = nodes.get(to).ok_or(LinkError::TargetGone)?;
         target.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
+        let mut slot = None;
         if purpose == LinkPurpose::Api {
             if let Some(n) = nodes.get_mut(from) {
                 n.api_links += 1;
             }
+            // A member's request takes an engine slot like a front-door one:
+            // the front door sees it and waits instead of piling a third
+            // request onto two slots (ESC-6).
+            *active.entry(generation).or_insert(0) += 1;
+            slot = Some(generation);
         }
         traffic.links_active += 1;
-        Ok((stream, LinkGuard { hub: self.clone(), from: from.to_string(), purpose }))
+        Ok((stream, LinkGuard { hub: self.clone(), from: from.to_string(), purpose, slot }))
     }
 
     /// Open an API link from the hub itself to the current head, for the
@@ -1021,7 +1049,7 @@ impl PoolHub {
 
     /// Front-door requests holding a slot now.
     pub fn front_in_flight(&self) -> u32 {
-        self.inner.lock().unwrap().front_active.values().sum()
+        self.inner.lock().unwrap().front_in_flight
     }
 
     /// Whether a cluster serves or is forming: requests already accepted
@@ -1036,19 +1064,29 @@ impl PoolHub {
     /// many front-door requests at once as its engine has slots.
     pub fn reserve_front_slot(self: &Arc<Self>) -> Option<FrontSlot> {
         let mut inner = self.inner.lock().unwrap();
-        let Inner { nodes, clusters, front_active, .. } = &mut *inner;
+        let Inner { nodes, clusters, active, front_in_flight, .. } = &mut *inner;
         let g = clusters
             .iter()
             .filter(|g| routable(g, nodes))
             .filter(|g| g.plan.members.iter().all(|m| self.is_trusted(&m.node_id)))
-            .filter(|g| front_active.get(&g.id).copied().unwrap_or(0) < g.model.parallel.max(1))
+            .filter(|g| free_slots(g, active) > 0)
             .max_by(|a, b| {
-                let free = |g: &Generation| g.model.parallel.max(1) - front_active.get(&g.id).copied().unwrap_or(0);
-                a.model.rank.cmp(&b.model.rank).then(free(a).cmp(&free(b))).then(b.id.cmp(&a.id))
+                a.model.rank.cmp(&b.model.rank).then(free_slots(a, active).cmp(&free_slots(b, active))).then(b.id.cmp(&a.id))
             })?;
         let (generation, head) = (g.id, g.plan.head().to_string());
-        *front_active.entry(generation).or_insert(0) += 1;
+        *active.entry(generation).or_insert(0) += 1;
+        *front_in_flight += 1;
         Some(FrontSlot { hub: self.clone(), generation, head })
+    }
+
+    /// A front-door slot on one given cluster (tests).
+    #[cfg(test)]
+    fn reserve_front_slot_on(self: &Arc<Self>, generation: u64) -> FrontSlot {
+        let mut inner = self.inner.lock().unwrap();
+        let head = inner.clusters.iter().find(|g| g.id == generation).map(|g| g.plan.head().to_string()).unwrap();
+        *inner.active.entry(generation).or_insert(0) += 1;
+        inner.front_in_flight += 1;
+        FrontSlot { hub: self.clone(), generation, head }
     }
 
     /// Open an API link from the hub to the head of `generation`.
@@ -1066,20 +1104,25 @@ impl PoolHub {
         });
         nodes.get(&head).ok_or(LinkError::TargetGone)?.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
         traffic.links_active += 1;
-        Ok((stream, head, LinkGuard { hub: self.clone(), from: FRONT_OPENER.to_string(), purpose: LinkPurpose::Api }))
+        // The front door's slot is its FrontSlot; the link holds none.
+        Ok((stream, head, LinkGuard { hub: self.clone(), from: FRONT_OPENER.to_string(), purpose: LinkPurpose::Api, slot: None }))
     }
 
     pub fn open_demo_link(self: &Arc<Self>) -> Result<(String, String, LinkGuard, DemoCluster), LinkError> {
         let mut inner = self.inner.lock().unwrap();
-        let Inner { nodes, clusters, traffic, .. } = &mut *inner;
-        // The strongest model, then the least loaded cluster that runs it.
+        let Inner { nodes, clusters, traffic, active, .. } = &mut *inner;
+        let serving = clusters.iter().any(|g| routable(g, nodes) && self.all_trusted(g));
+        // The strongest model, then the least loaded cluster that runs it,
+        // among those with a slot free now: the demo never queues behind
+        // or ahead of the front door (ESC-6).
         let g = clusters
             .iter()
-            .filter(|g| g.serving && nodes.contains_key(g.plan.head()))
+            .filter(|g| routable(g, nodes) && self.all_trusted(g) && free_slots(g, active) > 0)
             .min_by(|a, b| {
-                b.model.rank.cmp(&a.model.rank).then(a.load().partial_cmp(&b.load()).unwrap_or(std::cmp::Ordering::Equal))
+                let (la, lb) = (live_load(a, active), live_load(b, active));
+                b.model.rank.cmp(&a.model.rank).then(la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal))
             })
-            .ok_or(LinkError::NotServing)?;
+            .ok_or(if serving { LinkError::Busy } else { LinkError::NotServing })?;
         let head = g.plan.head().to_string();
         let members: Vec<&NodeEntry> = g.plan.members.iter().filter_map(|m| nodes.get(&m.node_id)).collect();
         let mut accelerators: Vec<&'static str> = members
@@ -1110,9 +1153,11 @@ impl PoolHub {
             purpose: LinkPurpose::Api,
             generation: g.id,
         });
+        let generation = g.id;
         nodes.get(&head).ok_or(LinkError::TargetGone)?.tx.send(offer).map_err(|_| LinkError::TargetGone)?;
         traffic.links_active += 1;
-        let guard = LinkGuard { hub: self.clone(), from: DEMO_OPENER.to_string(), purpose: LinkPurpose::Api };
+        *active.entry(generation).or_insert(0) += 1;
+        let guard = LinkGuard { hub: self.clone(), from: DEMO_OPENER.to_string(), purpose: LinkPurpose::Api, slot: Some(generation) };
         Ok((stream, head, guard, cluster))
     }
 
@@ -1520,7 +1565,7 @@ impl PoolHub {
             maybe_send_head(&inner.nodes, g);
         }
         let live: std::collections::HashSet<u64> = inner.clusters.iter().map(|g| g.id).collect();
-        inner.front_active.retain(|g, n| live.contains(g) || *n > 0);
+        inner.active.retain(|g, n| live.contains(g) || *n > 0);
         self.front_notify.notify_waiters();
     }
 
@@ -1661,12 +1706,17 @@ fn accelerator_label(a: &Accelerator) -> &'static str {
     }
 }
 
-impl Generation {
-    /// Busy share of the head's slots; 0 when it has not reported yet.
-    fn load(&self) -> f64 {
-        let slots = self.model.parallel.max(1) as f64;
-        self.stats.as_ref().map_or(0.0, |s| s.requests_active as f64 / slots)
-    }
+/// Engine slots of `g` not taken by any request the hub routed there.
+fn free_slots(g: &Generation, active: &HashMap<u64, u32>) -> u32 {
+    g.model.parallel.max(1).saturating_sub(active.get(&g.id).copied().unwrap_or(0))
+}
+
+/// Busy share of `g`'s slots by the hub's live count, or by its head's last
+/// report when that says more (requests from before a restart).
+fn live_load(g: &Generation, active: &HashMap<u64, u32>) -> f64 {
+    let slots = g.model.parallel.max(1) as f64;
+    let reported = g.stats.as_ref().map_or(0, |s| s.requests_active);
+    active.get(&g.id).copied().unwrap_or(0).max(reported) as f64 / slots
 }
 
 fn engine_label(s: &EngineState) -> &'static str {
@@ -1826,7 +1876,7 @@ fn roll_out(
     }
     let busy = |i: usize| {
         let g = &inner.clusters[i];
-        inner.front_active.get(&g.id).copied().unwrap_or(0) > 0 || g.stats.as_ref().is_some_and(|s| s.requests_active > 0)
+        inner.active.get(&g.id).copied().unwrap_or(0) > 0 || g.stats.as_ref().is_some_and(|s| s.requests_active > 0)
     };
     by_choice.sort_by_key(|&i| (busy(i), i));
     let nodes_of = |set: &[usize]| -> HashSet<&str> {
@@ -2808,8 +2858,8 @@ mod tests {
         assert!(hub.reserve_front_slot().is_none(), "full cluster");
 
         let q = Queue::default();
-        let t1 = q.join().unwrap();
-        let t2 = q.join().unwrap();
+        let t1 = q.join("k").unwrap();
+        let t2 = q.join("k").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let hub2 = hub.clone();
         let second = async { wait_turn(&hub2, &q, &t2, deadline).await };
@@ -2821,6 +2871,45 @@ mod tests {
         assert!(s1.is_some(), "oldest request gets the freed slot");
         assert!(s2.is_err(), "the second waits while the cluster is full");
         drop(b);
+    }
+
+    /// ESC-6: one slot counter per cluster. A member's API link and a demo
+    /// request take engine slots the front door then does not hand out;
+    /// route() picks the cluster with live room. Negative control: when the
+    /// member's link closes, the slot is the front door's again.
+    #[test]
+    fn members_demo_and_front_door_share_one_slot_count() {
+        let hub = hub_with(pair_cfg());
+        let (head, _worker, gen) = serving_pair(&hub);
+        let mut member = join(&hub, "m", 0);
+        member.drain();
+        let (_s, link) = hub.open_link(&member.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+        let front = hub.reserve_front_slot().expect("one of two slots left");
+        assert!(hub.reserve_front_slot().is_none(), "the member's request holds the other");
+        assert!(matches!(hub.open_demo_link(), Err(LinkError::Busy)), "the demo waits its turn too");
+        drop(link);
+        let again = hub.reserve_front_slot().expect("the member is done: its slot is free");
+        drop((front, again));
+        let (_s, _demo, demo_guard, _) = hub.open_demo_link().unwrap();
+        let _a = hub.reserve_front_slot().unwrap();
+        assert!(hub.reserve_front_slot().is_none(), "the demo holds a slot");
+        drop(demo_guard);
+        assert!(hub.reserve_front_slot().is_some());
+    }
+
+    /// ESC-6: route() follows the live count, not the head's 5 s old report.
+    #[test]
+    fn route_uses_live_slot_counts() {
+        let hub = hub_with(pair_cfg());
+        let mut nodes: Vec<FakeNode> = ["a", "b", "c", "d"].iter().map(|n| join(&hub, n, 23)).collect();
+        bring_up_all(&hub, &mut nodes);
+        let gens: Vec<u64> = hub.inner.lock().unwrap().clusters.iter().map(|g| g.id).collect();
+        assert_eq!(gens.len(), 2);
+        let viewer = join(&hub, "v", 0);
+        let first = hub.route(&viewer.id()).unwrap().generation;
+        let _held = hub.reserve_front_slot_on(first);
+        let second = hub.route(&viewer.id()).unwrap().generation;
+        assert_ne!(first, second, "the busy cluster is passed over at once");
     }
 
     /// POOL21: the head's link measurements show up on the worker's row.
@@ -3296,7 +3385,7 @@ mod tests {
         assert!(hub.is_draining());
         assert_eq!(hub.front_in_flight(), 1);
         assert!(!crate::front::drained(&hub, &queue, Duration::from_millis(150)).await, "still answering");
-        let waiter = queue.join().unwrap();
+        let waiter = queue.join("k").unwrap();
         drop(slot);
         assert!(!crate::front::drained(&hub, &queue, Duration::from_millis(150)).await, "one still queued");
         drop(waiter);

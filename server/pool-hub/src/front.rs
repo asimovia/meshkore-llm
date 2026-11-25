@@ -128,7 +128,7 @@ pub static KEYS: LazyLock<KeyStore> = LazyLock::new(|| {
 pub async fn drained(hub: &PoolHub, queue: &Queue, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
-        if queue.len() == 0 && hub.front_in_flight() == 0 {
+        if queue.is_empty() && hub.front_in_flight() == 0 {
             return true;
         }
         if Instant::now() >= deadline {
@@ -164,56 +164,179 @@ fn constant_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// One FIFO queue for the whole hub. A request takes a ticket; only the
-/// oldest ticket may take a free slot.
-#[derive(Default)]
+/// Requests one key may have waiting at once (ESC-6).
+pub const MAX_QUEUED_PER_KEY: usize = 32;
+/// Requests one key may have running at once. Past it, its next request
+/// waits while other keys' requests go first.
+pub const MAX_ACTIVE_PER_KEY: u32 = 4;
+
+/// Why a request could not take a place in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueFull {
+    /// The whole queue is full.
+    Pool,
+    /// This key has [`MAX_QUEUED_PER_KEY`] requests waiting.
+    Key,
+}
+
+/// The hub's queue (POOL29, ESC-6): first come, first served within a key,
+/// and round-robin between keys, so one holder with 64 requests open does
+/// not shut every other holder out. A key at its concurrency cap is passed
+/// over until one of its requests ends.
 pub struct Queue {
-    waiting: Mutex<VecDeque<u64>>,
+    state: Mutex<QueueState>,
     next: AtomicU64,
+    max_queued_per_key: usize,
+    max_active_per_key: u32,
+}
+
+#[derive(Default)]
+struct QueueState {
+    /// Waiting tickets per key, oldest first.
+    waiting: std::collections::HashMap<String, VecDeque<u64>>,
+    /// Keys with tickets waiting, in the order they get their next turn.
+    turn: VecDeque<String>,
+    /// Requests running per key.
+    running: std::collections::HashMap<String, u32>,
+    /// Keys without per-key caps (internal holders, POOL37).
+    uncapped: std::collections::HashSet<String>,
+    len: usize,
+}
+
+impl QueueState {
+    /// The ticket that may take the next free slot.
+    fn next(&self, max_active: u32) -> Option<u64> {
+        self.turn.iter().find_map(|k| {
+            let capped = !self.uncapped.contains(k) && self.running.get(k).copied().unwrap_or(0) >= max_active;
+            if capped {
+                return None;
+            }
+            self.waiting.get(k).and_then(|q| q.front().copied())
+        })
+    }
+
+    fn remove(&mut self, key: &str, id: u64) -> bool {
+        let Some(q) = self.waiting.get_mut(key) else { return false };
+        let before = q.len();
+        q.retain(|t| *t != id);
+        let removed = q.len() != before;
+        if removed {
+            self.len -= 1;
+        }
+        if q.is_empty() {
+            self.waiting.remove(key);
+            self.turn.retain(|k| k != key);
+        }
+        removed
+    }
 }
 
 pub struct Ticket<'a> {
     queue: &'a Queue,
     pub id: u64,
+    pub key: String,
+}
+
+/// A request of `key` running on a slot: dropping it lets the key's next
+/// request in.
+pub struct Running<'a> {
+    queue: &'a Queue,
+    key: String,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut st = self.queue.state.lock().unwrap();
+        if let Some(n) = st.running.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.running.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self::with_caps(MAX_QUEUED_PER_KEY, MAX_ACTIVE_PER_KEY)
+    }
 }
 
 impl Queue {
-    /// `None` when the queue is full.
-    pub fn join(&self) -> Option<Ticket<'_>> {
-        let mut w = self.waiting.lock().unwrap();
-        if w.len() >= MAX_QUEUE {
-            return None;
+    pub fn with_caps(max_queued_per_key: usize, max_active_per_key: u32) -> Self {
+        Self { state: Mutex::default(), next: AtomicU64::new(0), max_queued_per_key, max_active_per_key }
+    }
+
+    /// Keys exempt from the per-key caps (internal holders).
+    pub fn set_uncapped(&self, keys: impl IntoIterator<Item = String>) {
+        self.state.lock().unwrap().uncapped = keys.into_iter().collect();
+    }
+
+    pub fn join(&self, key: &str) -> Result<Ticket<'_>, QueueFull> {
+        let mut st = self.state.lock().unwrap();
+        if st.len >= MAX_QUEUE {
+            return Err(QueueFull::Pool);
+        }
+        let mine = st.waiting.get(key).map_or(0, |q| q.len());
+        if mine >= self.max_queued_per_key && !st.uncapped.contains(key) {
+            return Err(QueueFull::Key);
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        w.push_back(id);
-        Some(Ticket { queue: self, id })
+        if mine == 0 {
+            st.turn.push_back(key.to_string());
+        }
+        st.waiting.entry(key.to_string()).or_default().push_back(id);
+        st.len += 1;
+        Ok(Ticket { queue: self, id, key: key.to_string() })
     }
 
     pub fn len(&self) -> usize {
-        self.waiting.lock().unwrap().len()
+        self.state.lock().unwrap().len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn is_first(&self, id: u64) -> bool {
-        self.waiting.lock().unwrap().front() == Some(&id)
+        self.state.lock().unwrap().next(self.max_active_per_key) == Some(id)
     }
 
-    fn leave(&self, id: u64) {
-        self.waiting.lock().unwrap().retain(|t| *t != id);
+    /// `ticket` takes a slot: it leaves the queue, its key goes to the back
+    /// of the turn order and counts one more request running.
+    fn take(&self, ticket: &Ticket<'_>) -> Running<'_> {
+        let mut st = self.state.lock().unwrap();
+        st.remove(&ticket.key, ticket.id);
+        *st.running.entry(ticket.key.clone()).or_insert(0) += 1;
+        if st.waiting.contains_key(&ticket.key) {
+            st.turn.retain(|k| *k != ticket.key);
+            st.turn.push_back(ticket.key.clone());
+        }
+        Running { queue: self, key: ticket.key.clone() }
+    }
+
+    fn leave(&self, key: &str, id: u64) {
+        self.state.lock().unwrap().remove(key, id);
     }
 
     /// Put an accepted request back at the head of the line after its
     /// cluster failed: it was first, so it stays first.
-    fn rejoin_first(&self, id: u64) {
-        let mut w = self.waiting.lock().unwrap();
-        if !w.contains(&id) {
-            w.push_front(id);
+    fn rejoin_first(&self, ticket: &Ticket<'_>) {
+        let mut st = self.state.lock().unwrap();
+        let q = st.waiting.entry(ticket.key.clone()).or_default();
+        if q.contains(&ticket.id) {
+            return;
         }
+        q.push_front(ticket.id);
+        st.len += 1;
+        st.turn.retain(|k| *k != ticket.key);
+        st.turn.push_front(ticket.key.clone());
     }
 }
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        self.queue.leave(self.id);
+        self.queue.leave(&self.key, self.id);
     }
 }
 
@@ -288,16 +411,21 @@ where
         .expect("static response parts")
 }
 
-/// Wait until `ticket` is first and a slot is free. `None` after
+/// Wait until `ticket` has its turn and a slot is free. `None` after
 /// [`MAX_WAIT`].
-pub async fn wait_turn(hub: &Arc<PoolHub>, queue: &Queue, ticket: &Ticket<'_>, deadline: Instant) -> Option<FrontSlot> {
+pub async fn wait_turn<'q>(
+    hub: &Arc<PoolHub>,
+    queue: &'q Queue,
+    ticket: &Ticket<'q>,
+    deadline: Instant,
+) -> Option<(FrontSlot, Running<'q>)> {
     loop {
         let notified = hub.front_notify.notified();
         if queue.is_first(ticket.id) {
             if let Some(slot) = hub.reserve_front_slot() {
-                queue.leave(ticket.id);
+                let running = queue.take(ticket);
                 hub.front_notify.notify_waiters();
-                return Some(slot);
+                return Some((slot, running));
             }
         }
         let now = Instant::now();
@@ -344,8 +472,19 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Bytes) ->
     if s.hub.is_draining() || !s.hub.is_serving() {
         return not_serving();
     }
-    let Some(ticket) = QUEUE.join() else {
-        return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_busy", "the pool queue is full; try again shortly", Some(10));
+    let ticket = match QUEUE.join(holder) {
+        Ok(t) => t,
+        Err(QueueFull::Pool) => {
+            return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_busy", "the pool queue is full; try again shortly", Some(10))
+        }
+        Err(QueueFull::Key) => {
+            return openai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                "this key has too many requests waiting; wait for some to finish",
+                Some(10),
+            )
+        }
     };
     let holder = holder.to_string();
     if stream {
@@ -362,7 +501,7 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
     let accepted = Instant::now();
     let deadline = accepted + MAX_WAIT;
     for attempt in 1..=ATTEMPTS {
-        let Some(slot) = wait_turn(&s.hub, &QUEUE, &ticket, deadline).await else {
+        let Some((slot, running)) = wait_turn(&s.hub, &QUEUE, &ticket, deadline).await else {
             warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: no slot in time");
             return openai_error(StatusCode::SERVICE_UNAVAILABLE, "pool_timeout", "the pool had no free slot in time", Some(30));
         };
@@ -371,14 +510,14 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
             warn!(holder, waited_s = accepted.elapsed().as_secs(), "Front door: request used up its total time");
             return openai_error(StatusCode::GATEWAY_TIMEOUT, "pool_timeout", "the pool did not answer in time", Some(30));
         };
-        match forward(&s, slot, body.clone(), budget).await {
+        match forward(&s, slot, running, body.clone(), budget).await {
             Ok(resp) => {
                 info!(holder, generation, attempt, queued_ms = accepted.elapsed().as_millis() as u64, "Front door request dispatched");
                 return resp;
             }
             Err(e) => {
                 warn!(holder, generation, attempt, error = %e, "Front door: cluster failed before answering; retrying");
-                QUEUE.rejoin_first(ticket.id);
+                QUEUE.rejoin_first(&ticket);
             }
         }
     }
@@ -387,7 +526,13 @@ async fn answer(s: AppState, holder: String, ticket: Ticket<'static>, body: Byte
 
 /// Send the request to the slot's cluster. `Err` means nothing reached the
 /// client yet, so the caller may try another cluster.
-async fn forward(s: &AppState, slot: FrontSlot, body: Bytes, first_byte: Duration) -> Result<Response, String> {
+async fn forward(
+    s: &AppState,
+    slot: FrontSlot,
+    running: Running<'static>,
+    body: Bytes,
+    first_byte: Duration,
+) -> Result<Response, String> {
     let (stream, head, guard) = s.hub.open_front_link(slot.generation).map_err(|e: LinkError| e.as_str().to_string())?;
     let accepted = s.relay.expect(stream.clone(), head);
     let socket = match tokio::time::timeout(ACCEPT_TIMEOUT, accepted).await {
@@ -418,7 +563,7 @@ async fn forward(s: &AppState, slot: FrontSlot, body: Bytes, first_byte: Duratio
     // Everything that keeps the request alive travels with the body: when
     // the client hangs up, axum drops it, the link closes and the head
     // cancels the generation.
-    let keep = (slot, guard, conn, sender);
+    let keep = (slot, running, guard, conn, sender);
     let upstream = resp.into_body().into_data_stream();
     let body = futures_util::stream::unfold((upstream, Some(keep), false), move |(mut up, keep, done)| async move {
         if done {
@@ -536,22 +681,56 @@ mod tests {
 
     #[test]
     fn queue_is_fifo_bounded_and_forgets_dropped_tickets() {
-        let q = Queue::default();
-        let a = q.join().unwrap();
-        let b = q.join().unwrap();
+        let q = Queue::with_caps(MAX_QUEUE, u32::MAX);
+        let a = q.join("k").unwrap();
+        let b = q.join("k").unwrap();
         assert!(q.is_first(a.id) && !q.is_first(b.id));
         drop(a); // the client hung up while waiting
         assert!(q.is_first(b.id));
-        q.leave(b.id); // b took a slot
-        q.rejoin_first(b.id); // its cluster failed: b goes back to the front
-        let c = q.join().unwrap();
+        let run = q.take(&b); // b took a slot
+        q.rejoin_first(&b); // its cluster failed: b goes back to the front
+        drop(run);
+        let c = q.join("k").unwrap();
         assert!(q.is_first(b.id) && !q.is_first(c.id));
         drop(b);
         drop(c);
-        let held: Vec<_> = (0..MAX_QUEUE).map(|_| q.join().unwrap()).collect();
-        assert!(q.join().is_none(), "full queue refuses");
+        let held: Vec<_> = (0..MAX_QUEUE).map(|i| q.join(&format!("k{}", i % 3)).unwrap()).collect();
+        assert_eq!(q.join("k").err(), Some(QueueFull::Pool), "full queue refuses");
         drop(held);
         assert_eq!(q.len(), 0);
+    }
+
+    /// ESC-6: keys take turns, a key at its concurrency cap is passed over,
+    /// and a key cannot fill the queue alone. Negative controls: within a
+    /// key the order stays FIFO, and an uncapped (internal) key is never
+    /// held at the cap.
+    #[test]
+    fn keys_take_turns_within_their_caps() {
+        let q = Queue::with_caps(3, 2);
+        let a1 = q.join("a").unwrap();
+        let a2 = q.join("a").unwrap();
+        let a3 = q.join("a").unwrap();
+        assert_eq!(q.join("a").err(), Some(QueueFull::Key), "a has three waiting");
+        let b1 = q.join("b").unwrap();
+        assert!(q.is_first(a1.id), "a came first");
+        let ra1 = q.take(&a1);
+        assert!(q.is_first(b1.id), "then b, before a's second");
+        let rb1 = q.take(&b1);
+        assert!(q.is_first(a2.id), "b has nothing left: a again, in order");
+        let ra2 = q.take(&a2);
+        assert!(!q.is_first(a3.id), "a runs two: its cap holds the third back");
+        drop(ra1);
+        assert!(q.is_first(a3.id), "one of a's ended: its next goes");
+        drop((ra2, rb1, a3));
+
+        let q = Queue::with_caps(3, 1);
+        q.set_uncapped(["internal".to_string()]);
+        let i1 = q.join("internal").unwrap();
+        let i2 = q.join("internal").unwrap();
+        let _r = q.take(&i1);
+        assert!(q.is_first(i2.id), "internal keys are not held at the cap");
+        let more: Vec<_> = (0..5).map(|_| q.join("internal").unwrap()).collect();
+        assert_eq!(more.len(), 5, "nor at the per-key queue cap");
     }
 
     fn sse(after: Duration) -> impl std::future::Future<Output = Response> + Send + 'static {
