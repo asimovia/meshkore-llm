@@ -261,6 +261,9 @@ pub fn first_generation(unix_secs: u64) -> u64 {
     unix_secs.saturating_sub(GENERATION_EPOCH).max(1)
 }
 
+/// A member that rejoined this recently may be why its head failed.
+const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
+
 struct NodeEntry {
     hello: Hello,
     lending: bool,
@@ -815,6 +818,18 @@ impl PoolHub {
                 self.reconcile(&mut inner, now);
             }
             ToCoordinator::Engine { generation, state } => {
+                // A head whose engine dies while one of its members is away
+                // or has just come back died of that member, not of its own
+                // fault: benching it would leave a two-machine pool without
+                // a copy for the whole cooldown (seen live on 0.1.20 day).
+                let mate_missing = inner.clusters.iter().find(|g| g.id == generation).is_some_and(|g| {
+                    node_id == g.plan.head()
+                        && g.plan.members.iter().filter(|m| m.node_id != node_id).any(|m| {
+                            inner.nodes.get(&m.node_id).is_none_or(|n| {
+                                n.away_since.is_some() || now.duration_since(n.joined) < MATE_RETURN_WINDOW
+                            })
+                        })
+                });
                 let Some(g) = inner.clusters.iter_mut().find(|g| g.id == generation) else { return };
                 if !g.plan.contains(node_id) {
                     return;
@@ -850,9 +865,17 @@ impl PoolHub {
                         release(&mut inner, g);
                     }
                 }
-                if failed {
+                if failed && !(mate_missing && !blocked) {
                     let pause = if blocked { self.cfg.blocked_cooldown } else { self.cfg.failure_cooldown };
                     inner.benched_until.insert(node_id.to_string(), now + pause);
+                } else if failed {
+                    info!(node = %short(node_id), generation, "Head failed while a member was away; not benched");
+                    // Its copy is gone all the same: free it so the head
+                    // forms again with whoever is there.
+                    if let Some(i) = inner.clusters.iter().position(|g| g.id == generation) {
+                        let g = inner.clusters.remove(i);
+                        release(&mut inner, g);
+                    }
                 }
                 // Download progress and "starting" change nothing placement
                 // reads. A downloading node reports once a second, and a
@@ -2780,10 +2803,14 @@ mod tests {
         let w = nodes.iter().position(|n| n.id() == members[1]).unwrap();
         hub.disconnect(&nodes[w].id(), nodes[w].session);
         hub.on_message(&members[0], ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "x".into() } });
-        assert!(!hub.has_clusters(), "the away worker and the reserve form nothing while it is away");
+        // The head failed because its worker left, so it is not benched:
+        // head and reserve may form a copy, never with the away worker.
+        let away = nodes[w].id();
+        let placed = |hub: &PoolHub| hub.inner.lock().unwrap().clusters.iter().any(|g| g.plan.contains(&away));
+        assert!(!placed(&hub), "the away worker is in no new copy while it is away");
         let key = nodes.remove(w).key;
         let _back = rejoin(&hub, key, "w", None);
-        assert!(hub.has_clusters(), "back: it is placed with the reserve");
+        assert!(hub.has_clusters(), "back: the pool has a copy");
     }
 
     /// ESC-4: nodes that do not lend, or that reconnect lending the same,
@@ -3511,6 +3538,32 @@ mod tests {
         assert_eq!(hub.status().state, PoolState::Idle);
         hub.tick();
         assert_eq!(hub.status().state, PoolState::Idle);
+    }
+
+    /// A head that fails while its worker is away is not benched: the pool
+    /// forms again as soon as the worker is back. Negative control: the
+    /// same failure with every member present benches the head.
+    #[test]
+    fn a_head_that_fails_because_its_worker_left_is_not_benched() {
+        let run = |worker_away: bool| -> bool {
+            let hub = hub_with(pair_cfg());
+            let (head, worker, gen) = serving_pair(&hub);
+            {
+                let mut inner = hub.inner.lock().unwrap();
+                let long_ago = Instant::now() - Duration::from_secs(600);
+                for n in inner.nodes.values_mut() {
+                    n.joined = long_ago;
+                }
+                if worker_away {
+                    inner.nodes.get_mut(&worker.id()).unwrap().away_since = Some(Instant::now());
+                }
+            }
+            hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "SIGABRT".into() } });
+            let benched = hub.inner.lock().unwrap().benched_until.contains_key(&head.id());
+            benched
+        };
+        assert!(!run(true), "worker away: the head is not benched");
+        assert!(run(false), "negative control: all members present, the head is benched");
     }
 
     #[test]
