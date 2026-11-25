@@ -244,7 +244,6 @@ impl Session {
                         budget_bytes: self.rt.budget_bytes(),
                         paused: paused.map(Into::into),
                         ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
-            running: None,
                     };
                     if let Err(e) = send(&mut sink, &msg).await {
                         break Err(e);

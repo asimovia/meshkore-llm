@@ -361,6 +361,7 @@ mod tests {
             peer: None,
             paused: None,
             ram_budget_bytes: None,
+            running: None,
         });
         let json = serde_json::to_string(&hello).unwrap();
         assert!(json.contains("\"type\":\"hello\""));

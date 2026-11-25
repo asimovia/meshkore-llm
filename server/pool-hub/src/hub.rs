@@ -1753,6 +1753,7 @@ mod tests {
             peer: None,
             paused: None,
             ram_budget_bytes: None,
+            running: None,
         }
     }
 
