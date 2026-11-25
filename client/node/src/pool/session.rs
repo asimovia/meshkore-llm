@@ -63,6 +63,8 @@ const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Loading streams the workers' share of the weights to them: 30 GB over
 /// 1 GbE is about five minutes, a home uplink through the relay takes far
 /// longer.
+/// How often a loading head tells the hub its links still move.
+const LOAD_PROGRESS_EVERY: Duration = Duration::from_secs(60);
 const HEAD_START_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A session that lasted this long resets the reconnect backoff.
@@ -803,18 +805,49 @@ impl Session {
                 )
                 .map_err(|e| e.to_string())?;
                 let base = format!("http://{LOOPBACK}:{}", self.head_port);
-                tokio::select! {
-                    _ = cancel.cancelled() => { engine.stop().await; Ok(None) }
-                    r = engine::wait_healthy(&engine, &base, HEAD_START_TIMEOUT) => r.map(|_| {
-                        let mut ctx = HeadCtx::new(a.generation, base, key);
-                        ctx.links = meters;
-                        let ctx = Arc::new(ctx);
-                        Some(Up { engine, head: Some(ctx), _forwarders: forwarders })
-                    }),
-                }
+                // Loading sends each worker its share over the link, which
+                // takes most of an hour on a home uplink (Qwen3.8 to the PC:
+                // 14 GB at 5 MB/s). Tell the hub it is moving, so its stall
+                // timeout does not release the copy mid-load.
+                let outcome = {
+                    let healthy = engine::wait_healthy(&engine, &base, HEAD_START_TIMEOUT);
+                    tokio::pin!(healthy);
+                    let mut tick = tokio::time::interval(LOAD_PROGRESS_EVERY);
+                    tick.tick().await;
+                    let mut seen = link_activity(&meters);
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break None,
+                            r = &mut healthy => break Some(r),
+                            _ = tick.tick() => {
+                                let now = link_activity(&meters);
+                                if now != seen {
+                                    seen = now;
+                                    report(EngineState::Starting);
+                                }
+                            }
+                        }
+                    }
+                };
+                let Some(r) = outcome else {
+                    engine.stop().await;
+                    return Ok(None);
+                };
+                r.map(|_| {
+                    let mut ctx = HeadCtx::new(a.generation, base, key);
+                    ctx.links = meters;
+                    let ctx = Arc::new(ctx);
+                    Some(Up { engine, head: Some(ctx), _forwarders: forwarders })
+                })
             }
         }
     }
+}
+
+/// Round trips the head's links have completed so far: it changes while
+/// the head sends its workers their shares.
+fn link_activity(meters: &[(String, Arc<super::link::LinkMeter>)]) -> u64 {
+    meters.iter().map(|(_, m)| m.waits.load(std::sync::atomic::Ordering::Relaxed)).sum()
 }
 
 /// `b` is `a` with only the worker's head address changed.
