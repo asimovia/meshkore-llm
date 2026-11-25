@@ -38,7 +38,16 @@ const MAX_BODY: usize = head::MAX_BODY;
 
 pub async fn serve(rt: Arc<Runtime>, port: u16, shutdown: CancellationToken) {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    // A node that replaced itself (POOL44) waits for the old one to let go.
+    let mut tries = if std::env::var_os("HYVERK_RESTARTED").is_some() { 60 } else { 1 };
+    let bound = loop {
+        tries -= 1;
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(_) if tries > 0 => tokio::time::sleep(Duration::from_secs(1)).await,
+            r => break r,
+        }
+    };
+    let listener = match bound {
         Ok(l) => l,
         Err(e) => {
             warn!(%addr, error = %e, "Local API could not bind; spending disabled");

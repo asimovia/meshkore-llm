@@ -59,7 +59,7 @@ else
 fi
 echo "==> hyverk-node $VERSION for $PLATFORM (llama.cpp $LLAMA_BUILD)"
 
-HYVERK_VERSION="$VERSION" cargo build --release --locked -p hyverk-node --manifest-path "$ROOT/Cargo.toml"
+HYVERK_PACKAGED=1 HYVERK_VERSION="$VERSION" cargo build --release --locked -p hyverk-node --manifest-path "$ROOT/Cargo.toml"
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 NODE_BIN="$TARGET_DIR/release/hyverk-node"
 [ "$("$NODE_BIN" version)" = "$VERSION" ] || { echo "built node does not report $VERSION" >&2; exit 1; }

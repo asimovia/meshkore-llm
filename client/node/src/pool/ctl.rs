@@ -145,7 +145,15 @@ pub fn build_manifest(version: &str, dir: &Path, pub_date: &str) -> Result<relea
     if artifacts.is_empty() {
         return Err(format!("no artifacts for {version} in {}", dir.display()));
     }
-    Ok(release::Manifest { version: version.into(), pub_date: pub_date.into(), notes: format!("hyverk-node {version}"), artifacts })
+    // The commit the release was built from, for source builds (POOL44).
+    let source = std::env::var("HYVERK_SOURCE_COMMIT").ok().filter(|c| !c.is_empty()).map(|commit| release::Source { commit });
+    Ok(release::Manifest {
+        version: version.into(),
+        pub_date: pub_date.into(),
+        notes: format!("hyverk-node {version}"),
+        artifacts,
+        source,
+    })
 }
 
 pub fn release_cmd(args: Vec<String>) -> Result<(), String> {

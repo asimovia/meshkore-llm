@@ -234,6 +234,9 @@ pub struct Updates {
     pub to_hub: Mutex<Option<UnboundedSender<ToCoordinator>>>,
     /// Bumped with each lease answer from the hub: `(count, granted)`.
     pub lease: watch::Sender<(u64, bool)>,
+    /// A source build to start in place of this process once it has
+    /// stopped (POOL44).
+    pub relaunch: Mutex<Option<PathBuf>>,
 }
 
 impl Default for Updates {
@@ -248,6 +251,7 @@ impl Default for Updates {
             kick: Notify::new(),
             to_hub: Mutex::new(None),
             lease: watch::channel((0, false)).0,
+            relaunch: Mutex::new(None),
         }
     }
 }
@@ -282,6 +286,21 @@ impl Updates {
         if let Some(tx) = self.to_hub.lock().unwrap().as_ref() {
             let _ = tx.send(ToCoordinator::UpdateCheck(report));
         }
+    }
+
+    pub fn set_mode(&self, mode: &str) {
+        self.set(|s| s.mode = mode.into());
+    }
+
+    /// A check this node made itself (source builds, POOL44).
+    pub fn record(&self, latest: Option<String>, state: String) {
+        self.set(|s| {
+            if latest.is_some() {
+                s.latest = latest;
+            }
+            s.last_check = Some(unix_now());
+            s.state = state;
+        });
     }
 
     /// A check the desktop app made with its own updater.

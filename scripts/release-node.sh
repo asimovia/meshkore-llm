@@ -31,7 +31,13 @@ NODE="$TARGET_DIR/release/hyverk-node"
 DMG="$ROOT/dist/MeshKore-LLM_${VERSION}_aarch64.dmg"
 [ -f "$DMG" ] && cp "$DMG" "$OUT/"
 ls "$OUT"/hyverk-node-"$VERSION"-*.tar.gz >/dev/null 2>&1 || { echo "no packages for $VERSION in $OUT" >&2; exit 1; }
-RELEASE_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$NODE" release manifest "$VERSION" "$OUT"
+# Source builds rebuild from this exact commit (POOL44): it must be clean
+# and on our origin, or a node could not fetch it.
+COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || { echo "uncommitted changes: commit and push before releasing" >&2; exit 1; }
+git -C "$ROOT" fetch -q origin
+git -C "$ROOT" branch -r --contains "$COMMIT" | grep -q 'origin/' || { echo "$COMMIT is not on origin: push it first" >&2; exit 1; }
+HYVERK_SOURCE_COMMIT="$COMMIT" RELEASE_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$NODE" release manifest "$VERSION" "$OUT"
 "$NODE" release sign "$KEY" "$OUT/manifest.json"
 # The node's own key, not the one just used: catches a release key that is
 # not the one the shipped node and scripts trust.

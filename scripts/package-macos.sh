@@ -58,7 +58,7 @@ PY
 
 echo "==> hyverk-node"
 HYVERK_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/client/tray/src-tauri/tauri.conf.json")" \
-  cargo build --release --locked -p hyverk-node --manifest-path "$ROOT/Cargo.toml"
+  HYVERK_PACKAGED=1 cargo build --release --locked -p hyverk-node --manifest-path "$ROOT/Cargo.toml"
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 mkdir -p "$SRC_TAURI/binaries"
 cp "$TARGET_DIR/release/hyverk-node" "$SRC_TAURI/binaries/hyverk-node-$TRIPLE"

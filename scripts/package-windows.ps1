@@ -21,6 +21,7 @@ $SrcTauri = Join-Path $Tray "src-tauri"
 $Cache = Join-Path $env:LOCALAPPDATA "hyverk\cache"
 
 Write-Host "==> hyverk-node"
+$env:HYVERK_PACKAGED = "1"
 cargo build --release --locked -p hyverk-node --target $Triple --manifest-path (Join-Path $Root "Cargo.toml")
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $TargetDir = (cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $Root "Cargo.toml") | ConvertFrom-Json).target_directory

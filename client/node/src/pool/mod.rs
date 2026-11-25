@@ -29,6 +29,7 @@ pub mod p2p;
 pub mod power;
 pub mod seed;
 pub mod session;
+pub mod source_update;
 pub mod state;
 pub mod update;
 
@@ -384,6 +385,9 @@ pub async fn run_pool_node(
     if let Some(install) = update::Install::detect() {
         info!(root = %install.root.display(), platform = %install.platform, "Headless install; self-update on");
         tokio::spawn(update::run(rt.clone(), install, shutdown.clone()));
+    } else if let Some(src) = source_update::SourceInstall::detect(rt.state_dir.root()) {
+        info!(repo = %src.repo.display(), target = %src.target, "Source build; it rebuilds itself from our signed releases");
+        tokio::spawn(source_update::run(rt.clone(), src, shutdown.clone()));
     }
     {
         let (rt, shutdown) = (rt.clone(), shutdown.clone());
@@ -416,6 +420,13 @@ pub async fn run_pool_node(
     // Tell peers and the relay goodbye instead of dropping the endpoint.
     if let Some(p2p) = p2p {
         p2p.endpoint.close().await;
+    }
+    if let Some(exe) = rt.updates.relaunch.lock().unwrap().take() {
+        let log = rt.state_dir.logs().join("node-source.log");
+        match source_update::relaunch(&exe, Some(&log)) {
+            Ok(()) => info!(exe = %exe.display(), "Started the new build; this one exits"),
+            Err(e) => tracing::warn!(exe = %exe.display(), error = %e, "Could not start the new build"),
+        }
     }
     Ok(())
 }

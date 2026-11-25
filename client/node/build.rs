@@ -42,6 +42,20 @@ fn main() {
     let version: String = build_version(hash.as_deref(), dirty).chars().filter(|c| c.is_ascii_graphic()).take(32).collect();
     println!("cargo:rustc-env=HYVERK_BUILD_VERSION={version}");
     println!("cargo:rerun-if-env-changed=HYVERK_VERSION");
+    // Source self-update (POOL44): where this checkout is, the triple it was
+    // built for, and whether a packaging script built it (then never).
+    if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        if let Ok(root) = std::path::Path::new(&dir).join("../..").canonicalize() {
+            println!("cargo:rustc-env=HYVERK_SOURCE_ROOT={}", root.display());
+        }
+    }
+    if let Ok(t) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=HYVERK_BUILD_TARGET={t}");
+    }
+    if std::env::var("HYVERK_PACKAGED").is_ok_and(|v| !v.is_empty()) {
+        println!("cargo:rustc-env=HYVERK_PACKAGED=1");
+    }
+    println!("cargo:rerun-if-env-changed=HYVERK_PACKAGED");
     println!("cargo:rerun-if-changed=../tray/src-tauri/tauri.conf.json");
     // Re-run whenever HEAD changes (new commit / checkout)
     println!("cargo:rerun-if-changed=../../.git/HEAD");
