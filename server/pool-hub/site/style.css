@@ -228,6 +228,13 @@ footer {
 .chip { font-size: 0.8rem; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip.head { border-color: var(--accent); color: var(--accent); }
 #node-scroll.tall { max-height: 520px; overflow-y: auto; }
+/* A node behind the newest release in the pool: a quiet marker. */
+td.ver-old { color: var(--warn); }
+.pending {
+  margin-left: 6px; padding: 0 6px; border: 1px solid var(--warn); border-radius: 999px;
+  font-family: ui-sans-serif, system-ui, sans-serif; font-size: 0.7rem; color: var(--warn); vertical-align: 1px;
+}
+.chip.old { border-style: dashed; border-color: var(--warn); }
 #node-count { text-transform: none; letter-spacing: 0; }
 
 @media (max-width: 560px) {

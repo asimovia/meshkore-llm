@@ -177,6 +177,46 @@ function linePath(values, w, h, max) {
   return parts.join(" ");
 }
 
+/** A node's version, short: `0.1.22`, or `0.1.22+93c3e00` for a source
+ *  build (a `*` when it had local changes). Empty when unknown. */
+function shortVersion(v) {
+  if (typeof v !== "string" || !v) return "";
+  const m = v.trim().match(/^v?(\d+\.\d+\.\d+)(?:[-+]([0-9A-Za-z.]+))?/);
+  if (!m) return v.slice(0, 16);
+  if (!m[2]) return m[1];
+  const dirty = /\bdirty\b/.test(m[2]);
+  const hash = m[2].replace(/\.?dirty/, "").replace(/^g/, "").slice(0, 7);
+  return hash ? `${m[1]}+${hash}${dirty ? "*" : ""}` : m[1];
+}
+
+/** `X.Y.Z` of a version as numbers, or null. Build metadata is ignored. */
+function versionParts(v) {
+  const m = typeof v === "string" && v.trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareVersions(a, b) {
+  const x = versionParts(a), y = versionParts(b);
+  if (!x || !y) return 0;
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+  return 0;
+}
+
+/** The newest version among the nodes (by X.Y.Z), or "". */
+function newestVersion(nodes) {
+  let best = "";
+  for (const n of nodes || []) {
+    if (versionParts(n.version) && (!best || compareVersions(n.version, best) > 0)) best = n.version;
+  }
+  return best;
+}
+
+/** A node runs an older release than the newest in the pool. Unknown
+ *  versions are not flagged. */
+function updatePending(node, newest) {
+  return !!newest && !!versionParts(node.version) && compareVersions(node.version, newest) < 0;
+}
+
 /** Requests of a history bucket by type, front door plans plus the
  *  members' own endpoints (what the heads finished beyond the front door). */
 function requestTypes(b) {
@@ -300,6 +340,7 @@ function boot() {
   }
 
   function renderClusters(clusters, nodes) {
+    const newest = newestVersion(nodes);
     const byCluster = new Map();
     for (const n of nodes) {
       if (!n.cluster) continue;
@@ -320,7 +361,11 @@ function boot() {
       const list = (byCluster.get(c.generation) || []).sort((a, b) => (a.role === "head" ? -1 : b.role === "head" ? 1 : 0));
       for (const n of list) {
         const link = n.link && n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms/wait` : "";
-        members.append(el("span", `chip ${n.role === "head" ? "head" : ""}`, `${n.name || n.id} · ${n.role || "member"}${link}`));
+        const ver = shortVersion(n.version);
+        const old = updatePending(n, newest);
+        const chip = el("span", `chip ${n.role === "head" ? "head" : ""} ${old ? "old" : ""}`.trim(), `${n.name || n.id} · ${n.role || "member"}${ver ? ` · ${ver}` : ""}${link}`);
+        if (old) chip.title = `update pending: the pool runs ${shortVersion(newest)}`;
+        members.append(chip);
       }
       if (!list.length) members.append(el("span", "chip", `head ${c.head}`));
       card.append(head, meta, stats, members);
@@ -335,13 +380,21 @@ function boot() {
   }
 
   function renderNodes(nodes, total) {
+    const newest = newestVersion(nodes);
     const rows = nodes.map((n) => {
       const tr = document.createElement("tr");
+      const old = updatePending(n, newest);
+      const ver = cell(shortVersion(n.version) || "-", old ? "id ver-old" : "id");
+      if (old) {
+        ver.title = `update pending: the pool runs ${shortVersion(newest)}`;
+        ver.append(el("span", "pending", "update"));
+      }
       tr.append(
         cell(n.id, "id"),
         cell(n.name || ""),
         cell(n.cluster ? String(n.cluster) : "-"),
         cell(`${HW_TEXT[n.accelerator] || n.accelerator}, ${fmt.gib(n.ram_bytes)} GiB, ${n.os}`),
+        ver,
         cell(n.role || "standby", n.role === "head" ? "role-head" : ""),
         cell(n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB` : "-"),
         cell(n.lending ? `${fmt.gib(n.budget_bytes)} GiB` : PAUSE_TEXT[n.paused] || "not lending"),
@@ -509,7 +562,7 @@ function boot() {
 }
 
 if (typeof module === "object" && module.exports) {
-  module.exports = { mergeFrame, createFeed, linePath, requestTypes, SETTLE_SECS };
+  module.exports = { mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, SETTLE_SECS };
 } else {
   boot();
 }

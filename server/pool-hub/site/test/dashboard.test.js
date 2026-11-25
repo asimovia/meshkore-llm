@@ -4,7 +4,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert");
-const { mergeFrame, createFeed, linePath, requestTypes } = require("../app.js");
+const { mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending } = require("../app.js");
 
 const frame = (uptime, nodes, extra = {}) =>
   Object.assign({ hub: { uptime_secs: uptime }, nodes: Array.from({ length: nodes }, (_, i) => ({ id: "n" + i })), clusters: nodes ? [{ generation: 1 }] : [], nodes_online: nodes }, extra);
@@ -156,4 +156,21 @@ test("charts helpers", () => {
   assert.strictEqual(linePath([5, null, 5], 600, 100, 10), "M0.0,50.0 M600.0,50.0", "a gap, not a drop");
   const t = requestTypes({ requests: { internal: { ok: 3, "5xx": 1 }, demo: { ok: 1, queue_full: 2 } }, head_requests: 9 });
   assert.deepStrictEqual(t, { internal: 3, metered: 0, demo: 1, nodes: 5, errors: 3 });
+});
+
+test("versions: short form, newest, update pending", () => {
+  assert.strictEqual(shortVersion("0.1.22"), "0.1.22");
+  assert.strictEqual(shortVersion("0.1.22+93c3e00"), "0.1.22+93c3e00");
+  assert.strictEqual(shortVersion("0.1.22+93c3e00abcdef.dirty"), "0.1.22+93c3e00*");
+  assert.strictEqual(shortVersion(""), "");
+  assert.strictEqual(shortVersion(undefined), "");
+  assert.strictEqual(compareVersions("0.1.9", "0.1.10"), -1, "numeric, not text");
+  assert.strictEqual(compareVersions("0.1.22+abc", "0.1.22"), 0, "build metadata ignored");
+  const nodes = [{ version: "0.1.0" }, { version: "0.1.22+93c3e00" }, { version: "0.1.21" }, { version: null }];
+  const newest = newestVersion(nodes);
+  assert.strictEqual(compareVersions(newest, "0.1.22"), 0);
+  assert.deepStrictEqual(nodes.map((n) => updatePending(n, newest)), [true, false, true, false]);
+  // Negative control: a pool all on one release flags nobody.
+  const same = [{ version: "0.1.22" }, { version: "0.1.22+abc" }];
+  assert.ok(same.every((n) => !updatePending(n, newestVersion(same))));
 });
