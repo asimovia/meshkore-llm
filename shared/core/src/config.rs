@@ -72,6 +72,12 @@ pub struct NodePoolConfig {
     /// Lend memory and compute at start-up. Spending credits only needs the
     /// node running, not lending.
     pub lend: bool,
+    /// Lending set on the command line (`--lend`, `--no-lend`). It wins over
+    /// the choice saved in `pool_settings.json` and is saved in its place;
+    /// unset, the saved choice stands and `lend` only applies on a first
+    /// start. Not read from `pool.toml`.
+    #[serde(skip)]
+    pub lend_flag: Option<bool>,
     /// Share of accelerator memory lent to the pool, 0.1 to 0.9.
     pub memory_fraction: f32,
     /// Stop lending on battery or in a power-saving mode. Unset keeps the
@@ -121,6 +127,7 @@ impl Default for NodePoolConfig {
         Self {
             enabled: false,
             lend: true,
+            lend_flag: None,
             memory_fraction: 0.5,
             pause_on_battery: None,
             pause_on_low_power: None,

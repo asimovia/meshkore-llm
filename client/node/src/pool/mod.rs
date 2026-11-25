@@ -264,6 +264,28 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// Flags given at start over the saved settings. True when anything
+/// changed, so the caller saves it. A command-line `--lend` / `--no-lend`
+/// is the owner's latest word: it wins over `pool_settings.json` (a node
+/// started with `--lend` whose file said off did not lend, seen on the PC).
+fn apply_flags(settings: &mut Settings, pool: &hyverk_core::config::NodePoolConfig) -> bool {
+    let mut changed = false;
+    if let Some(l) = pool.lend_flag.filter(|l| *l != settings.lending) {
+        tracing::info!(lending = l, "Lending set on the command line; saved");
+        settings.lending = l;
+        changed = true;
+    }
+    if let Some(p) = pool.pause_on_battery.filter(|p| *p != settings.pause_on_battery) {
+        settings.pause_on_battery = p;
+        changed = true;
+    }
+    if let Some(p) = pool.pause_on_low_power.filter(|p| *p != settings.pause_on_low_power) {
+        settings.pause_on_low_power = p;
+        changed = true;
+    }
+    changed
+}
+
 /// Run the node in pool mode until `shutdown`.
 pub async fn run_pool_node(
     config: &NodeConfig,
@@ -280,16 +302,7 @@ pub async fn run_pool_node(
         pause_on_low_power: false,
         ram_fraction: budget::DEFAULT_RAM_FRACTION,
     });
-    let mut changed = false;
-    if let Some(p) = pool.pause_on_battery.filter(|p| *p != settings.pause_on_battery) {
-        settings.pause_on_battery = p;
-        changed = true;
-    }
-    if let Some(p) = pool.pause_on_low_power.filter(|p| *p != settings.pause_on_low_power) {
-        settings.pause_on_low_power = p;
-        changed = true;
-    }
-    if changed {
+    if apply_flags(&mut settings, pool) {
         state_dir.save_settings(&settings)?;
     }
     engine::reap_stale(&state_dir.logs());
@@ -401,6 +414,27 @@ pub async fn run_pool_node(
 mod tests {
     use super::power::PowerState;
     use super::*;
+
+    /// The PC: `pool_settings.json` saved `lending=false`, the node started
+    /// with `--lend`. The flag wins and is saved. Negative controls: with no
+    /// flag the saved choice stands, also against a `pool.toml` `lend`.
+    #[test]
+    fn a_command_line_lend_beats_the_saved_choice() {
+        let saved_off = Settings { lending: false, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5 };
+        let mut s = saved_off;
+        let pool = hyverk_core::config::NodePoolConfig { lend: true, lend_flag: Some(true), ..Default::default() };
+        assert!(apply_flags(&mut s, &pool), "changed, so it is saved");
+        assert!(s.lending);
+
+        let mut s = saved_off;
+        let file_only = hyverk_core::config::NodePoolConfig { lend: true, lend_flag: None, ..Default::default() };
+        assert!(!apply_flags(&mut s, &file_only));
+        assert!(!s.lending, "no flag: the owner's saved switch stands");
+
+        let mut on = Settings { lending: true, ..saved_off };
+        let no_lend = hyverk_core::config::NodePoolConfig { lend_flag: Some(false), ..Default::default() };
+        assert!(apply_flags(&mut on, &no_lend) && !on.lending, "--no-lend switches it off");
+    }
 
     #[test]
     fn power_pauses_only_lending_the_owner_wants_paused() {

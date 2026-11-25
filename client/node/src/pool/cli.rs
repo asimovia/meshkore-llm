@@ -25,7 +25,8 @@ Options:
                      or HYVERK_STATE_DIR)
   --engine-dir DIR   Folder with llama-server and ggml-rpc-server
   --api-port PORT    Local API port (default 17080)
-  --lend             Lend on first start (otherwise off until switched on)
+  --lend, --no-lend  Switch lending on or off now (saved). Without either,
+                     the saved choice stands; a first start does not lend
   --pause-on-battery on|off
                      Stop lending while on battery (default on; saved)
   --pause-on-low-power on|off
@@ -34,7 +35,8 @@ Options:
   -h, --help         Show this help
 
 A <state-dir>/pool.toml, when present, is read first; flags override it.
-Once lending is switched on or off, pool_settings.json keeps that choice.";
+pool_settings.json keeps the last lending choice; a flag on the command line
+replaces it, a pool.toml `lend` only sets the first start.";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct PoolArgs {
@@ -43,7 +45,8 @@ pub struct PoolArgs {
     pub state_dir: Option<PathBuf>,
     pub engine_dir: Option<PathBuf>,
     pub api_port: Option<u16>,
-    pub lend: bool,
+    /// `--lend` / `--no-lend`: `None` keeps the saved choice.
+    pub lend: Option<bool>,
     pub pause_on_battery: Option<bool>,
     pub pause_on_low_power: Option<bool>,
     pub help: bool,
@@ -64,7 +67,14 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, S
             "--state-dir" => out.state_dir = Some(PathBuf::from(value()?)),
             "--engine-dir" => out.engine_dir = Some(PathBuf::from(value()?)),
             "--api-port" => out.api_port = Some(value()?.parse().map_err(|_| "--api-port must be a port number")?),
-            "--lend" => out.lend = true,
+            "--lend" => {
+                out.lend = Some(match inline.as_deref() {
+                    None | Some("on" | "true" | "yes" | "1") => true,
+                    Some("off" | "false" | "no" | "0") => false,
+                    _ => return Err("--lend takes on or off".into()),
+                })
+            }
+            "--no-lend" => out.lend = Some(false),
             "--pause-on-battery" => {
                 out.pause_on_battery = Some(match value()?.as_str() {
                     "on" | "true" | "yes" | "1" => true,
@@ -105,7 +115,10 @@ pub fn node_config(args: &PoolArgs, env_hub: Option<String>, env_state: Option<S
         n.pool.lend = false;
         n
     };
-    node.pool.lend |= args.lend;
+    if let Some(l) = args.lend {
+        node.pool.lend = l;
+        node.pool.lend_flag = Some(l);
+    }
     let file_hub = (node.coordinator_url != NodeConfig::default().coordinator_url).then(|| node.coordinator_url.clone());
     node.coordinator_url = args
         .hub
@@ -169,6 +182,11 @@ mod tests {
         assert_eq!(parse_args(args(&["--pause-on-low-power", "on"])).unwrap().pause_on_low_power, Some(true));
         assert!(parse_args(args(&["--pause-on-low-power", "maybe"])).is_err());
         assert!(parse_args(args(&["--pause-on-battery", "maybe"])).is_err());
+        assert_eq!(parse_args(args(&[])).unwrap().lend, None);
+        assert_eq!(parse_args(args(&["--lend"])).unwrap().lend, Some(true));
+        assert_eq!(parse_args(args(&["--lend=off"])).unwrap().lend, Some(false));
+        assert_eq!(parse_args(args(&["--no-lend"])).unwrap().lend, Some(false));
+        assert!(parse_args(args(&["--lend=maybe"])).is_err());
     }
 
     #[test]
@@ -182,8 +200,12 @@ mod tests {
         assert_eq!(c.pool.pause_on_battery, None, "no flag keeps the saved choice");
         let keep = PoolArgs { pause_on_battery: Some(false), state_dir: base.state_dir.clone(), ..Default::default() };
         assert_eq!(node_config(&keep, None, None).unwrap().pool.pause_on_battery, Some(false));
-        let lend = PoolArgs { lend: true, state_dir: base.state_dir.clone(), ..Default::default() };
-        assert!(node_config(&lend, None, None).unwrap().pool.lend);
+        assert_eq!(c.pool.lend_flag, None, "no flag keeps the saved lending choice");
+        let lend = PoolArgs { lend: Some(true), state_dir: base.state_dir.clone(), ..Default::default() };
+        let c2 = node_config(&lend, None, None).unwrap();
+        assert!(c2.pool.lend && c2.pool.lend_flag == Some(true));
+        let off = PoolArgs { lend: Some(false), state_dir: base.state_dir.clone(), ..Default::default() };
+        assert_eq!(node_config(&off, None, None).unwrap().pool.lend_flag, Some(false));
         let from_env = node_config(&PoolArgs::default(), None, Some(dir.path().display().to_string())).unwrap();
         assert_eq!(from_env.pool.state_dir.as_deref(), Some(dir.path()));
         assert_eq!(c.coordinator_url, DEFAULT_HUB);
