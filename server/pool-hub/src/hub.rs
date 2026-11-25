@@ -297,7 +297,13 @@ struct Inner {
     next_session: u64,
     /// Strongest model first, then by generation.
     clusters: Vec<Generation>,
+    /// When the set of eligible candidates last changed (ESC-4): admits,
+    /// reconnects and messages that leave it as it was do not move it, so
+    /// churn of nodes that do not lend, or that come straight back, never
+    /// holds an upgrade or a repack off for good.
     pool_changed_at: Instant,
+    /// Fingerprint of that set: ids and what each lends.
+    candidate_set: u64,
     benched_until: HashMap<String, Instant>,
     traffic: Traffic,
     /// Endpoint ids a connected node invited onto our relay, until when.
@@ -532,6 +538,7 @@ impl PoolHub {
                 next_session: 1,
                 clusters: Vec::new(),
                 pool_changed_at: now,
+                candidate_set: 0,
                 benched_until: HashMap::new(),
                 relay_guests: HashMap::new(),
                 front_active: HashMap::new(),
@@ -634,7 +641,6 @@ impl PoolHub {
             direct = n.hello.direct.is_some(),
             "Pool node admitted"
         );
-        inner.pool_changed_at = now;
         self.reconcile(&mut inner, now);
         Ok(session)
     }
@@ -655,7 +661,6 @@ impl PoolHub {
         }
         inner.nodes.remove(node_id);
         info!(node = %short(node_id), "Pool node left");
-        inner.pool_changed_at = now;
         self.reconcile(&mut inner, now);
     }
 
@@ -692,7 +697,6 @@ impl PoolHub {
                 n.budget_bytes = budget_bytes;
                 n.ram_budget_bytes = ram_budget_bytes;
                 info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), ram_gib = gib(ram_budget_bytes.unwrap_or(0)), paused = n.paused.unwrap_or("no"), "Lending changed");
-                inner.pool_changed_at = now;
                 self.reconcile(&mut inner, now);
             }
             ToCoordinator::Engine { generation, state } => {
@@ -801,7 +805,6 @@ impl PoolHub {
         for id in gone {
             inner.nodes.remove(&id);
             info!(node = %short(&id), "Pool node left; it did not come back in time");
-            inner.pool_changed_at = now;
         }
         let window = self.cfg.adopt_window;
         let expired: Vec<u64> =
@@ -809,12 +812,10 @@ impl PoolHub {
         for generation in expired {
             warn!(generation, "Not every member of a live cluster came back; reforming it");
             abandon_adoption(&mut inner, generation);
-            inner.pool_changed_at = now;
         }
         let before = inner.benched_until.len();
         inner.benched_until.retain(|_, until| *until > now);
         if inner.benched_until.len() != before {
-            inner.pool_changed_at = now;
         }
 
         let stalled: Vec<String> = inner
@@ -1336,7 +1337,6 @@ impl PoolHub {
             draining: false,
         });
         inner.clusters.sort_by(|a, b| b.model.rank.cmp(&a.model.rank).then(a.id.cmp(&b.id)));
-        inner.pool_changed_at = now;
     }
 
     /// What the members of `plan` lend now, as placement reads it.
@@ -1378,6 +1378,11 @@ impl PoolHub {
             })
             .collect();
 
+        let set = candidate_fingerprint(&candidates);
+        if set != inner.candidate_set {
+            inner.candidate_set = set;
+            inner.pool_changed_at = now;
+        }
         let upgrade_allowed = now.duration_since(inner.pool_changed_at) >= self.cfg.upgrade_after;
         // Trusted and other nodes are planned apart, so a copy is never
         // mixed (SEC-1). With no trust list there is one group. Each group
@@ -1597,6 +1602,17 @@ fn routable(g: &Generation, nodes: &HashMap<String, NodeEntry>) -> bool {
     g.serving
         && !g.draining
         && g.plan.members.iter().all(|m| nodes.get(&m.node_id).is_some_and(|n| n.away_since.is_none()))
+}
+
+/// Which nodes placement may use and what each lends, order aside.
+fn candidate_fingerprint(candidates: &[Candidate]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut set: Vec<(&str, u64, u64)> =
+        candidates.iter().map(|c| (c.node_id.as_str(), c.budget_bytes, c.accel_bytes)).collect();
+    set.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    set.hash(&mut h);
+    h.finish() | 1
 }
 
 /// Give up on adopting `generation`: every member that reported it stops
@@ -2425,6 +2441,35 @@ mod tests {
         let key = nodes.remove(w).key;
         let _back = rejoin(&hub, key, "w", None);
         assert!(hub.has_clusters(), "back: it is placed with the reserve");
+    }
+
+    /// ESC-4: nodes that do not lend, or that reconnect lending the same,
+    /// leave the stability clock alone. Negative control: a node that
+    /// starts lending, or lends more, moves it.
+    #[test]
+    fn churn_that_changes_no_candidate_keeps_the_pool_stable() {
+        let hub = hub_with(pair_cfg());
+        let (head, worker, _gen) = serving_pair(&hub);
+        let at = || hub.inner.lock().unwrap().pool_changed_at;
+        let t0 = at();
+        for i in 0..3 {
+            let key = NodeKey::generate();
+            let (tx, _rx) = unbounded_channel();
+            let mut h = hello(&key, "n", &format!("viewer{i}"), 0);
+            h.lending = false;
+            hub.admit("n", h, None, tx).unwrap();
+        }
+        let (tx, _rx) = unbounded_channel();
+        hub.admit("n3", hello(&worker.key, "n3", "w", 23), None, tx).unwrap();
+        hub.tick();
+        assert_eq!(at(), t0, "non-lending joins and a same-budget reconnect change nothing");
+        std::thread::sleep(Duration::from_millis(5));
+        let _c = join(&hub, "c", 23);
+        assert!(at() > t0, "a new lender does");
+        let t1 = at();
+        std::thread::sleep(Duration::from_millis(5));
+        hub.on_message(&head.id(), ToCoordinator::Lending { lending: true, budget_bytes: 30 * GIB, paused: None, ram_budget_bytes: None });
+        assert!(at() > t1, "so does a lender that lends more");
     }
 
     /// POOL30, the operator's churn rules with three machines (two hold a
