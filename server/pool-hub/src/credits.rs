@@ -10,6 +10,11 @@
 //!   claims (POOL8): every token a cluster's head reports is credited to
 //!   its members in proportion to the bytes of the model each one holds. A
 //!   node kept out of every copy earns nothing.
+//! - A caller that signs with its own key (`MeshKore-Sig`, POOL46) has an
+//!   account named by that public key. One credit is one token. Its balance
+//!   is what it was granted the first time it was seen, plus what the node
+//!   with the same key earned, minus the tokens it spent (prompt and
+//!   answer). Nothing here is money.
 //! - The ledger is a JSON file (`HYVERK_CREDITS_FILE`), flushed by the
 //!   hub's tick when it changed, so a restart or a deploy loses at most a
 //!   few seconds of counts.
@@ -27,6 +32,17 @@ pub const INTERNAL_HOLDERS: &[&str] = &["reddit-classifier", "meshkore-agents"];
 pub const DEFAULT_DAILY_TOKENS: u64 = 200_000;
 /// Daily token quota of the demo key.
 pub const DEMO_DAILY_TOKENS: u64 = 100_000;
+/// Credits a signed caller gets the first time it is seen (POOL46): enough
+/// for about fifty requests of 2,000 tokens.
+pub const FREE_CREDITS: u64 = 100_000;
+/// Prefix of a signed caller's entry in [`LedgerData::keys`], so its usage
+/// never collides with the name of an issued key.
+pub const ACCOUNT_PREFIX: &str = "mk:";
+
+/// The holder name under which a signed caller's usage is kept.
+pub fn account_holder(pubkey_hex: &str) -> String {
+    format!("{ACCOUNT_PREFIX}{pubkey_hex}")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +50,9 @@ pub enum Plan {
     Internal,
     Metered,
     Demo,
+    /// A signed caller paying with its credit balance. Never read from the
+    /// key file: [`Plan::parse`] does not know it.
+    Credits,
 }
 
 impl Plan {
@@ -60,6 +79,11 @@ impl KeyPlan {
         Self { plan: Plan::Internal, daily_tokens: None }
     }
 
+    /// A signed caller: no daily quota, its balance is the limit.
+    pub fn credits() -> Self {
+        Self { plan: Plan::Credits, daily_tokens: None }
+    }
+
     /// The plan of a key-file line's extra fields (`[plan] [daily=<n>]`),
     /// for holder `name`.
     pub fn from_fields<'a>(name: &str, fields: impl Iterator<Item = &'a str>) -> Self {
@@ -77,6 +101,7 @@ impl KeyPlan {
             Plan::Internal => None,
             Plan::Metered => Some(daily.unwrap_or(DEFAULT_DAILY_TOKENS)),
             Plan::Demo => Some(daily.unwrap_or(DEMO_DAILY_TOKENS)),
+            Plan::Credits => None,
         };
         Self { plan, daily_tokens }
     }
@@ -107,12 +132,35 @@ pub struct NodeCredit {
     pub tokens_as_head: u64,
 }
 
+/// A signed caller, named by its public key (hex).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    /// Free credits given when it was first seen.
+    pub granted: u64,
+    pub first_seen: u64,
+}
+
+/// What a signed caller has, in credits (one per token).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Balance {
+    pub granted: u64,
+    /// Whole credits the node with the same key earned by serving.
+    pub earned: u64,
+    /// Prompt plus answer tokens of its answered requests.
+    pub spent: u64,
+    /// `granted + earned - spent`; below zero after a last answer that
+    /// cost more than was left.
+    pub balance: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LedgerData {
     #[serde(default)]
     pub keys: HashMap<String, KeyUsage>,
     #[serde(default)]
     pub nodes: HashMap<String, NodeCredit>,
+    #[serde(default)]
+    pub accounts: HashMap<String, Account>,
 }
 
 /// Why a request is refused before it queues.
@@ -206,6 +254,33 @@ impl Ledger {
         st.1 = true;
     }
 
+    /// Is `pubkey` a signed caller we already granted credits to?
+    pub fn has_account(&self, pubkey: &str) -> bool {
+        self.state.lock().unwrap().0.accounts.contains_key(pubkey)
+    }
+
+    /// Open the account of `pubkey` with `credits` free ones. False, and
+    /// nothing changes, when it already has one: the grant is once per key.
+    pub fn grant(&self, pubkey: &str, credits: u64, unix_secs: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.0.accounts.contains_key(pubkey) {
+            return false;
+        }
+        st.0.accounts.insert(pubkey.to_string(), Account { granted: credits, first_seen: unix_secs });
+        st.1 = true;
+        true
+    }
+
+    /// What the signed caller `pubkey` has: its grant, plus what the node
+    /// with that key earned, minus what it spent.
+    pub fn balance(&self, pubkey: &str) -> Balance {
+        let st = self.state.lock().unwrap();
+        let granted = st.0.accounts.get(pubkey).map_or(0, |a| a.granted);
+        let earned = st.0.nodes.get(pubkey).map_or(0, |n| n.credits.max(0.0).floor() as u64);
+        let spent = st.0.keys.get(&account_holder(pubkey)).map_or(0, |u| u.prompt_tokens + u.completion_tokens);
+        Balance { granted, earned, spent, balance: (granted + earned) as i64 - spent as i64 }
+    }
+
     pub fn key(&self, holder: &str) -> KeyUsage {
         self.state.lock().unwrap().0.keys.get(holder).cloned().unwrap_or_default()
     }
@@ -282,6 +357,43 @@ impl UsageMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// POOL46: a signed caller's balance is grant + earned - spent, and the
+    /// grant happens once. Negative control: a second grant changes nothing,
+    /// and a key with no account and no node has nothing.
+    #[test]
+    fn account_balance_is_grant_plus_earned_minus_spent() {
+        let l = Ledger::open(None);
+        assert_eq!(l.balance("aa"), Balance::default(), "unknown key has nothing");
+        assert!(l.grant("aa", FREE_CREDITS, 10));
+        assert!(!l.grant("aa", FREE_CREDITS, 11), "the grant is once per key");
+        assert!(l.has_account("aa") && !l.has_account("bb"));
+        // The node with the same key serves: 1000 tokens, holding 3/4 of the model.
+        l.credit(&[("aa".to_string(), 3), ("cc".to_string(), 1)], 1000);
+        l.spend(&account_holder("aa"), 400, 100, 20);
+        let b = l.balance("aa");
+        assert_eq!((b.granted, b.earned, b.spent), (FREE_CREDITS, 750, 500));
+        assert_eq!(b.balance, FREE_CREDITS as i64 + 250);
+        // A node that only lends, never granted: it can spend what it earned.
+        assert_eq!(l.balance("cc").balance, 250);
+        // Spending past the balance shows as a negative balance, not a wrap.
+        l.spend(&account_holder("cc"), 300, 0, 21);
+        assert_eq!(l.balance("cc").balance, -50);
+        // An issued key named like a public key is a different ledger entry.
+        l.spend("aa", 9, 9, 22);
+        assert_eq!(l.balance("aa").spent, 500);
+    }
+
+    #[test]
+    fn accounts_survive_a_reload_and_old_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credits.json");
+        std::fs::write(&path, r#"{"keys":{},"nodes":{}}"#).unwrap();
+        let l = Ledger::open(Some(path.clone()));
+        assert!(l.grant("aa", 7, 1));
+        l.flush();
+        assert_eq!(Ledger::open(Some(path)).balance("aa").granted, 7);
+    }
 
     #[test]
     fn plans_come_from_the_key_file_and_our_holders_are_internal() {

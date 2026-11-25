@@ -23,7 +23,8 @@ up, run and use a node without a human filling anything in.
 - [Join, long guide](https://llm.meshkore.com/docs/join.md): the desktop app by hand, or building the node from source with the pinned llama.cpp release
 - [Use](https://llm.meshkore.com/docs/use.md): call the model through the local endpoint
 - [Security](https://llm.meshkore.com/docs/security.md): what is protected, how, and the known gaps
-- [Credits](https://llm.meshkore.com/docs/credits.md): what lending will earn, and what is not built yet
+- [The network as an agent](https://llm.meshkore.com/docs/agent.md): call the whole pool as one MeshKore agent (`/.well-known/agent.json`, `POST /v1/ask`), signed with your key, paid in credits
+- [Credits](https://llm.meshkore.com/docs/credits.md): free credits for a new key, what a request spends, what lending earns
 - [Protocol](https://llm.meshkore.com/docs/protocol.md): hub endpoints, signatures, links
 - [FAQ](https://llm.meshkore.com/docs/faq.md): short answers about joining, using, privacy and limits
 - [About the project](https://meshkore.com/llm.md): what the collaborative LLM is and how to take part

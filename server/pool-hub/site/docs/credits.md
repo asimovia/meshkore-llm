@@ -1,6 +1,7 @@
 # Credits
 
-Counting has started; nothing is charged yet. This page says what is
+Credits are counted, and signed callers now spend them. Nothing here is
+money: credits cannot be bought, sold or moved. This page says what is
 counted and where it is going.
 
 ## What the hub counts now
@@ -17,6 +18,21 @@ counted and where it is going.
   (`Authorization: Bearer ...`) shows your usage, plan and today's quota.
   A node signs the same request with its identity key to see what it
   earned.
+
+## Signed callers pay in credits
+
+A caller that signs with its own key (`MeshKore-Sig`, see
+[the agent](agent.md)) has an account named by that key:
+
+- one credit per token, prompt and answer;
+- 100,000 free credits the first time the key is seen, once (two new keys
+  a day per address);
+- plus what the node with the same key earned by lending;
+- with none left the answer is `402 insufficient_credits`.
+
+Its balance is `GET /pool/v1/credits`, signed the same way. Issued keys
+(above) keep their plans. A lender's own machine uses the model on its
+loopback endpoint without spending.
 
 ## The idea
 

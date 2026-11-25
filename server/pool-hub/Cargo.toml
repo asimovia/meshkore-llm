@@ -22,10 +22,13 @@ serde_json = { workspace = true }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+base64 = "0.22"
+# Outbound HTTPS for the MeshKore registry heartbeat (POOL46). rustls with
+# bundled roots: the hub image has no OpenSSL and no CA store.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
-reqwest = { workspace = true }
 tempfile = "3"
