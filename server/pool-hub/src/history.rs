@@ -1,9 +1,10 @@
 //! Pool history for the dashboard: what the pool did over the last hours
 //! and days, kept across restarts.
 //!
-//! Two rings: one-minute buckets for six hours and fifteen-minute buckets
-//! for seven days. Every closed minute is folded into the quarter it
-//! belongs to, so a quarter is exactly the sum of its minutes. Each bucket
+//! Four rings: one-minute buckets for six hours, fifteen-minute buckets
+//! for seven days, hours for thirty days and days for ten years. Every
+//! closed minute is folded into the quarter, hour and day it belongs to,
+//! so each longer bucket is exactly the sum of its minutes. Each bucket
 //! holds aggregates only: requests at the front door by plan (`internal`,
 //! `metered`, `demo`, `none` for no valid key) and outcome (`ok`, `4xx`,
 //! `5xx`, `not_serving`, `queue_full`), what the heads finished (front door
@@ -27,6 +28,12 @@ pub const MINUTE: u64 = 60;
 pub const QUARTER: u64 = 900;
 pub const MINUTES_KEPT: usize = 6 * 60;
 pub const QUARTERS_KEPT: usize = 7 * 24 * 4;
+pub const HOUR: u64 = 3600;
+pub const DAY: u64 = 86400;
+pub const HOURS_KEPT: usize = 30 * 24;
+pub const DAYS_KEPT: usize = 3650;
+/// The windows `GET /pool/v1/history` answers, shortest first.
+pub const WINDOWS: [&str; 6] = ["1h", "6h", "24h", "7d", "30d", "all"];
 /// A gap between samples longer than this (the hub was down) is not
 /// counted as observed time.
 const MAX_SAMPLE_GAP: u64 = 10;
@@ -86,6 +93,12 @@ pub struct Bucket {
     pub clusters: u64,
     #[serde(default)]
     pub members: u64,
+    /// Machines connected, lending or not (most seen in the bucket).
+    #[serde(default)]
+    pub online: u64,
+    /// Memory lent by the machines lending (most seen in the bucket).
+    #[serde(default)]
+    pub lent_bytes: u64,
     /// Seconds observed, and of those, seconds with a copy serving.
     #[serde(default)]
     pub observed_secs: u64,
@@ -144,6 +157,8 @@ impl Bucket {
         self.lending = self.lending.max(m.lending);
         self.clusters = self.clusters.max(m.clusters);
         self.members = self.members.max(m.members);
+        self.online = self.online.max(m.online);
+        self.lent_bytes = self.lent_bytes.max(m.lent_bytes);
         self.observed_secs += m.observed_secs;
         self.serving_secs += m.serving_secs;
         if m.model.is_some() {
@@ -162,6 +177,8 @@ pub struct Gauges {
     pub tokens_per_sec: f64,
     pub queue: u64,
     pub lending: u64,
+    pub online: u64,
+    pub lent_bytes: u64,
     pub clusters_serving: u64,
     pub members_serving: u64,
     pub model: Option<String>,
@@ -221,6 +238,14 @@ struct Rings {
     /// The quarter the closed minutes are being folded into.
     #[serde(default)]
     quarter: Option<Bucket>,
+    #[serde(default)]
+    hours: VecDeque<Bucket>,
+    #[serde(default)]
+    hour: Option<Bucket>,
+    #[serde(default)]
+    days: VecDeque<Bucket>,
+    #[serde(default)]
+    day: Option<Bucket>,
     /// The minute being recorded.
     #[serde(default)]
     open: Option<Bucket>,
@@ -243,24 +268,39 @@ impl Rings {
         if let Some(mut done) = self.open.take() {
             done.close();
             self.totals.add(&done);
-            let q = done.t - done.t % QUARTER;
-            if self.quarter.as_ref().is_some_and(|b| b.t != q) {
-                let b = self.quarter.take().unwrap();
-                push_capped(&mut self.quarters, b, QUARTERS_KEPT);
-            }
-            self.quarter.get_or_insert_with(|| Bucket::new(q, QUARTER)).absorb(&done);
+            self.fold_long(&done);
             push_capped(&mut self.minutes, done, MINUTES_KEPT);
         }
-        // A quarter whose time is over, with no minute after it (the hub
-        // was idle or down), is closed too.
-        if self.quarter.as_ref().is_some_and(|b| now >= b.t + QUARTER) {
-            let b = self.quarter.take().unwrap();
-            push_capped(&mut self.quarters, b, QUARTERS_KEPT);
-        }
+        // A longer bucket whose time is over, with no minute after it (the
+        // hub was idle or down), is closed too.
+        expire(&mut self.quarter, &mut self.quarters, now, QUARTERS_KEPT);
+        expire(&mut self.hour, &mut self.hours, now, HOURS_KEPT);
+        expire(&mut self.day, &mut self.days, now, DAYS_KEPT);
         if self.totals.since == 0 {
             self.totals.since = minute;
         }
         self.open = Some(Bucket::new(minute, MINUTE));
+    }
+
+    /// Fold a closed minute into its quarter, hour and day.
+    fn fold_long(&mut self, done: &Bucket) {
+        fold(&mut self.quarter, &mut self.quarters, done, QUARTER, QUARTERS_KEPT);
+        fold(&mut self.hour, &mut self.hours, done, HOUR, HOURS_KEPT);
+        fold(&mut self.day, &mut self.days, done, DAY, DAYS_KEPT);
+    }
+
+    /// A history saved before the hour and day rings existed: build them
+    /// from the quarters it kept (each quarter is the exact sum of its
+    /// minutes, so an hour of quarters is the exact sum of its minutes).
+    fn backfill(&mut self) {
+        if !self.hours.is_empty() || !self.days.is_empty() || self.hour.is_some() || self.day.is_some() {
+            return;
+        }
+        let quarters: Vec<Bucket> = self.quarters.iter().chain(self.quarter.iter()).cloned().collect();
+        for q in &quarters {
+            fold(&mut self.hour, &mut self.hours, q, HOUR, HOURS_KEPT);
+            fold(&mut self.day, &mut self.days, q, DAY, DAYS_KEPT);
+        }
     }
 
     fn open(&mut self, now: u64) -> &mut Bucket {
@@ -274,6 +314,25 @@ impl Rings {
         let keep_q = now.saturating_sub(QUARTERS_KEPT as u64 * QUARTER);
         self.minutes.retain(|b| b.t + MINUTE > keep_m);
         self.quarters.retain(|b| b.t + QUARTER > keep_q);
+        let keep_h = now.saturating_sub(HOURS_KEPT as u64 * HOUR);
+        self.hours.retain(|b| b.t + HOUR > keep_h);
+    }
+}
+
+/// Fold `done` into the `secs`-long bucket it belongs to, closing the one
+/// before into `ring` when `done` starts a new one.
+fn fold(slot: &mut Option<Bucket>, ring: &mut VecDeque<Bucket>, done: &Bucket, secs: u64, cap: usize) {
+    let t = done.t - done.t % secs;
+    if slot.as_ref().is_some_and(|b| b.t != t) {
+        push_capped(ring, slot.take().unwrap(), cap);
+    }
+    slot.get_or_insert_with(|| Bucket::new(t, secs)).absorb(done);
+}
+
+/// Close the open longer bucket once `now` is past its end.
+fn expire(slot: &mut Option<Bucket>, ring: &mut VecDeque<Bucket>, now: u64, cap: usize) {
+    if slot.as_ref().is_some_and(|b| now >= b.t + b.secs) {
+        push_capped(ring, slot.take().unwrap(), cap);
     }
 }
 
@@ -291,8 +350,15 @@ pub struct View {
     pub bucket_secs: u64,
     pub now: u64,
     pub points: Vec<Bucket>,
+    /// Sums over `points`: the same window as the charts (its first bucket
+    /// may start a little before the window).
+    pub totals: Totals,
     pub totals_24h: Totals,
     pub totals_all: Totals,
+    /// The windows that hold more than the next shorter one: data goes
+    /// back further than that shorter window (always `1h` and `6h` once
+    /// there is any).
+    pub available: Vec<&'static str>,
 }
 
 pub struct History {
@@ -311,6 +377,7 @@ pub fn path_from_env() -> Option<PathBuf> {
 impl History {
     pub fn open(path: Option<PathBuf>, now: u64) -> Self {
         let mut rings = path.as_deref().map(load).unwrap_or_default();
+        rings.backfill();
         rings.prune(now);
         Self { path, rings: Mutex::new((rings, false)) }
     }
@@ -365,6 +432,8 @@ impl History {
             }
             b.queue_max = b.queue_max.max(g.queue);
             b.lending = b.lending.max(g.lending);
+            b.online = b.online.max(g.online);
+            b.lent_bytes = b.lent_bytes.max(g.lent_bytes);
             b.clusters = b.clusters.max(g.clusters_serving);
             b.members = b.members.max(g.members_serving);
             if g.model.is_some() {
@@ -373,12 +442,15 @@ impl History {
         });
     }
 
-    /// The public view of `window` (`6h`, `24h` or `7d`).
+    /// The public view of `window`, one of [`WINDOWS`].
     pub fn view(&self, window: &str, now: u64) -> Option<View> {
-        let (window, span, fine) = match window {
-            "6h" => ("6h", 6 * 3600, true),
-            "24h" => ("24h", 24 * 3600, false),
-            "7d" => ("7d", 7 * 24 * 3600, false),
+        let (window, span, bucket) = match window {
+            "1h" => ("1h", HOUR, MINUTE),
+            "6h" => ("6h", 6 * HOUR, MINUTE),
+            "24h" => ("24h", 24 * HOUR, QUARTER),
+            "7d" => ("7d", 7 * DAY, QUARTER),
+            "30d" => ("30d", 30 * DAY, HOUR),
+            "all" => ("all", u64::MAX, DAY),
             _ => return None,
         };
         let mut g = self.rings.lock().unwrap();
@@ -387,13 +459,24 @@ impl History {
         let from = now.saturating_sub(span);
         let mut open = r.open.clone().unwrap_or_default();
         open.close();
-        let points: Vec<Bucket> = if fine {
-            r.minutes.iter().cloned().chain(std::iter::once(open.clone())).filter(|b| b.t + b.secs > from).collect()
-        } else {
-            let mut q = r.quarter.clone().unwrap_or_else(|| Bucket::new(now - now % QUARTER, QUARTER));
+        let coarse = |ring: &VecDeque<Bucket>, slot: &Option<Bucket>, secs: u64| -> Vec<Bucket> {
+            let mut q = slot.clone().unwrap_or_else(|| Bucket::new(now - now % secs, secs));
             q.absorb(&open);
-            r.quarters.iter().cloned().chain(std::iter::once(q)).filter(|b| b.t + b.secs > from).collect()
+            ring.iter().cloned().chain(std::iter::once(q)).filter(|b| b.t + b.secs > from).collect()
         };
+        let points: Vec<Bucket> = match bucket {
+            MINUTE => {
+                r.minutes.iter().cloned().chain(std::iter::once(open.clone())).filter(|b| b.t + b.secs > from).collect()
+            }
+            QUARTER => coarse(&r.quarters, &r.quarter, QUARTER),
+            HOUR => coarse(&r.hours, &r.hour, HOUR),
+            _ => coarse(&r.days, &r.day, DAY),
+        };
+        let mut totals =
+            Totals { since: points.first().map_or(now, |b| b.t.max(from).max(r.totals.since)), ..Default::default() };
+        for b in &points {
+            totals.add(b);
+        }
         // 24 h totals from the quarters, the folding quarter and the open
         // minute: every closed minute is in exactly one of them.
         let day_from = now.saturating_sub(24 * 3600);
@@ -404,11 +487,19 @@ impl History {
         totals_24h.add(&open);
         let mut totals_all = r.totals.clone();
         totals_all.add(&open);
+        let since = r.totals.since;
+        let age = if since > 0 { now.saturating_sub(since) } else { 0 };
+        let available = WINDOWS
+            .iter()
+            .zip([0, 0, 6 * HOUR, 24 * HOUR, 7 * DAY, 30 * DAY])
+            .filter(|(_, need)| since > 0 && age > *need)
+            .map(|(w, _)| *w)
+            .collect();
         let points = points.into_iter().map(|mut b| {
             b.samples.clear();
             b
         });
-        Some(View { window, bucket_secs: if fine { MINUTE } else { QUARTER }, now, points: points.collect(), totals_24h, totals_all })
+        Some(View { window, bucket_secs: bucket, now, points: points.collect(), totals, totals_24h, totals_all, available })
     }
 
     /// Save when anything changed since the last save.
@@ -453,7 +544,16 @@ mod tests {
     const T0: u64 = 1_795_600_800; // a quarter boundary
 
     fn gauges(tps: f64) -> Gauges {
-        Gauges { tokens_per_sec: tps, queue: 2, lending: 3, clusters_serving: 1, members_serving: 2, model: Some("qwen".into()) }
+        Gauges {
+            tokens_per_sec: tps,
+            queue: 2,
+            lending: 3,
+            online: 4,
+            lent_bytes: 96 << 30,
+            clusters_serving: 1,
+            members_serving: 2,
+            model: Some("qwen".into()),
+        }
     }
 
     /// Minutes close into the 1-min ring and fold into their quarter; a
@@ -511,7 +611,13 @@ mod tests {
         drop(g);
         let v = h.view("7d", t).unwrap();
         assert!(v.points.first().unwrap().t >= t - 7 * 24 * 3600 - QUARTER);
-        assert!(h.view("1y", t).is_none(), "only the three windows");
+        assert!(h.view("1y", t).is_none(), "only the known windows");
+        let g = h.rings.lock().unwrap();
+        assert!(g.0.hours.len() <= HOURS_KEPT);
+        drop(g);
+        let v = h.view("30d", t).unwrap();
+        assert_eq!(v.bucket_secs, HOUR);
+        assert_eq!(v.points.len(), 8 * 24 + 1, "8 days of hours and the open one");
     }
 
     /// What one hub saved, the next loads; a broken file is set aside.
@@ -545,7 +651,7 @@ mod tests {
             h.record_request(T0 + 1, secret, "ok", None);
         }
         h.record_request(T0 + 1, "internal", "ok", None);
-        for w in ["6h", "24h", "7d"] {
+        for w in WINDOWS {
             let json = serde_json::to_string(&h.view(w, T0 + 2).unwrap()).unwrap();
             for secret in ["reddit", "sk-live", "meshkore-agents", "203.0.113"] {
                 assert!(!json.contains(secret), "{w}: {secret} leaked: {json}");
@@ -556,6 +662,86 @@ mod tests {
         assert_eq!(v.points.last().unwrap().requests["none"]["ok"], 4);
         let keys: Vec<&String> = v.points.last().unwrap().requests.keys().collect();
         assert!(keys.iter().all(|k| PLANS.contains(&k.as_str())), "{keys:?}");
+    }
+
+    /// Hours and days are the exact sums of their minutes, like quarters;
+    /// the window totals match the points; machines and lent memory are
+    /// kept per bucket. Negative control: a minute of the next hour does
+    /// not land in this one.
+    #[test]
+    fn hours_and_days_are_sums_of_minutes() {
+        let h = History::open(None, T0);
+        for m in 0..61u64 {
+            let t = T0 + m * 60;
+            h.sample(t, &gauges(8.0));
+            h.sample(t + 2, &gauges(8.0));
+            h.record_request(t + 5, "internal", "ok", None);
+            h.record_heads(t + 7, 1, 10, 30);
+        }
+        let now = T0 + 61 * 60 + 1;
+        let v = h.view("30d", now).unwrap();
+        assert_eq!(v.points.len(), 2, "the hour of T0, then the open one");
+        assert_eq!(v.points[0].t, T0 - T0 % HOUR);
+        let in_first: u64 = (0..61u64).filter(|m| T0 + m * 60 < v.points[0].t + HOUR).count() as u64;
+        assert_eq!(v.points[0].requests["internal"]["ok"], in_first);
+        assert_eq!(v.points[1].requests["internal"]["ok"], 61 - in_first, "the next hour holds the rest");
+        assert_eq!((v.points[0].online, v.points[0].lent_bytes), (4, 96 << 30));
+        assert_eq!(v.totals.requests, 61);
+        assert_eq!(v.totals.tokens_out, 61 * 30);
+        let all = h.view("all", now).unwrap();
+        assert_eq!(all.bucket_secs, DAY);
+        assert_eq!(all.totals.requests, 61);
+        assert_eq!(all.totals_all.requests, 61);
+        let one = h.view("1h", now).unwrap();
+        assert_eq!(one.bucket_secs, MINUTE);
+        assert!(one.points.len() <= 61 && one.points.len() >= 60);
+        assert!(one.totals.requests >= 59);
+    }
+
+    /// A window is offered only when the history goes back further than
+    /// the next shorter one. Negative control: no history, no window.
+    #[test]
+    fn windows_open_as_history_grows() {
+        let h = History::open(None, T0);
+        assert!(h.view("6h", T0).unwrap().available.iter().all(|w| ["1h", "6h"].contains(w)));
+        h.record_request(T0, "demo", "ok", None);
+        assert_eq!(h.view("1h", T0 + 60).unwrap().available, vec!["1h", "6h"]);
+        assert_eq!(h.view("1h", T0 + 7 * HOUR).unwrap().available, vec!["1h", "6h", "24h"]);
+        assert_eq!(h.view("1h", T0 + 8 * DAY).unwrap().available, vec!["1h", "6h", "24h", "7d", "30d"]);
+        assert_eq!(h.view("1h", T0 + 31 * DAY).unwrap().available, WINDOWS.to_vec());
+        let empty = History::open(None, T0);
+        assert!(empty.view("1h", T0 + 31 * DAY).unwrap().available.len() <= 2);
+    }
+
+    /// A file saved before the hour and day rings gets them from its
+    /// quarters, exactly. Negative control: a file that has them is left
+    /// as it is.
+    #[test]
+    fn an_old_file_gets_hours_and_days() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("h.json");
+        let h = History::open(Some(path.clone()), T0);
+        for m in 0..120u64 {
+            h.record_request(T0 + m * 60, "internal", "ok", None);
+        }
+        h.view("6h", T0 + 120 * 60).unwrap();
+        h.flush();
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for k in ["hours", "hour", "days", "day"] {
+            json.as_object_mut().unwrap().remove(k);
+        }
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let again = History::open(Some(path.clone()), T0 + 120 * 60);
+        let v = again.view("30d", T0 + 120 * 60 + 1).unwrap();
+        let sum: u64 = v.points.iter().map(|b| b.requests_total()).sum();
+        assert_eq!(sum, 120, "every minute, once");
+        assert_eq!(again.view("all", T0 + 120 * 60 + 1).unwrap().totals.requests, 120);
+        let g = again.rings.lock().unwrap();
+        let hours = g.0.hours.len();
+        drop(g);
+        again.flush();
+        let third = History::open(Some(path), T0 + 120 * 60);
+        assert_eq!(third.rings.lock().unwrap().0.hours.len(), hours, "not built twice");
     }
 
     #[test]

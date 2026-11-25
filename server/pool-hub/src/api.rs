@@ -9,7 +9,7 @@
 //! - `GET  /pool/v1/status`, `/pool/v1/stats`: public state, no addresses.
 //! - `GET  /pool/v1/events`: the stats as server-sent events, a frame at
 //!   least every [`EVENTS_EVERY`] even when nothing changed.
-//! - `GET  /pool/v1/history?window=6h|24h|7d`: public aggregates over time
+//! - `GET  /pool/v1/history?window=1h|6h|24h|7d|30d|all`: public aggregates over time
 //!   (see [`crate::history`]).
 
 use crate::hub::{unix_now, Departure, LinkError, RouteError};
@@ -189,7 +189,7 @@ struct HistoryQuery {
 async fn history(State(s): State<AppState>, Query(q): Query<HistoryQuery>, headers: HeaderMap) -> Response {
     let window = q.window.as_deref().unwrap_or("6h");
     let Some(view) = s.hub.history.view(window, unix_now()) else {
-        return error(StatusCode::BAD_REQUEST, "window must be 6h, 24h or 7d");
+        return error(StatusCode::BAD_REQUEST, "window must be 1h, 6h, 24h, 7d, 30d or all");
     };
     let mut resp = ([("cache-control", "public, max-age=30")], Json(view)).into_response();
     cors(&headers, &mut resp);

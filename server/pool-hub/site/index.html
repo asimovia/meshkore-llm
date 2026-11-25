@@ -3,157 +3,233 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<title>MeshKore LLM · live pool</title>
-<meta name="description" content="An open LLM served by machines that lend spare memory. Live state of the MeshKore collaborative LLM.">
+<meta name="color-scheme" content="dark">
+<title>MeshKore LLM · Network Monitor</title>
+<meta name="description" content="Live monitor of the MeshKore LLM network: machines that pool their memory to run large open models together.">
 <link rel="stylesheet" href="/style.css?v=@ASSETS@">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
 </head>
 <body>
-<header>
-  <div class="brand">
+<header class="top">
+  <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
     <span class="logo" aria-hidden="true"></span>
-    <h1>MeshKore LLM</h1>
-  </div>
-  <nav>
-    <a href="/">Cluster</a>
-    <a href="/try">Try it</a>
-    <a href="/join">Join</a>
-    <a href="/docs/use.md">Use</a>
-    <a href="/docs/security.md">Security</a>
-    <a href="/docs/faq.md">FAQ</a>
-    <a href="/docs/index.md">Docs</a>
-    <a href="/llms.txt">llms.txt</a>
-    <a href="https://meshkore.com/llm">About</a>
+    <strong>MeshKore LLM</strong>
+    <span class="sep" aria-hidden="true">|</span>
+    <span class="product">Network Monitor</span>
+  </a>
+  <nav class="actions">
+    <span id="net-status" class="net-status" title="Network status"><i class="dot"></i><span id="net-status-text">connecting</span></span>
+    <a class="btn" href="/try">Try it</a>
+    <a class="btn" href="/docs/join.md">Join network</a>
+    <details class="menu" id="docs-menu">
+      <summary class="btn">Documentation</summary>
+      <div class="menu-body">
+        <p class="menu-title">Human documentation</p>
+        <a href="https://meshkore.com/llm">Project page <span class="muted">meshkore.com/llm</span></a>
+        <a href="/docs/index.md">Technical docs <span class="muted">overview, use, security, protocol</span></a>
+        <p class="menu-title">Agent documentation</p>
+        <div class="copy-row">
+          <code id="agent-url">https://llm.meshkore.com/llms.txt</code>
+          <button type="button" class="btn small" data-copy="url">Copy URL</button>
+        </div>
+        <div class="copy-row">
+          <span class="muted">A minimal prompt for a coding agent</span>
+          <button type="button" class="btn small" data-copy="prompt">Copy prompt</button>
+        </div>
+        <a href="/llms.txt">Open llms.txt</a>
+      </div>
+    </details>
   </nav>
 </header>
 
 <main>
-  <section class="model">
-    <div>
-      <p class="label">Serving</p>
-      <h2 id="model-name">connecting</h2>
-      <p id="model-meta" class="muted"></p>
+  <section class="overview">
+    <div class="title">
+      <h1>Network Monitor</h1>
+      <p class="muted">Live cooperative inference network</p>
     </div>
-    <span id="state" class="state">connecting</span>
-  </section>
-  <p id="note" class="note" aria-live="polite"></p>
-
-  <section class="cards">
-    <article><p class="label">Generating</p><p class="big"><span id="tps">0</span><small> tok/s</small></p><p class="muted">last minute</p></article>
-    <article><p class="label">Capacity</p><p class="big"><span id="capacity">0</span><small> tok/s</small></p><p id="single" class="muted"></p></article>
-    <article><p class="label">Requests</p><p class="big"><span id="rpm">0</span><small> /min</small></p><p id="active" class="muted"></p></article>
-    <article><p class="label">Nodes</p><p class="big"><span id="nodes">0</span><small> online</small></p><p id="lending" class="muted"></p></article>
-    <article><p class="label">Memory lent</p><p class="big"><span id="lent">0</span><small> GiB</small></p><p id="members" class="muted"></p></article>
-    <article><p class="label">Served</p><p class="big"><span id="tokens">0</span><small> tokens</small></p><p id="reqtotal" class="muted"></p></article>
-  </section>
-
-  <section class="chart">
-    <div class="chart-head">
-      <p class="label">Tokens per second, one-minute average, last 10 minutes</p>
-      <p id="peak" class="muted"></p>
+    <div class="global">
+      <span id="state" class="pill">connecting</span>
+      <span id="note" class="muted" aria-live="polite"></span>
     </div>
-    <svg id="spark" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per second over time">
-      <path id="spark-area" class="area" d="" transform="translate(0 6)"></path>
-      <path id="spark-line" class="line" d="" transform="translate(0 6)"></path>
-    </svg>
   </section>
 
-  <section class="history">
-    <div class="history-head">
-      <p class="label">History</p>
+  <section class="kpis" aria-label="Network indicators">
+    <article class="kpi c-blue">
+      <p class="k">Connected nodes</p>
+      <p class="v"><span id="k-nodes">0</span></p>
+      <p class="s" id="k-nodes-s"></p>
+    </article>
+    <article class="kpi c-blue">
+      <p class="k">Active clusters</p>
+      <p class="v"><span id="k-clusters">0</span></p>
+      <p class="s" id="k-clusters-s"></p>
+    </article>
+    <article class="kpi c-blue">
+      <p class="k">Shared memory</p>
+      <p class="v"><span id="k-mem">0</span><u>GiB</u></p>
+      <p class="s" id="k-mem-s"></p>
+    </article>
+    <article class="kpi c-blue">
+      <p class="k">Inference capacity <em>est.</em></p>
+      <p class="v"><span id="k-cap">0</span><u>tok/s</u></p>
+      <p class="s" id="k-cap-s"></p>
+    </article>
+    <article class="kpi c-yellow">
+      <p class="k">Live throughput</p>
+      <p class="v"><span id="k-tps">0</span><u>tok/s out</u></p>
+      <p class="s" id="k-tps-s"></p>
+    </article>
+    <article class="kpi c-yellow">
+      <p class="k">Requests</p>
+      <p class="v"><span id="k-rpm">0</span><u>/min</u></p>
+      <p class="s" id="k-rpm-s"></p>
+    </article>
+    <article class="kpi c-yellow">
+      <p class="k">Total tokens served</p>
+      <p class="v"><span id="k-tok">0</span><u>tokens</u></p>
+      <p class="s" id="k-tok-s"></p>
+    </article>
+  </section>
+
+  <section class="live">
+    <div class="panel live-chart">
+      <div class="panel-head">
+        <h2>Live network activity</h2>
+        <p class="legend">
+          <span><i class="key yellow"></i>output <b id="l-out">0</b> tok/s <span class="muted">peak <span id="l-out-peak">0</span></span></span>
+          <span><i class="key blue dashed"></i>capacity <span class="muted">est.</span> <b id="l-cap">0</b></span>
+          <span><i class="key violet"></i>input <b id="l-in">-</b> tok/s <span class="muted">peak <span id="l-in-peak">-</span></span></span>
+          <span class="muted">1-min average · last 10 min</span>
+        </p>
+      </div>
+      <div class="live-plot">
+        <svg id="live-out" class="plot tall" role="img" aria-label="Output tokens per second, last 10 minutes"></svg>
+        <svg id="live-in" class="plot short" role="img" aria-label="Input tokens per second, last 10 minutes"></svg>
+        <div class="axis"><span>-10 min</span><span>-5 min</span><span>now</span></div>
+      </div>
+    </div>
+    <div class="panel fabric">
+      <div class="panel-head"><h2>Right now</h2></div>
+      <dl class="facts">
+        <div><dt>Slots busy</dt><dd><span id="f-slots">0 / 0</span><span class="bar"><i id="f-slots-bar" class="yellow"></i></span></dd></div>
+        <div><dt>Speed per request</dt><dd id="f-single">-</dd></div>
+        <div><dt>Requests served <span class="muted">since hub start</span></dt><dd id="f-reqs">0</dd></div>
+        <div><dt>Model links</dt><dd id="f-links">-</dd></div>
+        <div><dt>Wait per round trip</dt><dd id="f-wait">-</dd></div>
+        <div><dt>Hub relay traffic</dt><dd id="f-relay">-</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="panel clusters">
+    <div class="panel-head">
+      <h2>Inference clusters</h2>
+      <p id="clusters-sum" class="muted"></p>
+    </div>
+    <p class="explain muted">A cluster is one complete copy of a model split across several machines: a head that runs the engine and workers that hold layers. Clusters serving the same model are replicas.</p>
+    <div id="waiting" class="waiting hidden"></div>
+    <div class="ctable" role="table" aria-label="Inference clusters">
+      <div class="crow chead" role="row">
+        <span role="columnheader">Cluster</span>
+        <span role="columnheader">Model</span>
+        <span role="columnheader">Machines</span>
+        <span role="columnheader">Memory used / assigned</span>
+        <span role="columnheader">Slots</span>
+        <span role="columnheader">Output now</span>
+        <span role="columnheader">Per request</span>
+        <span role="columnheader">Composition</span>
+      </div>
+      <div id="cluster-rows"></div>
+    </div>
+  </section>
+
+  <section class="panel history">
+    <div class="panel-head">
+      <h2>Historical performance</h2>
       <div class="windows" role="group" aria-label="Time window">
-        <button type="button" data-window="6h" aria-pressed="true">6 h</button>
-        <button type="button" data-window="24h" aria-pressed="false">24 h</button>
-        <button type="button" data-window="7d" aria-pressed="false">7 days</button>
+        <button type="button" data-window="1h" aria-pressed="false">1h</button>
+        <button type="button" data-window="6h" aria-pressed="true">6h</button>
+        <button type="button" data-window="24h" aria-pressed="false">24h</button>
+        <button type="button" data-window="7d" aria-pressed="false">7d</button>
+        <button type="button" data-window="30d" aria-pressed="false">30d</button>
+        <button type="button" data-window="all" aria-pressed="false">All time</button>
       </div>
     </div>
-    <div class="totals">
-      <div class="totals-row">
-        <p class="label">Last 24 h</p>
-        <dl>
-          <div><dt>Requests</dt><dd id="t24-req">-</dd></div>
-          <div><dt>Tokens in</dt><dd id="t24-in">-</dd></div>
-          <div><dt>Tokens out</dt><dd id="t24-out">-</dd></div>
-          <div><dt>Avg tok/s</dt><dd id="t24-tps">-</dd></div>
-          <div><dt>Serving</dt><dd id="t24-up">-</dd></div>
-        </dl>
-      </div>
-      <div class="totals-row">
-        <p class="label">All time <span id="tall-since"></span></p>
-        <dl>
-          <div><dt>Requests</dt><dd id="tall-req">-</dd></div>
-          <div><dt>Tokens in</dt><dd id="tall-in">-</dd></div>
-          <div><dt>Tokens out</dt><dd id="tall-out">-</dd></div>
-          <div><dt>Avg tok/s</dt><dd id="tall-tps">-</dd></div>
-          <div><dt>Serving</dt><dd id="tall-up">-</dd></div>
-        </dl>
-      </div>
-    </div>
+    <dl class="hsum">
+      <div><dt>Requests served</dt><dd id="h-req">-</dd></div>
+      <div><dt>Input tokens</dt><dd id="h-in" class="t-violet">-</dd></div>
+      <div><dt>Output tokens</dt><dd id="h-out" class="t-yellow">-</dd></div>
+      <div><dt>Avg output rate <span class="muted">while serving</span></dt><dd id="h-tps">-</dd></div>
+      <div><dt>Serving availability</dt><dd id="h-up" class="t-green">-</dd></div>
+      <div><dt>Errors</dt><dd id="h-err">-</dd></div>
+    </dl>
     <div class="charts">
-      <figure>
-        <figcaption><span>Tokens per minute <i class="key s1"></i>in <i class="key s2"></i>out</span><span id="ch-tokens-max" class="muted"></span></figcaption>
-        <svg id="ch-tokens" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per minute in and out"></svg>
-        <div class="axis"><span id="ch-tokens-from"></span><span id="ch-tokens-to"></span></div>
-      </figure>
-      <figure>
-        <figcaption><span>Requests <i class="key b1"></i>internal <i class="key b2"></i>metered <i class="key b3"></i>demo <i class="key b4"></i>nodes <i class="key b5"></i>errors</span><span id="ch-requests-max" class="muted"></span></figcaption>
-        <svg id="ch-requests" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Requests by type"></svg>
-        <div class="axis"><span id="ch-requests-from"></span><span id="ch-requests-to"></span></div>
-      </figure>
-      <figure>
-        <figcaption><span>Speed <i class="key s1"></i>mean <i class="key s3"></i>median</span><span id="ch-tps-max" class="muted"></span></figcaption>
-        <svg id="ch-tps" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tokens per second"></svg>
-        <div class="axis"><span id="ch-tps-from"></span><span id="ch-tps-to"></span></div>
-      </figure>
-      <figure>
-        <figcaption><span>Machines <i class="key s1"></i>lending <i class="key s2"></i>in copies <i class="key s3"></i>copies</span><span id="ch-machines-max" class="muted"></span></figcaption>
-        <svg id="ch-machines" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Machines and copies"></svg>
-        <div class="axis"><span id="ch-machines-from"></span><span id="ch-machines-to"></span></div>
-      </figure>
+      <figure data-chart="requests"><figcaption><span><i class="key yellow"></i>requests served <i class="key red"></i>errors</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="out"><figcaption><span><i class="key yellow"></i>output tokens / min</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="in"><figcaption><span><i class="key violet"></i>input tokens / min</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="tps"><figcaption><span><i class="key yellow"></i>output rate, mean <i class="key yellow dim"></i>median <span class="muted">tok/s</span></span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="up"><figcaption><span><i class="key green"></i>serving availability %</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="nodes"><figcaption><span><i class="key blue dim"></i>connected <i class="key blue"></i>lending <i class="key blue light"></i>in clusters</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="clusters"><figcaption><span><i class="key blue"></i>clusters serving</span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+      <figure data-chart="mem"><figcaption><span><i class="key blue"></i>shared memory <span class="muted">GiB</span></span><span class="hover"></span></figcaption><svg class="plot"></svg><div class="axis"><span class="from"></span><span>now</span></div></figure>
+    </div>
+    <div class="alltime">
+      <span class="k">Since the network began <span id="a-since" class="muted"></span></span>
+      <span><b id="a-req">-</b> requests</span>
+      <span><b id="a-in" class="t-violet">-</b> input tokens</span>
+      <span><b id="a-out" class="t-yellow">-</b> output tokens</span>
+      <span><b id="a-up" class="t-green">-</b> serving</span>
     </div>
     <p id="history-note" class="muted"></p>
   </section>
 
-  <section class="copies-section">
-    <p class="label">Copies of the model</p>
-    <div id="cluster-cards" class="copies"></div>
-    <p id="no-clusters" class="muted hidden">No copy yet: the pool waits until the lent memory holds one full copy of the model.</p>
-  </section>
-
-  <section class="table">
-    <p class="label">Machines <span id="node-count"></span></p>
-    <div id="node-scroll" class="scroll">
+  <section class="panel nodes">
+    <div class="panel-head">
+      <h2>Network nodes <span id="node-count" class="muted"></span></h2>
+      <div id="node-tools" class="tools hidden">
+        <input id="node-filter" type="search" placeholder="Filter: id, hardware, OS, cluster, version" aria-label="Filter nodes">
+        <select id="node-status" aria-label="Status">
+          <option value="">All states</option>
+          <option value="active">Active</option>
+          <option value="standby">Standby</option>
+          <option value="unavailable">Unavailable</option>
+          <option value="error">Error</option>
+        </select>
+      </div>
+    </div>
+    <div class="scroll" id="node-scroll">
       <table>
         <thead>
-          <tr><th>Node</th><th>Name</th><th>Cluster</th><th>Hardware</th><th>Version</th><th>Role</th><th>Share</th><th>Lending</th><th>Engine</th><th>Online</th></tr>
+          <tr>
+            <th data-sort="id">Node</th>
+            <th data-sort="hw">Hardware</th>
+            <th data-sort="os">OS</th>
+            <th data-sort="ram" class="num">Memory</th>
+            <th data-sort="shared" class="num">Shared</th>
+            <th data-sort="alloc" class="num">Allocated</th>
+            <th data-sort="cluster">Cluster</th>
+            <th data-sort="role">Role</th>
+            <th data-sort="link">Link</th>
+            <th data-sort="version">Version</th>
+            <th data-sort="online" class="num">Online</th>
+            <th data-sort="status">Status</th>
+          </tr>
         </thead>
         <tbody id="node-rows"></tbody>
       </table>
     </div>
-    <p id="empty" class="muted hidden">No machine is connected. <a href="/join">Lend one.</a></p>
-  </section>
-
-  <section class="explain">
-    <div>
-      <h3>Lend</h3>
-      <p>Run <code>hyverk-node</code> with a share of your memory, from 10% to 90%. The hub splits the strongest open model that fits across the machines that are lending. No account: a node is an Ed25519 key created on first run.</p>
-    </div>
-    <div>
-      <h3>Use</h3>
-      <p>Every running node exposes an OpenAI-compatible endpoint on <code>127.0.0.1:17080</code>. Requests reach the head machine through a signed link; engines never listen on the internet.</p>
-    </div>
-    <div>
-      <h3>Agents</h3>
-      <p>The docs are plain Markdown so an agent can set up a node on its own. Start at <a href="/llms.txt">/llms.txt</a>.</p>
-    </div>
+    <p id="empty" class="muted hidden">No machine is connected. <a href="/docs/join.md">Join the network.</a></p>
   </section>
 </main>
 
 <footer>
-  <span id="hub" class="muted"></span>
-  <a href="https://meshkore.com/llm">meshkore.com/llm</a>
+  <span id="hub" class="muted">hub</span>
+  <a href="/pool/v1/stats">Stats API</a>
+  <a href="/llms.txt">llms.txt</a>
+  <a href="/docs/protocol.md">Protocol</a>
   <a href="https://github.com/asimovia/meshkore-llm">Source</a>
+  <a href="https://meshkore.com/llm">meshkore.com/llm</a>
 </footer>
 <script src="/app.js?v=@ASSETS@" defer></script>
 </body>

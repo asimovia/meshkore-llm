@@ -4,7 +4,10 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert");
-const { mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending } = require("../app.js");
+const {
+  mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending,
+  publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
+} = require("../app.js");
 
 const frame = (uptime, nodes, extra = {}) =>
   Object.assign({ hub: { uptime_secs: uptime }, nodes: Array.from({ length: nodes }, (_, i) => ({ id: "n" + i })), clusters: nodes ? [{ generation: 1 }] : [], nodes_online: nodes }, extra);
@@ -173,4 +176,65 @@ test("versions: short form, newest, update pending", () => {
   // Negative control: a pool all on one release flags nobody.
   const same = [{ version: "0.1.22" }, { version: "0.1.22+abc" }];
   assert.ok(same.every((n) => !updatePending(n, newestVersion(same))));
+});
+
+test("privacy: a node shows by its key's alias, never by the name it sent", () => {
+  assert.strictEqual(publicAlias("<node-id>"), "node-<node-id>");
+  assert.strictEqual(publicAlias(undefined), "node-?");
+  // Negative control: the host name an older hub sends is not what shows.
+  const n = { id: "<node-id>", name: "DESKTOP-EXAMPLE" };
+  assert.ok(!publicAlias(n.id).includes("DESKTOP"));
+  const hay = filterNodes([n], "desktop", "", []);
+  assert.strictEqual(hay.length, 0, "the host name is not even searchable");
+});
+
+test("cluster labels and model names", () => {
+  assert.strictEqual(clusterLabel(28392536), "C-GWJTK");
+  assert.strictEqual(clusterLabel(null), "-");
+  assert.deepStrictEqual(splitModel("Qwen3.6 35B-A3B (Q6_K)"), { name: "Qwen3.6 35B-A3B", quant: "Q6_K" });
+  assert.deepStrictEqual(splitModel("plain"), { name: "plain", quant: "" });
+});
+
+test("node states: active, standby, unavailable, error", () => {
+  const clusters = [{ generation: 1, state: "serving" }, { generation: 2, state: "forming" }];
+  const st = (n) => nodeStatus(n, clusters).group;
+  assert.strictEqual(st({ cluster: 1, engine: "ready", lending: true }), "active");
+  assert.strictEqual(st({ cluster: 2, engine: "starting", lending: true }), "standby");
+  assert.strictEqual(st({ cluster: 1, engine: "failed", lending: true }), "error");
+  assert.strictEqual(st({ lending: true }), "standby");
+  assert.strictEqual(st({ lending: false, paused: "on_battery" }), "unavailable");
+  assert.strictEqual(st({ lending: false }), "unavailable");
+});
+
+test("nodes sort and filter", () => {
+  const nodes = [
+    { id: "aaa111", ram_bytes: 8, accelerator: "cpu", os: "linux", lending: true },
+    { id: "bbb222", ram_bytes: 48, accelerator: "apple", os: "macos", lending: true, cluster: 1, role: "head", engine: "ready" },
+    { id: "ccc333", ram_bytes: 32, accelerator: "cuda", os: "windows", lending: false },
+  ];
+  const cl = [{ generation: 1, state: "serving" }];
+  assert.deepStrictEqual(sortNodes(nodes, "ram", -1, cl).map((n) => n.id), ["bbb222", "ccc333", "aaa111"]);
+  assert.deepStrictEqual(sortNodes(nodes, "status", 1, cl).map((n) => n.id), ["bbb222", "aaa111", "ccc333"]);
+  assert.deepStrictEqual(sortNodes(nodes, "", 1, cl), nodes, "no key keeps the hub's order");
+  assert.deepStrictEqual(filterNodes(nodes, "nvidia", "", cl).map((n) => n.id), ["ccc333"]);
+  assert.deepStrictEqual(filterNodes(nodes, "", "active", cl).map((n) => n.id), ["bbb222"]);
+});
+
+test("history windows and axes", () => {
+  assert.deepStrictEqual(availableWindows({ available: ["1h", "6h", "24h"] }), ["1h", "6h", "24h"]);
+  assert.deepStrictEqual(availableWindows({}), ["6h", "24h", "7d"], "an older hub");
+  assert.deepStrictEqual(availableWindows({ available: [] }), ["1h", "6h"]);
+  assert.strictEqual(niceMax(0), 1);
+  assert.strictEqual(niceMax(7.3), 8);
+  assert.strictEqual(niceMax(180), 200);
+  assert.strictEqual(niceMax(2.1), 4);
+  assert.strictEqual(niceMax(100), 100);
+});
+
+test("the live line follows time and breaks over gaps", () => {
+  const pts = [{ t: 0, v: 1 }, { t: 5, v: 2 }, { t: 100, v: 2 }];
+  const d = timePath(pts, 0, 100, 100, 10, 2, 30);
+  assert.strictEqual((d.match(/M/g) || []).length, 2, "a 95 s gap starts a new run");
+  assert.ok(d.startsWith("M0.0,5.0 L5.0,0.0"));
+  assert.strictEqual(timePath([], 0, 1, 1, 1, 1, 1), "");
 });

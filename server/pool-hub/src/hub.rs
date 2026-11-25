@@ -354,17 +354,34 @@ struct Traffic {
     prompt_tokens_total: u64,
     /// Last report of each cluster's head, by generation.
     last: HashMap<u64, (Instant, HeadStats)>,
-    /// `(at, seconds covered, tokens, requests)` per stats report.
-    window: VecDeque<(Instant, f64, u64, u64)>,
+    /// One entry per stats report over the last [`RATE_WINDOW`].
+    window: VecDeque<RateEntry>,
     tokens_per_sec: f64,
+    /// Prompt (input) tokens per second over the same window.
+    prompt_tokens_per_sec: f64,
     requests_per_min: f64,
+    /// Generated tokens per second of each cluster over the same window.
+    cluster_tps: HashMap<u64, f64>,
     history: VecDeque<Sample>,
+}
+
+/// One head report inside the rate window.
+struct RateEntry {
+    at: Instant,
+    /// Seconds the report covers.
+    dt: f64,
+    generation: u64,
+    tokens: u64,
+    prompt_tokens: u64,
+    requests: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Sample {
     pub t: u64,
     pub tokens_per_sec: f64,
+    /// Prompt (input) tokens per second, same window.
+    pub prompt_tokens_per_sec: f64,
     pub requests_per_min: f64,
     pub active: u32,
 }
@@ -625,7 +642,10 @@ pub struct LinkInfo {
 pub struct TrafficInfo {
     pub requests_active: u32,
     pub requests_per_min: f64,
+    /// Generated (output) tokens per second, last minute, all clusters.
     pub tokens_per_sec: f64,
+    /// Prompt (input) tokens per second, same window.
+    pub prompt_tokens_per_sec: f64,
     /// Generation speed of one request, as the head's engine measures it.
     pub single_stream_tps: f64,
     /// `single_stream_tps` times the engine's parallel slots.
@@ -652,6 +672,8 @@ pub struct ClusterInfo {
     pub slots: u32,
     pub single_stream_tps: f64,
     pub capacity_tps: f64,
+    /// Tokens this cluster generated per second over the last minute.
+    pub tokens_per_sec: f64,
     /// Workers whose RPC stream runs through the hub relay instead of a
     /// direct link, as the head reports it (audit PERF-1). 0 is the goal.
     pub rpc_through_hub: usize,
@@ -1043,6 +1065,8 @@ impl PoolHub {
                 tokens_per_sec: inner.traffic.tokens_per_sec,
                 queue: queue as u64,
                 lending: inner.nodes.values().filter(|n| n.lending && n.away_since.is_none()).count() as u64,
+                online: inner.nodes.len() as u64,
+                lent_bytes: inner.nodes.values().filter(|n| n.lending && n.away_since.is_none()).map(|n| n.lent_bytes()).sum(),
                 clusters_serving: serving.len() as u64,
                 members_serving: serving.iter().map(|g| g.plan.members.len() as u64).sum(),
                 model: primary(&inner.clusters).map(|g| g.model.id.clone()),
@@ -1670,13 +1694,12 @@ impl PoolHub {
                 let member = index.get(id.as_str()).copied();
                 NodeInfo {
                     id: short(id).to_string(),
-                    // A stranger's name is often its host name: the public
-                    // feed shows an alias instead (ESC-5).
-                    name: if self.is_trusted(id) && self.cfg.trusted.is_some() {
-                        n.hello.name.clone()
-                    } else {
-                        format!("node-{}", &short(id)[..6.min(short(id).len())])
-                    },
+                    // A node's name is often its host name, which can
+                    // identify its owner: the public feed only ever shows
+                    // an alias made from the public key (ESC-5, monitor
+                    // redesign 2026-11-25). The real name stays in the
+                    // hub's logs and the authenticated /metrics.
+                    name: public_alias(id),
                     os: n.hello.os.clone(),
                     accelerator: accelerator_label(&n.hello.host.accelerator),
                     ram_bytes: n.hello.host.total_ram_bytes,
@@ -1735,6 +1758,7 @@ impl PoolHub {
                     slots: g.model.parallel,
                     single_stream_tps: single,
                     capacity_tps: single * g.model.parallel as f64,
+                    tokens_per_sec: inner.traffic.cluster_tps.get(&g.id).copied().unwrap_or(0.0),
                     rpc_through_hub: g.stats.as_ref().map_or(0, |s| s.links.iter().filter(|l| l.path == "hub").count()),
                 }
             })
@@ -1764,6 +1788,7 @@ impl PoolHub {
                 requests_active: clusters.iter().map(|c| c.requests_active).sum(),
                 requests_per_min: t.requests_per_min,
                 tokens_per_sec: t.tokens_per_sec,
+                prompt_tokens_per_sec: t.prompt_tokens_per_sec,
                 single_stream_tps: single,
                 capacity_tps: clusters.iter().map(|c| c.capacity_tps).sum(),
                 requests_total: t.requests_total,
@@ -2081,18 +2106,25 @@ impl Traffic {
             deltas = (requests, delta(s.prompt_tokens_total, prev.prompt_tokens_total), tokens);
             // llama.cpp adds a request's tokens when it finishes, so a 5 s
             // delta is a burst. A minute-long window shows the real rate.
-            self.window.push_back((now, dt, tokens, requests));
-            while self.window.front().is_some_and(|(at, ..)| now.duration_since(*at) > RATE_WINDOW) {
+            let prompt_tokens = delta(s.prompt_tokens_total, prev.prompt_tokens_total);
+            self.window.push_back(RateEntry { at: now, dt, generation: s.generation, tokens, prompt_tokens, requests });
+            while self.window.front().is_some_and(|e| now.duration_since(e.at) > RATE_WINDOW) {
                 self.window.pop_front();
             }
             // Several heads report into one window, so the span is wall
             // time, not the sum of report intervals.
-            let span = self.window.front().map_or(0.0, |(first, dt, ..)| now.duration_since(*first).as_secs_f64() + dt);
+            let span = self.window.front().map_or(0.0, |e| now.duration_since(e.at).as_secs_f64() + e.dt);
             if span > 0.5 {
-                let tokens: u64 = self.window.iter().map(|(_, _, t, _)| t).sum();
-                let requests: u64 = self.window.iter().map(|(.., r)| r).sum();
+                let tokens: u64 = self.window.iter().map(|e| e.tokens).sum();
+                let prompt: u64 = self.window.iter().map(|e| e.prompt_tokens).sum();
+                let requests: u64 = self.window.iter().map(|e| e.requests).sum();
                 self.tokens_per_sec = tokens as f64 / span;
+                self.prompt_tokens_per_sec = prompt as f64 / span;
                 self.requests_per_min = requests as f64 * 60.0 / span;
+                self.cluster_tps.clear();
+                for e in &self.window {
+                    *self.cluster_tps.entry(e.generation).or_default() += e.tokens as f64 / span;
+                }
             }
         } else {
             self.tokens_total += s.predicted_tokens_total;
@@ -2109,6 +2141,7 @@ impl Traffic {
         self.history.push_back(Sample {
             t: unix_now(),
             tokens_per_sec: self.tokens_per_sec,
+            prompt_tokens_per_sec: self.prompt_tokens_per_sec,
             requests_per_min: self.requests_per_min,
             active: s.requests_active,
         });
@@ -2527,6 +2560,12 @@ pub fn ip_group(ip: IpAddr) -> IpAddr {
             }
         },
     }
+}
+
+/// The name a node shows in public: `node-` and the first six characters
+/// of its key, never the name it sent.
+pub fn public_alias(node_id: &str) -> String {
+    format!("node-{}", &short(node_id)[..6.min(short(node_id).len())])
 }
 
 pub fn short(node_id: &str) -> &str {
@@ -3490,8 +3529,9 @@ mod tests {
     }
 
     /// ESC-5: the public feed lists at most PUBLIC_NODES nodes, members
-    /// first, counts the rest, and shows strangers by alias. Negative
-    /// control: a trusted node keeps its name.
+    /// first, counts the rest, and shows every node by alias, trusted or
+    /// not: no host name is published (monitor redesign). Negative
+    /// control: the alias is the key's, so it is stable and distinct.
     #[test]
     fn the_public_feed_is_capped_and_hides_strangers_names() {
         let a = NodeKey::generate();
@@ -3503,8 +3543,13 @@ mod tests {
         let st = hub.stats();
         assert_eq!(st.nodes.len(), PUBLIC_NODES);
         assert_eq!(st.nodes_total, PUBLIC_NODES + 6);
-        assert!(st.nodes.iter().any(|n| n.name == "studio-mac"));
+        assert!(st.nodes.iter().all(|n| n.name != "studio-mac"), "a trusted node's host name is not published either");
         assert!(st.nodes.iter().all(|n| !n.name.starts_with("jdoe")), "no stranger's host name is published");
+        assert!(st.nodes.iter().any(|n| n.name == public_alias(&a.node_id())), "the trusted node shows by its alias");
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("studio-mac") && !json.contains("jdoe-laptop"), "no host name anywhere in the feed");
+        let aliases: std::collections::HashSet<&str> = st.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(aliases.len(), st.nodes.len(), "aliases are distinct");
         drop(others);
     }
 
@@ -3766,6 +3811,36 @@ mod tests {
         assert_eq!(st.history.len(), 1);
         assert_eq!(st.nodes.iter().filter(|n| n.role == Some("head")).count(), 1);
         assert!(st.nodes.iter().all(|n| n.id.len() == 12));
+    }
+
+    /// The rate window splits generated tokens by cluster and keeps the
+    /// prompt tokens apart: the clusters' rates add up to the network's,
+    /// and input never counts as output. Negative control: a cluster that
+    /// reported nothing new has no rate.
+    #[test]
+    fn rates_split_by_cluster_and_by_direction() {
+        let mut t = Traffic::default();
+        let t0 = Instant::now();
+        let s = |generation, prompt, tok| HeadStats {
+            generation,
+            prompt_tokens_total: prompt,
+            predicted_tokens_total: tok,
+            ..HeadStats::default()
+        };
+        t.record(t0, &s(7, 0, 0));
+        t.record(t0, &s(9, 0, 0));
+        t.record(t0, &s(11, 0, 0));
+        t.record(t0 + Duration::from_secs(5), &s(7, 400, 100));
+        t.record(t0 + Duration::from_secs(5), &s(9, 0, 50));
+        t.record(t0 + Duration::from_secs(5), &s(11, 0, 0));
+        assert!((t.tokens_per_sec - 30.0).abs() < 1e-9, "150 tokens over 5 s: {}", t.tokens_per_sec);
+        assert!((t.prompt_tokens_per_sec - 80.0).abs() < 1e-9, "400 prompt tokens over 5 s");
+        assert!((t.cluster_tps[&7] - 20.0).abs() < 1e-9);
+        assert!((t.cluster_tps[&9] - 10.0).abs() < 1e-9);
+        assert_eq!(t.cluster_tps.get(&11).copied().unwrap_or(0.0), 0.0);
+        let sum: f64 = t.cluster_tps.values().sum();
+        assert!((sum - t.tokens_per_sec).abs() < 1e-9);
+        assert!((t.history.back().unwrap().prompt_tokens_per_sec - 80.0).abs() < 1e-9);
     }
 
     #[test]

@@ -14,9 +14,12 @@ Version 2. Reference implementation: `shared/pool/src/protocol.rs` (types),
 | GET | `/pool/v1/status` | none | Short pool state |
 | GET | `/pool/v1/stats` | none | Full public state: model, nodes, traffic, history |
 | GET | `/pool/v1/events` | none | `stats` as server-sent events, event name `stats` |
+| GET | `/pool/v1/history?window=` | none | Aggregates over `1h`, `6h` (one-minute buckets), `24h`, `7d` (15 min), `30d` (hours) or `all` (days): requests by plan and outcome, tokens in and out, output rate, availability, machines, clusters, lent memory; `totals` for the window, `totals_24h`, `totals_all`, and `available` (windows with enough history) |
 
 Public endpoints show the first 12 characters of node ids and no IP
-addresses.
+addresses. A node's `name` in `/pool/v1/stats` is always an alias,
+`node-` and the first six characters of its id: the name a node sends in
+its hello is often its host name and never leaves the hub.
 
 `lent_bytes` in the status is memory **offered**: the sum of the
 `budget_bytes` and `ram_budget_bytes` of the nodes that are lending (or,
