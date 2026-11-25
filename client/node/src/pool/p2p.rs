@@ -266,7 +266,8 @@ async fn serve_stream(tcp: TcpStream, mut send: iroh::endpoint::SendStream, recv
         }
     };
     let outbound = async move {
-        let r = tokio::io::copy(&mut tcp_rd, &mut send).await;
+        // 256 KiB at a time, like the head's side (audit PERF-3).
+        let r = super::link::copy_noting(&mut tcp_rd, &mut send, || {}).await;
         let _ = send.finish();
         r
     };

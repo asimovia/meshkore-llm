@@ -153,7 +153,9 @@ pub async fn splice_seeding(tcp: TcpStream, ws: Ws, seeder: Arc<super::seed::See
     let inbound = super::seed::forward_commands(ws_rd, tcp_wr, seeder);
     let outbound = async move {
         let mut tcp_rd = tcp_rd;
-        let r = tokio::io::copy(&mut tcp_rd, &mut ws_wr).await;
+        // Same 256 KiB as the head's side: `tokio::io::copy` moves 8 KiB at
+        // a time, one link frame each (audit PERF-3).
+        let r = copy_noting(&mut tcp_rd, &mut ws_wr, || {}).await;
         let _ = ws_wr.shutdown().await;
         r
     };
@@ -436,5 +438,35 @@ mod meter_tests {
         assert_eq!(n.unwrap(), 1000);
         assert_eq!(out, vec![7u8; 1000]);
         assert!(notes.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    }
+
+    /// Audit PERF-3: what a worker sends back crosses the link in frames
+    /// of up to 256 KiB, as the head's side does, not in 8 KiB pieces.
+    #[tokio::test]
+    async fn copy_noting_moves_large_answers_in_large_chunks() {
+        /// Counts the writes it receives.
+        struct Counting(Vec<u8>, usize);
+        impl tokio::io::AsyncWrite for Counting {
+            fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                self.0.extend_from_slice(buf);
+                self.1 += 1;
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let data = vec![5u8; 4 * 1024 * 1024];
+        let mut ours = Counting(Vec::new(), 0);
+        copy_noting(&mut &data[..], &mut ours, || {}).await.unwrap();
+        assert_eq!(ours.0.len(), data.len());
+        assert_eq!(ours.1, data.len() / COPY_BUF, "one write per 256 KiB");
+        // Negative control: the copy this replaced takes 32 times as many.
+        let mut plain = Counting(Vec::new(), 0);
+        tokio::io::copy(&mut &data[..], &mut plain).await.unwrap();
+        assert!(plain.1 >= 8 * ours.1, "{} vs {}", plain.1, ours.1);
     }
 }
