@@ -100,6 +100,9 @@ pub struct ModelStore {
     ollama_blobs: Option<PathBuf>,
     http: reqwest::Client,
     verified: Mutex<HashMap<String, VerifiedEntry>>,
+    /// One fetch at a time: the head's prefetch and its assignment would
+    /// otherwise write the same `.part` (POOL41).
+    busy: tokio::sync::Mutex<()>,
     /// Download only from our own domain (`own_sources_only` in pool.toml),
     /// for machines on networks that allow nothing else.
     own_sources_only: bool,
@@ -154,7 +157,15 @@ impl ModelStore {
             .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(std::io::Error::other)?;
-        Ok(Self { dir, overrides, ollama_blobs, http, verified: Mutex::new(verified), own_sources_only: false })
+        Ok(Self {
+            dir,
+            overrides,
+            ollama_blobs,
+            http,
+            verified: Mutex::new(verified),
+            busy: tokio::sync::Mutex::new(()),
+            own_sources_only: false,
+        })
     }
 
     pub fn own_sources_only(mut self, on: bool) -> Self {
@@ -188,6 +199,7 @@ impl ModelStore {
         model: &ModelSpec,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<Vec<PathBuf>, ModelError> {
+        let _one_at_a_time = self.busy.lock().await;
         let total = model.weights_bytes();
         let mut done_before = 0u64;
         let mut paths = Vec::with_capacity(model.files.len());
@@ -1124,6 +1136,28 @@ mod tests {
         assert!(store.make_room_with(&new, need - 4000));
         assert!(!dir.path().join("old").exists(), "it frees enough: it goes before the download");
         assert!(store.make_room_with(&new, need), "room already: nothing to do");
+    }
+
+    /// The head's prefetch and its role fetch the same model at once: one
+    /// download, the other waits and finds it verified (POOL41).
+    #[tokio::test]
+    async fn two_fetches_of_one_model_download_it_once() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = Arc::new(vec![4u8; 200_000]);
+        async fn handler(State((b, h)): State<(Arc<Vec<u8>>, Arc<std::sync::atomic::AtomicUsize>)>) -> Vec<u8> {
+            h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            b.to_vec()
+        }
+        let app = axum::Router::new().route("/m", axum::routing::get(handler)).with_state((body.clone(), hits.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/m", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap());
+        let model = spec(&body, vec![url]);
+        let (a, b) = tokio::join!(store.ensure(&model, |_, _| {}), store.ensure(&model, |_, _| {}));
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

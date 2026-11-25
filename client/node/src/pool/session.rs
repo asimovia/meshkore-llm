@@ -92,6 +92,8 @@ pub struct Session {
     /// The latest head address for a worker generation, when the hub moved
     /// it after the assignment started (the head restarted).
     pub head_peer: std::sync::Mutex<Option<(u64, Option<String>)>>,
+    /// The head's model download running ahead of its role (POOL41).
+    pub prefetch: std::sync::Mutex<Option<(String, JoinHandle<()>)>>,
 }
 
 /// An engine kept through a dropped hub session, and the event channel its
@@ -153,6 +155,45 @@ struct Up {
 }
 
 impl Session {
+    /// Fetch `model` ahead of the head's role, alongside the workers. One
+    /// at a time per model; a different model replaces it. Progress goes to
+    /// the hub as this generation's download. A failure is only logged: the
+    /// role, when it comes, fetches again and reports it.
+    fn prefetch(self: &Arc<Self>, generation: u64, model: hyverk_pool::catalog::ModelSpec, events: Events) {
+        if self.catalog.get(&model.id) != Some(&model) {
+            warn!(model = %model.id, "Prefetch of a model this node does not know; ignored");
+            return;
+        }
+        let mut slot = self.prefetch.lock().unwrap();
+        if let Some((id, h)) = slot.as_ref() {
+            if *id == model.id && !h.is_finished() {
+                return;
+            }
+        }
+        if let Some((_, h)) = slot.take() {
+            h.abort();
+        }
+        info!(generation, model = %model.id, "Head of a forming copy: fetching the model now");
+        let me = self.clone();
+        let id = model.id.clone();
+        let task = tokio::spawn(async move {
+            let store = me.store.clone();
+            let m = model.clone();
+            let _ = tokio::task::spawn_blocking(move || store.make_room(&m)).await;
+            let r = me
+                .store
+                .ensure_all(&model, |done, total| {
+                    let _ = events.send(Outbound::Engine(generation, EngineState::Downloading { done_bytes: done, total_bytes: total }));
+                })
+                .await;
+            match r {
+                Ok(_) => info!(model = %model.id, "Model fetched ahead of the head's role"),
+                Err(e) => warn!(model = %model.id, error = %e, "Prefetch failed; the role will fetch again"),
+            }
+        });
+        *slot = Some((id, task));
+    }
+
     /// A worker's head came back at a new address: admit it from now on.
     fn update_worker_gate(&self, a: &Assignment) {
         let Role::Worker { head_peer, .. } = &a.role else { return };
@@ -401,6 +442,7 @@ impl Session {
                             tokio::spawn(self.clone().on_link(offer));
                         }
                         ToNode::UpdateLease { granted, .. } => self.rt.updates.on_lease(granted),
+                        ToNode::Prefetch { generation, model } => self.prefetch(generation, model, ev_tx.clone()),
                         ToNode::Reject { reason } => break Err(format!("rejected: {reason}")),
                         ToNode::Challenge { .. } | ToNode::Welcome { .. } => {}
                     }

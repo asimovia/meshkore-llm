@@ -2105,6 +2105,10 @@ impl PoolHub {
             "New generation"
         );
         let head_peer = inner.nodes.get(plan.head()).and_then(|n| n.hello.peer.clone());
+        // The head downloads alongside its workers, not after them.
+        if let Some(n) = inner.nodes.get(plan.head()) {
+            let _ = n.tx.send(ToNode::Prefetch { generation: id, model: model.clone() });
+        }
         for m in plan.members.iter().skip(1) {
             if let Some(n) = inner.nodes.get(&m.node_id) {
                 let _ = n.tx.send(ToNode::Assign(Assignment {
@@ -2532,6 +2536,13 @@ fn resend_assignment(inner: &mut Inner, node_id: &str) {
             g.states.remove(node_id);
             g.head_sent = false;
             maybe_send_head(nodes, g);
+        }
+        // A head that came back before its role was sent fetches the model
+        // again (it resumes from its .part).
+        if !g.head_sent {
+            if let Some(n) = nodes.get(node_id) {
+                let _ = n.tx.send(ToNode::Prefetch { generation: g.id, model: g.model.clone() });
+            }
         }
         return;
     }
@@ -4600,6 +4611,23 @@ mod tests {
         assert_eq!(hub.status().model_id.as_deref(), Some("small"));
         let _z = join(&hub, "z", 30);
         assert_eq!(hub.status().model_id.as_deref(), Some("small"), "serving: the upgrade waits for stability");
+    }
+
+    /// The head of a forming copy is told to fetch the model at once, with
+    /// its workers; its role still waits for them. Negative control: the
+    /// workers get no prefetch, only their role.
+    #[test]
+    fn the_head_prefetches_while_its_workers_download() {
+        let hub = hub_with(pair_cfg());
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        let gen = hub.status().generation.unwrap();
+        let (xm, ym) = (x.drain(), y.drain());
+        let (head, worker) = if in_gen(&xm, gen).is_some() { (ym, xm) } else { (xm, ym) };
+        let prefetch = |m: &[ToNode]| m.iter().any(|m| matches!(m, ToNode::Prefetch { generation, .. } if *generation == gen));
+        assert!(prefetch(&head), "the head fetches now");
+        assert!(in_gen(&head, gen).is_none(), "its role waits for the workers");
+        assert!(!prefetch(&worker) && in_gen(&worker, gen).is_some());
     }
 
     /// POOL43: a member of a cluster with front-door requests in flight

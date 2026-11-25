@@ -419,6 +419,7 @@ pub async fn run_pool_node(
         p2p: p2p.clone(),
         keep: Mutex::new(Default::default()),
         head_peer: Mutex::new(None),
+        prefetch: Mutex::new(None),
     };
     sess.run(shutdown.clone()).await;
     let _ = api.await;
