@@ -17,6 +17,11 @@
 //! anything else, so by then the server has read the file. No extra copy of
 //! the model stays on disk.
 //!
+//! A split GGUF is indexed part by part: every part is a GGUF of its own,
+//! with tensor offsets relative to its own data section, and the worker's
+//! share can sit in any of them (Qwen3.8-Flash-Next keeps nearly all of
+//! its layers in the second of four).
+//!
 //! Framing (llama.cpp b12606, `ggml-rpc.cpp`): every request is
 //! `cmd: u8 | size: u64 LE | body: size bytes`. The hash request body is
 //! `rpc_tensor | offset: u64 | hash: u64`, so the hash is its last 8 bytes.
@@ -304,13 +309,38 @@ impl TensorIndex {
 
 /// Writes cache files for hits, for one worker generation.
 pub struct Seeder {
-    pub model: PathBuf,
-    pub index: TensorIndex,
+    /// Every file of the model with its index, in catalog order.
+    pub parts: Vec<(PathBuf, TensorIndex)>,
     /// The folder `ggml-rpc-server -c` reads: `$LLAMA_CACHE/rpc`.
     pub cache_dir: PathBuf,
 }
 
 impl Seeder {
+    /// Index every file of the model (each from its `.rpcidx` when it is
+    /// current). A part that cannot be indexed only costs misses.
+    pub fn load(files: &[PathBuf], cache_dir: PathBuf) -> io::Result<Self> {
+        let mut parts = Vec::with_capacity(files.len());
+        let mut last = None;
+        for f in files {
+            match TensorIndex::load_or_build(f) {
+                Ok(idx) => parts.push((f.clone(), idx)),
+                Err(e) => {
+                    warn!(file = %f.display(), error = %e, "No tensor index for this part; its tensors come over the link");
+                    last = Some(e);
+                }
+            }
+        }
+        match last {
+            Some(e) if parts.is_empty() => Err(e),
+            _ => Ok(Self { parts, cache_dir }),
+        }
+    }
+
+    /// The file and byte range holding the tensor with this hash.
+    fn find(&self, hash: u64) -> Option<(&Path, u64, u64)> {
+        self.parts.iter().find_map(|(p, idx)| idx.ranges.get(&hash).map(|&(s, l)| (p.as_path(), s, l)))
+    }
+
     fn cache_file(&self, hash: u64) -> PathBuf {
         self.cache_dir.join(format!("{hash:016x}"))
     }
@@ -319,14 +349,14 @@ impl Seeder {
     /// and the server does not already have the file. The returned path is
     /// the caller's to remove.
     fn seed(&self, hash: u64) -> io::Result<Option<PathBuf>> {
-        let Some(&(start, len)) = self.index.ranges.get(&hash) else { return Ok(None) };
+        let Some((model, start, len)) = self.find(hash) else { return Ok(None) };
         let dst = self.cache_file(hash);
         if dst.exists() {
             return Ok(None);
         }
         std::fs::create_dir_all(&self.cache_dir)?;
         let tmp = dst.with_extension("part");
-        let mut src = File::open(&self.model)?;
+        let mut src = File::open(model)?;
         src.seek(SeekFrom::Start(start))?;
         let mut out = File::create(&tmp)?;
         let copied = io::copy(&mut src.take(len), &mut out)?;
@@ -380,7 +410,7 @@ where
                 match tokio::task::spawn_blocking(move || s.seed(hash)).await {
                     Ok(Ok(Some(path))) => {
                         stats.hits += 1;
-                        stats.seeded_bytes += seeder.index.ranges[&hash].1;
+                        stats.seeded_bytes += seeder.find(hash).map_or(0, |(_, _, len)| len);
                         pending = Some(path);
                     }
                     Ok(Ok(None)) => {}
@@ -503,7 +533,7 @@ mod tests {
         let bytes: Vec<u8> = a.iter().flat_map(|x| x.to_le_bytes()).collect();
         let hash = fnv1a(FNV_OFFSET, &bytes);
         let cache = d.join("rpc");
-        let seeder = Arc::new(Seeder { model: model.clone(), index: TensorIndex::build(&model, 0).unwrap(), cache_dir: cache.clone() });
+        let seeder = Arc::new(Seeder { parts: vec![(model.clone(), TensorIndex::build(&model, 0).unwrap())], cache_dir: cache.clone() });
 
         let mut req = vec![0u8; 100]; // rpc_tensor and offset; contents do not matter here
         req.extend_from_slice(&hash.to_le_bytes());
@@ -537,6 +567,33 @@ mod tests {
         let stats = task.await.unwrap().unwrap();
         assert_eq!(stats, SeedStats { hits: 1, seeded_bytes: bytes.len() as u64 });
         assert!(!file.exists(), "seeded file removed once the next command came");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A split model: the tensor the head asks for sits in the second
+    /// part, and is seeded from there. Negative control: an index of the
+    /// first part alone (what the worker built before split support, from
+    /// the entry file) misses it, and the tensor would cross the relay.
+    #[test]
+    fn a_split_model_is_indexed_across_its_parts() {
+        let d = tmpdir("split");
+        let first = d.join("m-00001-of-00002.gguf");
+        let second = d.join("m-00002-of-00002.gguf");
+        write_gguf(&first, &[]);
+        // Above HASH_THRESHOLD, as the head only asks for those.
+        let w: Vec<f32> = (0..(HASH_THRESHOLD / 4 + 1000) as u32).map(|i| (i % 9973) as f32).collect();
+        let ranges = write_gguf(&second, std::slice::from_ref(&w));
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let hash = fnv1a(FNV_OFFSET, &bytes);
+
+        let seeder = Seeder::load(&[first.clone(), second.clone()], d.join("rpc")).unwrap();
+        assert_eq!(seeder.find(hash), Some((second.as_path(), ranges[0].0, ranges[0].1)));
+        let file = seeder.seed(hash).unwrap().expect("a hit");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(second.with_extension("rpcidx").is_file(), "each part keeps its own index");
+
+        let first_only = Seeder::load(&[first], d.join("rpc2")).unwrap();
+        assert_eq!(first_only.find(hash), None);
         let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -2277,7 +2277,8 @@ fn adoptable(a: &Adoption, catalog: &Catalog) -> Option<Result<hyverk_pool::plac
         if split_bytes.len() != devices {
             return Err("split does not match the head's devices".into());
         }
-        let mut members = vec![Member { node_id: head_id.clone(), share_bytes: split_bytes[0], ram_bytes: 0 }];
+        let mut members =
+            vec![Member { node_id: head_id.clone(), share_bytes: split_bytes[0] + model.head_bytes, ram_bytes: 0 }];
         let mut at = 1;
         for p in peers {
             let r = &a.reports[&p.node_id];
@@ -2485,7 +2486,7 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
     let _ = head.tx.send(ToNode::Assign(Assignment {
         generation: g.id,
         model: g.model.clone(),
-        role: Role::Head { peers, split_bytes: split_per_device(&g.plan) },
+        role: Role::Head { peers, split_bytes: split_per_device(&g.plan, g.model.head_bytes) },
     }));
     g.head_sent = true;
     info!(generation = g.id, head = %short(g.plan.head()), "Head assigned");
@@ -2493,10 +2494,14 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
 
 /// One entry per engine device: the head's GPU, then each worker's GPU
 /// part and, when it lends RAM, its RAM part (POOL28).
-fn split_per_device(plan: &Plan) -> Vec<u64> {
+/// The head's entry is its layers only: the `head_bytes` the model keeps
+/// on the head's CPU are part of its share but not of the layer split.
+fn split_per_device(plan: &Plan, head_bytes: u64) -> Vec<u64> {
     let mut split = Vec::with_capacity(plan.members.len() * 2);
     for (i, m) in plan.members.iter().enumerate() {
-        if i > 0 && m.ram_bytes > 0 {
+        if i == 0 {
+            split.push(m.share_bytes.saturating_sub(head_bytes));
+        } else if m.ram_bytes > 0 {
             split.push(m.share_bytes - m.ram_bytes);
             split.push(m.ram_bytes);
         } else {
@@ -2577,6 +2582,7 @@ mod tests {
             context: 4096,
             parallel: 2,
             overhead_pct: 0,
+            head_bytes: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights * GIB,
@@ -2976,6 +2982,57 @@ mod tests {
 
     fn released(msgs: &[ToNode], gen: u64) -> bool {
         msgs.iter().any(|m| matches!(m, ToNode::Release { generation } if *generation == gen))
+    }
+
+    /// A model that keeps part of itself on the head (Qwen3.8's n-gram
+    /// table): the head's split entry is its layers only, and adopting the
+    /// cluster after a restart gives the head its whole share back.
+    /// Negative control: a split that counts the table as layers is a plan
+    /// that does not match, so it is not adopted.
+    #[test]
+    fn head_bytes_stay_out_of_the_split_and_come_back_on_adoption() {
+        use hyverk_pool::placement::Member;
+        use hyverk_pool::protocol::{Running, RpcPeer};
+        let mut model = catalog().get("mid").unwrap().clone();
+        model.head_bytes = 25 * GIB;
+        let catalog = Catalog::from_models(vec![model.clone()]).unwrap();
+        let plan = Plan {
+            model_id: "mid".into(),
+            members: vec![
+                Member { node_id: "h".into(), share_bytes: 30 * GIB, ram_bytes: 0 },
+                Member { node_id: "w".into(), share_bytes: 15 * GIB, ram_bytes: 5 * GIB },
+            ],
+        };
+        let split = split_per_device(&plan, model.head_bytes);
+        assert_eq!(split, vec![5 * GIB, 10 * GIB, 5 * GIB]);
+
+        let adopt = |split: Vec<u64>| {
+            let head = Assignment {
+                generation: 7,
+                model: model.clone(),
+                role: Role::Head {
+                    peers: vec![RpcPeer { node_id: "w".into(), direct: None, peer: None, devices: 2 }],
+                    split_bytes: split,
+                },
+            };
+            let worker = Assignment {
+                generation: 7,
+                model: model.clone(),
+                role: Role::Worker { mem_limit_bytes: 15 * GIB, ram_bytes: 5 * GIB, head_peer: None },
+            };
+            let a = Adoption {
+                since: Instant::now(),
+                reports: [
+                    ("h".to_string(), Running { assignment: head, ready: true }),
+                    ("w".to_string(), Running { assignment: worker, ready: true }),
+                ]
+                .into(),
+            };
+            adoptable(&a, &catalog).unwrap()
+        };
+        assert_eq!(adopt(split).unwrap(), plan);
+        let blind = split_per_device(&plan, 0);
+        assert_ne!(adopt(blind).ok(), Some(plan));
     }
 
     /// INT-2 phase 3: after a restart the hub adopts the cluster its members

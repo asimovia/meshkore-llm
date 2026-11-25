@@ -6,10 +6,18 @@
 //!
 //! Lookup order for each catalog file:
 //!
-//! 1. `[node.pool.model_files]` override from config.
+//! 1. `[node.pool.model_files]` override from config (single-file models).
 //! 2. `<state>/models/<model id>/<file name>`.
 //! 3. Ollama's content-addressed store (`~/.ollama/models/blobs/sha256-<hash>`),
-//!    single-file models only: llama.cpp finds split parts by file name.
+//!    single-file models only.
+//! 4. The same bytes verified under another model's folder (a file several
+//!    catalog entries share, like Qwen3.8-Flash-Next's n-gram table): hard
+//!    linked into this model's folder, so switching quants downloads only
+//!    what differs and pruning the old folder keeps the bytes.
+//!
+//! A split GGUF is handed to llama.cpp as its first part; llama.cpp opens
+//! the others by name in the same folder. So the parts of a split model
+//! only ever come from the model's own folder.
 //!
 //! Downloads resume from a `.part` file with an HTTP range request and hash
 //! the bytes as they arrive. A stream that breaks is retried from where it
@@ -168,14 +176,21 @@ impl ModelStore {
     /// Path of the entry file once every file of `model` is present and
     /// verified, downloading what is missing. `progress` gets (done, total)
     /// bytes across all files, at most once a second.
-    pub async fn ensure(
+    pub async fn ensure(&self, model: &ModelSpec, progress: impl FnMut(u64, u64)) -> Result<PathBuf, ModelError> {
+        let mut paths = self.ensure_all(model, progress).await?;
+        Ok(paths.swap_remove(0))
+    }
+
+    /// [`Self::ensure`], returning every file's path in catalog order. The
+    /// parts of a split model are side by side, as llama.cpp needs them.
+    pub async fn ensure_all(
         &self,
         model: &ModelSpec,
         mut progress: impl FnMut(u64, u64),
-    ) -> Result<PathBuf, ModelError> {
+    ) -> Result<Vec<PathBuf>, ModelError> {
         let total = model.weights_bytes();
         let mut done_before = 0u64;
-        let mut entry = None;
+        let mut paths = Vec::with_capacity(model.files.len());
         for file in &model.files {
             let path = match self.verified_local(model, file).await? {
                 Some(p) => p,
@@ -186,18 +201,30 @@ impl ModelStore {
             };
             done_before += file.bytes;
             progress(done_before, total);
-            entry.get_or_insert(path);
+            paths.push(path);
         }
-        Ok(entry.expect("catalog guarantees at least one file"))
+        if model.files.len() > 1 {
+            let dir = self.model_dir(model);
+            if let Some((p, f)) = paths.iter().zip(&model.files).find(|(p, f)| **p != dir.join(&f.name)) {
+                return Err(ModelError::Io(std::io::Error::other(format!(
+                    "split part {} found at {} instead of beside the others in {}",
+                    f.name,
+                    p.display(),
+                    dir.display()
+                ))));
+            }
+        }
+        Ok(paths)
     }
 
     fn locate(&self, model: &ModelSpec, file: &ModelFile) -> Option<PathBuf> {
+        let single = model.files.len() == 1;
         let mut candidates = Vec::with_capacity(3);
-        if let Some(p) = self.overrides.get(&file.name) {
+        if let Some(p) = self.overrides.get(&file.name).filter(|_| single) {
             candidates.push(p.clone());
         }
         candidates.push(self.model_dir(model).join(&file.name));
-        if model.files.len() == 1 {
+        if single {
             if let Some(blobs) = &self.ollama_blobs {
                 candidates.push(blobs.join(format!("sha256-{}", file.sha256)));
             }
@@ -207,8 +234,38 @@ impl ModelStore {
             .find(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() == file.bytes).unwrap_or(false))
     }
 
+    /// The same bytes, verified under another model's folder, hard linked
+    /// into this model's folder under this file's name. The link carries
+    /// the verified entry over (same inode, same size and mtime).
+    fn link_shared(&self, model: &ModelSpec, file: &ModelFile) -> Option<PathBuf> {
+        let dst = self.model_dir(model).join(&file.name);
+        let prefix = format!("{}/", self.dir.to_string_lossy());
+        let (src, entry) = {
+            let v = self.verified.lock().unwrap();
+            v.iter()
+                .filter(|(k, e)| k.starts_with(&prefix) && e.sha256 == file.sha256 && e.size == file.bytes)
+                .map(|(k, e)| (PathBuf::from(k), e.clone()))
+                .find(|(p, e)| {
+                    *p != dst
+                        && std::fs::metadata(p).is_ok_and(|m| {
+                            let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                            m.is_file() && m.len() == e.size && mtime.map_or(0, |d| d.as_secs()) == e.mtime
+                        })
+                })?
+        };
+        std::fs::create_dir_all(dst.parent()?).ok()?;
+        let _ = std::fs::remove_file(&dst);
+        if let Err(e) = std::fs::hard_link(&src, &dst) {
+            warn!(src = %src.display(), error = %e, "Could not link a shared model file; downloading it");
+            return None;
+        }
+        info!(file = %file.name, from = %src.display(), "Model file shared with another model, linked");
+        self.remember(dst.to_string_lossy().to_string(), entry);
+        Some(dst)
+    }
+
     async fn verified_local(&self, model: &ModelSpec, file: &ModelFile) -> Result<Option<PathBuf>, ModelError> {
-        let Some(path) = self.locate(model, file) else { return Ok(None) };
+        let Some(path) = self.locate(model, file).or_else(|| self.link_shared(model, file)) else { return Ok(None) };
         let meta = std::fs::metadata(&path)?;
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let key = path.to_string_lossy().to_string();
@@ -595,6 +652,7 @@ mod tests {
             context: 512,
             parallel: 1,
             overhead_pct: 0,
+            head_bytes: 0,
             files: vec![ModelFile {
                 name: "tiny.gguf".into(),
                 bytes: bytes.len() as u64,
@@ -871,6 +929,102 @@ mod tests {
         assert!(dir.path().join("new-35b/m.gguf").is_file());
         assert!(dir.path().join("loose.gguf").is_file(), "loose files are not ours to remove");
         assert_eq!(disk_report(dir.path()).models.len(), 1);
+    }
+
+    /// A model in `parts` files named like a llama.cpp split, served at
+    /// `/<name>` by `serve_files`.
+    fn split_spec(id: &str, prefix: &str, parts: &[&[u8]], base: Option<&str>) -> ModelSpec {
+        let n = parts.len();
+        let mut m = spec(parts[0], vec![]);
+        m.id = id.into();
+        m.files = parts
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let name = format!("{prefix}-{:05}-of-{n:05}.gguf", i + 1);
+                ModelFile {
+                    urls: base.map(|u| vec![format!("{u}/{name}")]).unwrap_or_default(),
+                    name,
+                    bytes: b.len() as u64,
+                    sha256: hex::encode(Sha256::digest(b)),
+                }
+            })
+            .collect();
+        m
+    }
+
+    async fn serve_files(files: Vec<(String, Vec<u8>)>) -> String {
+        type Files = Arc<HashMap<String, Vec<u8>>>;
+        async fn handler(State(f): State<Files>, axum::extract::Path(name): axum::extract::Path<String>) -> axum::response::Response {
+            match f.get(&name) {
+                Some(b) => (StatusCode::OK, b.clone()).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        let files: Files = Arc::new(files.into_iter().collect());
+        let app = axum::Router::new().route("/{name}", axum::routing::get(handler)).with_state(files);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// A split GGUF lands part by part in one folder, the first part is the
+    /// entry. An override for one part is not used: llama.cpp would not
+    /// find it beside the others.
+    #[tokio::test]
+    async fn a_split_model_lands_side_by_side() {
+        let parts: [&[u8]; 3] = [b"head part", &[7u8; 5000], &[9u8; 3000]];
+        let base = serve_files(
+            parts.iter().enumerate().map(|(i, b)| (format!("m-{:05}-of-00003.gguf", i + 1), b.to_vec())).collect(),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let stray = dir.path().join("stray.gguf");
+        std::fs::write(&stray, parts[1]).unwrap();
+        let store = ModelStore::new(
+            dir.path().join("models"),
+            HashMap::from([("m-00002-of-00003.gguf".to_string(), stray)]),
+        )
+        .unwrap();
+        let model = split_spec("split", "m", &parts, Some(&base));
+        Catalog::from_models(vec![model.clone()]).unwrap();
+        let paths = store.ensure_all(&model, |_, _| {}).await.unwrap();
+        let folder = dir.path().join("models/split");
+        assert_eq!(paths, (1..=3).map(|i| folder.join(format!("m-{i:05}-of-00003.gguf"))).collect::<Vec<_>>());
+        assert_eq!(store.ensure(&model, |_, _| {}).await.unwrap(), paths[0]);
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), parts[2]);
+    }
+
+    /// Two quants share their last file byte for byte: the second finds it
+    /// under the first's folder and links it, with no source of its own,
+    /// and pruning the first keeps it. Negative control: different bytes
+    /// under the same role are not taken.
+    #[tokio::test]
+    async fn a_file_two_models_share_is_downloaded_once() {
+        let table = vec![5u8; 4000];
+        let a_parts: [&[u8]; 2] = [b"quant a", &table];
+        let base = serve_files(vec![
+            ("a-00001-of-00002.gguf".into(), a_parts[0].to_vec()),
+            ("a-00002-of-00002.gguf".into(), table.clone()),
+            ("b-00001-of-00002.gguf".into(), b"quant b".to_vec()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        store.ensure_all(&split_spec("qa", "a", &a_parts, Some(&base)), |_, _| {}).await.unwrap();
+
+        let mut b = split_spec("qb", "b", &[b"quant b", &table], Some(&base));
+        b.files[1].urls.clear(); // no source for the shared part
+        let paths = store.ensure_all(&b, |_, _| {}).await.unwrap();
+        assert_eq!(paths[1], dir.path().join("qb/b-00002-of-00002.gguf"));
+        store.prune("qb");
+        assert!(!dir.path().join("qa").exists());
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), table);
+
+        let mut c = split_spec("qc", "c", &[b"quant b", &[6u8; 4000]], Some(&base));
+        c.files[1].urls.clear();
+        assert!(matches!(store.ensure_all(&c, |_, _| {}).await, Err(ModelError::Unavailable { .. })));
     }
 
     #[tokio::test]

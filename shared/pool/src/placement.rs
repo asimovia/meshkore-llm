@@ -270,35 +270,47 @@ fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize, min_m
 /// and the rest is spread over the RAM of the members other than the head.
 /// A member that has the model on disk becomes the head. `None` when no
 /// member can be head with what the others lend in RAM.
+///
+/// The head first holds the model's `head_bytes` (the input layer llama.cpp
+/// keeps on its CPU), taken from its accelerator budget: on a Mac that is
+/// the same memory, and a discrete-GPU head is charged conservatively. Its
+/// share is those bytes plus its part of the layers.
 fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
-    let footprint = model.footprint_bytes();
-    let accel: Vec<u64> = chosen.iter().map(|c| c.accel_bytes.min(c.budget_bytes)).collect();
-    let accel_total: u128 = accel.iter().map(|&b| b as u128).sum();
+    let layers = model.layer_footprint_bytes();
+    let reserve = model.head_bytes;
+    let accel_of = |i: usize| chosen[i].accel_bytes.min(chosen[i].budget_bytes);
+    let ram_of = |i: usize| chosen[i].budget_bytes.saturating_sub(accel_of(i));
 
     // Head order: members with the model on disk first, then plan order.
     let mut heads: Vec<usize> = (0..chosen.len()).collect();
     heads.sort_by_key(|&i| !chosen[i].cached_models.iter().any(|m| m == &model.id));
 
-    let (head, shares, ram) = if accel_total >= footprint as u128 {
-        (heads[0], spread(footprint, &accel), vec![0; chosen.len()])
-    } else {
-        let need = footprint - accel_total as u64;
-        let ram_of = |i: usize| chosen[i].budget_bytes.saturating_sub(accel[i]);
-        let head = *heads.iter().find(|&&h| {
-            let others: u128 = (0..chosen.len()).filter(|&i| i != h).map(|i| ram_of(i) as u128).sum();
-            others >= need as u128
-        })?;
+    let (head, shares, ram) = heads.iter().find_map(|&head| {
+        if accel_of(head) < reserve {
+            return None;
+        }
+        let accel: Vec<u64> =
+            (0..chosen.len()).map(|i| if i == head { accel_of(i) - reserve } else { accel_of(i) }).collect();
+        let accel_total: u128 = accel.iter().map(|&b| b as u128).sum();
+        if accel_total >= layers as u128 {
+            return Some((head, spread(layers, &accel), vec![0; chosen.len()]));
+        }
+        let need = layers - accel_total as u64;
         let caps: Vec<u64> = (0..chosen.len()).map(|i| if i == head { 0 } else { ram_of(i) }).collect();
+        if caps.iter().map(|&c| c as u128).sum::<u128>() < need as u128 {
+            return None;
+        }
         let ram = spread(need, &caps);
         let shares = accel.iter().zip(&ram).map(|(a, r)| a + r).collect();
-        (head, shares, ram)
-    };
+        Some((head, shares, ram))
+    })?;
 
     let mut members: Vec<Member> = chosen
         .iter()
         .enumerate()
         .map(|(i, c)| Member { node_id: c.node_id.clone(), share_bytes: shares[i], ram_bytes: ram[i] })
         .collect();
+    members[head].share_bytes += reserve;
     // Shares travel with their node; only the head position moves.
     members.swap(0, head);
     Some(Plan { model_id: model.id.clone(), members })
@@ -552,6 +564,7 @@ mod tests {
             context: 8192,
             parallel: 1,
             overhead_pct: 0,
+            head_bytes: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights_gib * GIB,
@@ -699,6 +712,82 @@ mod tests {
         let two = [node("a", 60), node("b", 60)];
         assert_eq!(best_fit(&catalog(), &two, &policy), None);
         assert!(decide_clusters(&catalog(), &two, &[], true, &policy).start.is_empty());
+    }
+
+    /// The pool as it lent on 2026-11-25: two 48 GB Macs at 37.6 GB, the PC
+    /// with 7.2 GB of video memory and 10.2 GB of RAM (92.5 GB in all).
+    fn pool_2026_11_25() -> Vec<Candidate> {
+        let mac = |id: &str| Candidate {
+            node_id: id.into(),
+            budget_bytes: 37_580_963_840,
+            accel_bytes: 37_580_963_840,
+            ..Default::default()
+        };
+        let pc = Candidate {
+            node_id: "pc".into(),
+            budget_bytes: 7_190_295_142 + 10_173_474_816,
+            accel_bytes: 7_190_295_142,
+            ..Default::default()
+        };
+        vec![mac("mac1"), mac("mac2"), pc]
+    }
+
+    /// Qwen3.8-Flash-Next keeps its 28.8 GB n-gram table on the head. The
+    /// head is a Mac that holds it plus its part of the layers within what
+    /// it lends; the PC, whose GPU cannot hold the table, is never head.
+    #[test]
+    fn the_head_holds_the_input_layer_on_top_of_its_layers() {
+        let builtin = Catalog::builtin();
+        let nodes = pool_2026_11_25();
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
+        let plan = best_fit(&builtin, &nodes, &policy).expect("a Qwen3.8 quant fits");
+        assert_eq!(plan.model_id, "qwen3.8-flash-next-iq3xxs", "Q3_K_XL needs more than 92.5 GB");
+        let m = builtin.get(&plan.model_id).unwrap();
+        assert_ne!(plan.head(), "pc");
+        assert_eq!(plan.members.iter().map(|x| x.share_bytes).sum::<u64>(), m.footprint_bytes());
+        let head = &plan.members[0];
+        assert!(head.share_bytes <= 37_580_963_840 && head.share_bytes > m.head_bytes);
+        assert_within_lent(&plan, &nodes);
+        // The hub's own path, clusters, forms the same copy on all three.
+        let d = decide_clusters(&builtin, &nodes, &[], true, &policy);
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(d.start[0].model_id, plan.model_id);
+        assert_eq!(d.start[0].members.len(), 3);
+        assert_within_lent(&d.start[0], &nodes);
+        eprintln!("2026-11-25 pool: {:?}", d.start[0]);
+
+        // Negative control: the same model with no reserve spreads the
+        // layers as if the head's memory were free, and the head's layers
+        // plus the table it must also hold go past what its owner lends.
+        let mut blind = m.clone();
+        let reserve = blind.head_bytes;
+        blind.head_bytes = 0;
+        blind.overhead_pct = 0;
+        let p = plan_for(&blind, &nodes.iter().collect::<Vec<_>>()).unwrap();
+        assert!(p.members[0].share_bytes + reserve > 37_580_963_840, "a head without the reserve would swap");
+    }
+
+    fn assert_within_lent(plan: &Plan, nodes: &[Candidate]) {
+        for m in &plan.members {
+            let c = nodes.iter().find(|c| c.node_id == m.node_id).unwrap();
+            assert!(m.share_bytes <= c.budget_bytes, "{} over its budget", m.node_id);
+            assert!(m.share_bytes - m.ram_bytes <= c.accel_bytes, "{} over its GPU", m.node_id);
+        }
+        assert_eq!(plan.members[0].ram_bytes, 0);
+    }
+
+    #[test]
+    fn no_member_can_hold_the_input_layer_no_plan() {
+        let mut m = model("wide", 1, 40);
+        m.head_bytes = 25 * GIB;
+        let c = Catalog::from_models(vec![m]).unwrap();
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
+        // 60 GiB lent, but no machine has room for the 25 GiB on the head.
+        assert_eq!(best_fit(&c, &[node("a", 20), node("b", 20), node("c", 20)], &policy), None);
+        // One that does becomes head, whatever the order.
+        let plan = best_fit(&c, &[node("a", 20), node("b", 30)], &policy).unwrap();
+        assert_eq!(plan.head(), "b");
+        assert_eq!(plan.members[0].share_bytes, 25 * GIB + 3 * GIB, "the table plus 5/25 of the 15 GiB of layers");
     }
 
     fn catalog() -> Catalog {

@@ -22,7 +22,7 @@ use super::head::{self, HeadCtx};
 use super::host;
 use super::link::{self, Forwarder};
 use super::models::ModelStore;
-use super::seed::{Seeder, TensorIndex};
+use super::seed::Seeder;
 use super::Runtime;
 use futures_util::{SinkExt, StreamExt};
 use hyverk_pool::catalog::Catalog;
@@ -560,20 +560,20 @@ impl Session {
                 // (direct) the head sends the bytes itself.
                 let llama_cache = self.rt.state_dir.root().join("llama-cache");
                 if !self.direct {
-                    let model_path = tokio::select! {
+                    let files = tokio::select! {
                         _ = cancel.cancelled() => return Ok(None),
-                        r = self.store.ensure(&a.model, |done, total| {
+                        r = self.store.ensure_all(&a.model, |done, total| {
                             report(EngineState::Downloading { done_bytes: done, total_bytes: total })
                         }) => r.map_err(|e| e.to_string())?,
                     };
                     self.store.prune(&a.model.id);
-                    let path = model_path.clone();
-                    let index = tokio::task::spawn_blocking(move || TensorIndex::load_or_build(&path))
+                    // Every part of a split model: the share can be in any.
+                    let rpc_cache = llama_cache.join("rpc");
+                    let seeder = tokio::task::spawn_blocking(move || Seeder::load(&files, rpc_cache))
                         .await
                         .map_err(|e| e.to_string())?;
-                    match index {
-                        Ok(index) => {
-                            let seeder = Seeder { model: model_path, index, cache_dir: llama_cache.join("rpc") };
+                    match seeder {
+                        Ok(seeder) => {
                             *self.seeder.lock().unwrap() = Some((a.generation, Arc::new(seeder)));
                         }
                         Err(e) => warn!(error = %e, "No tensor index; the share comes over the link"),
@@ -624,8 +624,11 @@ impl Session {
                 if let Some(p2p) = &self.p2p {
                     p2p.set_gate(None);
                 }
-                if split_bytes.first().copied().unwrap_or(u64::MAX) > budget {
-                    return Err(format!("head share exceeds local budget {budget} B"));
+                // The head also holds what the model keeps on its CPU
+                // outside the layer split (Qwen3.8's n-gram table).
+                let head_share = split_bytes.first().copied().unwrap_or(u64::MAX).saturating_add(a.model.head_bytes);
+                if head_share > budget {
+                    return Err(format!("head share {head_share} B exceeds local budget {budget} B"));
                 }
                 let model_path = tokio::select! {
                     _ = cancel.cancelled() => return Ok(None),
