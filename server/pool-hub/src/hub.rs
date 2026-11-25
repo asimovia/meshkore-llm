@@ -257,6 +257,9 @@ struct Generation {
     idle_since: Option<Instant>,
     /// Said once per generation: a worker's RPC goes through the hub.
     hub_path_logged: bool,
+    /// Chosen to be replaced (bigger model, repack) while it still holds
+    /// requests: it takes no new ones and is released when they end.
+    draining: bool,
 }
 
 #[derive(Default)]
@@ -800,7 +803,7 @@ impl PoolHub {
         let g = inner
             .clusters
             .iter()
-            .filter(|g| g.serving && inner.nodes.contains_key(g.plan.head()))
+            .filter(|g| g.serving && !g.draining && inner.nodes.contains_key(g.plan.head()))
             .min_by(|a, b| a.load().partial_cmp(&b.load()).unwrap_or(std::cmp::Ordering::Equal))
             .ok_or(RouteError::NotServing)?;
         Ok(Route {
@@ -1224,9 +1227,14 @@ impl PoolHub {
 
         let upgrade_allowed = now.duration_since(inner.pool_changed_at) >= self.cfg.upgrade_after;
         // Trusted and other nodes are planned apart, so a copy is never
-        // mixed (SEC-1). With no trust list there is one group.
+        // mixed (SEC-1). With no trust list there is one group. Each group
+        // also rolls its own changes out (ESC-3): the rolling step only
+        // delays or drops what placement decided for that group, so it
+        // cannot mix them either, and a copy of strangers that never forms
+        // does not hold back a change among trusted nodes.
         let trusted = |id: &str| self.is_trusted(id);
         let mut decision = placement::ClusterDecision::default();
+        let mut drain: Vec<usize> = Vec::new();
         for group in [true, false] {
             let cands: Vec<Candidate> = candidates.iter().filter(|c| trusted(&c.node_id) == group).cloned().collect();
             let idx: Vec<usize> = (0..inner.clusters.len())
@@ -1234,11 +1242,17 @@ impl PoolHub {
                 .collect();
             let plans: Vec<&Plan> = idx.iter().map(|&i| &inner.clusters[i].plan).collect();
             let d = placement::decide_clusters(&self.catalog, &cands, &plans, upgrade_allowed, &self.cfg.policy);
-            decision.keep.extend(d.keep.into_iter().map(|k| idx[k]));
+            let d = placement::ClusterDecision { keep: d.keep.into_iter().map(|k| idx[k]).collect(), start: d.start };
+            let (d, draining) = roll_out(inner, &idx, d, &cands);
+            decision.keep.extend(d.keep);
             decision.start.extend(d.start);
+            drain.extend(draining);
             if self.cfg.trusted.is_none() {
                 break;
             }
+        }
+        for (i, g) in inner.clusters.iter_mut().enumerate() {
+            g.draining = drain.contains(&i);
         }
 
         if decision.keep.len() < inner.clusters.len() || !decision.start.is_empty() {
@@ -1302,6 +1316,7 @@ impl PoolHub {
             activity: 0,
             idle_since: None,
             hub_path_logged: false,
+            draining: false,
         });
     }
 }
@@ -1427,6 +1442,7 @@ fn engine_label(s: &EngineState) -> &'static str {
 /// without new work; requests already accepted wait for it or its reform.
 fn routable(g: &Generation, nodes: &HashMap<String, NodeEntry>) -> bool {
     g.serving
+        && !g.draining
         && g.plan.members.iter().all(|m| nodes.get(&m.node_id).is_some_and(|n| n.away_since.is_none()))
 }
 
@@ -1438,6 +1454,109 @@ fn release(inner: &mut Inner, g: Generation) {
         }
     }
     info!(generation = g.id, model = %g.model.id, "Generation released");
+}
+
+/// Turn "replace these clusters" into one step of a rolling change (audit
+/// ESC-3). Placement decides the layout it wants; taken literally, an
+/// upgrade or a repack released every serving cluster in the same instant,
+/// requests in flight included. A cluster that can no longer run (a member
+/// left or lends less) is still released at once. For the ones replaced by
+/// choice, this step:
+///
+/// - does nothing while another cluster is forming: one change at a time;
+/// - releases as few serving clusters as it takes to start one new copy,
+///   idle ones first;
+/// - never cuts a request: a chosen cluster that still holds some stops
+///   taking new ones when another cluster can serve them, and goes when
+///   they end. If it is the only one serving, it keeps serving and the
+///   change waits for a quiet moment.
+///
+/// `scope` is the group of clusters this decision is about (trusted nodes
+/// or the others, SEC-1): nothing outside it is looked at or touched.
+///
+/// Returns the decision for this step and the clusters to drain.
+fn roll_out(
+    inner: &Inner,
+    scope: &[usize],
+    mut decision: placement::ClusterDecision,
+    candidates: &[Candidate],
+) -> (placement::ClusterDecision, Vec<usize>) {
+    use std::collections::HashSet;
+    // A new plan on the same machines for the same model is the cluster
+    // that already runs: keep it instead of reloading it.
+    for &i in scope {
+        let g = &inner.clusters[i];
+        if g.serving && !decision.keep.contains(&i) {
+            let same = |p: &Plan| {
+                p.model_id == g.plan.model_id
+                    && p.members.len() == g.plan.members.len()
+                    && p.members.iter().all(|m| g.plan.contains(&m.node_id))
+            };
+            if let Some(at) = decision.start.iter().position(same) {
+                decision.start.remove(at);
+                decision.keep.push(i);
+            }
+        }
+    }
+    decision.keep.sort_unstable();
+    let kept: HashSet<usize> = decision.keep.iter().copied().collect();
+    // Serving clusters the decision drops although they could go on.
+    let mut by_choice: Vec<usize> = scope
+        .iter()
+        .copied()
+        .filter(|i| !kept.contains(i) && inner.clusters[*i].serving)
+        .filter(|&i| placement::still_feasible(&inner.clusters[i].plan, candidates))
+        .collect();
+    if by_choice.is_empty() {
+        return (decision, Vec::new());
+    }
+    let busy = |i: usize| {
+        let g = &inner.clusters[i];
+        inner.front_active.get(&g.id).copied().unwrap_or(0) > 0 || g.stats.as_ref().is_some_and(|s| s.requests_active > 0)
+    };
+    by_choice.sort_by_key(|&i| (busy(i), i));
+    let nodes_of = |set: &[usize]| -> HashSet<&str> {
+        set.iter().flat_map(|&i| inner.clusters[i].plan.members.iter().map(|m| m.node_id.as_str())).collect()
+    };
+    let held_by_kept = nodes_of(&decision.keep);
+    let free_of = |blocked: &HashSet<&str>, plan: &Plan| plan.members.iter().all(|m| !blocked.contains(m.node_id.as_str()));
+
+    let forming = decision.keep.iter().any(|&i| !inner.clusters[i].serving);
+    // The fewest clusters whose release lets one new copy start. When no
+    // subset does (nothing is planned to replace them), the decision stands.
+    let mut victims: Vec<usize> = Vec::new();
+    if !forming {
+        victims = by_choice.clone();
+        for k in 1..by_choice.len() {
+            let mut blocked = held_by_kept.clone();
+            blocked.extend(nodes_of(&by_choice[k..]));
+            let freed = nodes_of(&by_choice[..k]);
+            let enables = decision
+                .start
+                .iter()
+                .any(|p| free_of(&blocked, p) && p.members.iter().any(|m| freed.contains(m.node_id.as_str())));
+            if enables {
+                victims.truncate(k);
+                break;
+            }
+        }
+    }
+    let mut drain = Vec::new();
+    if victims.iter().any(|&i| busy(i)) {
+        // Someone else must be able to take new requests while these empty.
+        let others_serve = scope.iter().any(|i| !victims.contains(i) && routable(&inner.clusters[*i], &inner.nodes));
+        if others_serve {
+            drain = victims.clone();
+        }
+        victims.clear();
+    }
+
+    let mut keep = decision.keep.clone();
+    keep.extend(by_choice.iter().filter(|i| !victims.contains(i)));
+    keep.sort_unstable();
+    let blocked = nodes_of(&keep);
+    let start = decision.start.into_iter().filter(|p| free_of(&blocked, p)).collect();
+    (placement::ClusterDecision { keep, start }, drain)
 }
 
 /// The head connects to every worker at start-up, so it is only assigned
@@ -2591,5 +2710,174 @@ mod tests {
         assert!(!crate::front::drained(&hub, &queue, Duration::from_millis(150)).await, "one still queued");
         drop(waiter);
         assert!(crate::front::drained(&hub, &queue, Duration::from_secs(2)).await);
+    }
+
+    /// Two copies of "mid" (40 GiB) on 30+30 each, then two 12 GiB machines
+    /// that cannot form a third alone but can close one each: once stable,
+    /// placement wants three copies where two run.
+    fn fragmented(hub: &Arc<PoolHub>) -> (Vec<FakeNode>, Vec<u64>) {
+        let mut nodes = vec![join(hub, "p", 30), join(hub, "q", 30)];
+        serve_all(hub, &mut nodes);
+        nodes.extend([join(hub, "r", 30), join(hub, "s", 30)]);
+        serve_all(hub, &mut nodes);
+        nodes.extend([join(hub, "w", 12), join(hub, "x", 12)]);
+        serve_all(hub, &mut nodes);
+        let running: Vec<u64> = hub.stats().clusters.iter().map(|c| c.generation).collect();
+        assert_eq!(running.len(), 2);
+        (nodes, running)
+    }
+
+    fn rolling() -> PoolConfig {
+        PoolConfig {
+            upgrade_after: Duration::from_millis(40),
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())),
+            ..PoolConfig::default()
+        }
+    }
+
+    /// Audit ESC-3: a repack moves one cluster at a time. Without the
+    /// rolling step both serving clusters were released in the same instant
+    /// and nothing served until the new ones loaded.
+    #[test]
+    fn a_repack_moves_one_cluster_at_a_time() {
+        let hub = hub_with(rolling());
+        let (mut nodes, before) = fragmented(&hub);
+        std::thread::sleep(Duration::from_millis(60));
+        hub.tick(); // the pool is stable: the repack begins
+        let old = |hub: &PoolHub| -> Vec<u64> {
+            hub.stats().clusters.iter().map(|c| c.generation).filter(|g| before.contains(g)).collect()
+        };
+        let stayed = old(&hub);
+        assert_eq!(stayed.len(), 1, "one of the two copies keeps serving through the move");
+        assert!(hub.is_serving());
+        assert!(hub.stats().clusters.len() >= 2, "and a new copy is forming");
+
+        // While a copy forms nothing else moves; step by step it ends at three.
+        hub.tick();
+        assert_eq!(old(&hub), stayed);
+        for _ in 0..4 {
+            serve_all(&hub, &mut nodes);
+            hub.tick();
+            assert!(hub.is_serving(), "never a moment with nothing serving");
+        }
+        let st = hub.stats();
+        assert_eq!(st.clusters.iter().filter(|c| c.state == PoolState::Serving).count(), 3);
+        assert_eq!(old(&hub), stayed, "the copy that stayed was never reloaded");
+    }
+
+    /// Audit ESC-3: an upgrade that needs every machine waits for requests
+    /// in flight instead of cutting them. Negative control: once they end,
+    /// the upgrade happens.
+    #[test]
+    fn an_upgrade_waits_for_requests_in_flight() {
+        let hub = hub(Duration::from_millis(40));
+        let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23)];
+        serve_all(&hub, &mut nodes);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+        let gen = hub.status().generation;
+
+        let slot = hub.reserve_front_slot().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        hub.tick();
+        assert_eq!(hub.status().generation, gen, "a request is running: nothing is released");
+        assert!(hub.is_serving());
+
+        drop(slot);
+        hub.tick();
+        assert_eq!(hub.status().model_id.as_deref(), Some("mid"));
+    }
+
+    /// Audit ESC-3: with another copy to take new requests, the cluster to
+    /// be replaced stops taking them and goes when its last one ends.
+    #[test]
+    fn a_cluster_to_be_replaced_drains_when_another_serves() {
+        let hub = hub_with(rolling());
+        let (_nodes, before) = fragmented(&hub);
+        // Every slot of both copies is taken (two each).
+        let slots: Vec<FrontSlot> = (0..4).map(|_| hub.reserve_front_slot().unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(60));
+        hub.tick();
+        let now: Vec<u64> = hub.stats().clusters.iter().map(|c| c.generation).collect();
+        assert_eq!(now, before, "busy: nothing released");
+
+        // All four requests end. One copy is draining: only the other's two
+        // slots are on offer, although four are free.
+        drop(slots);
+        let a = hub.reserve_front_slot().unwrap();
+        let b = hub.reserve_front_slot().unwrap();
+        assert_eq!(a.generation, b.generation);
+        assert!(hub.reserve_front_slot().is_none(), "the draining copy takes no new request");
+
+        // The drained copy is released at the next look; the other serves on.
+        hub.tick();
+        let st = hub.stats();
+        let left: Vec<u64> = st.clusters.iter().map(|c| c.generation).filter(|g| before.contains(g)).collect();
+        assert_eq!(left, vec![a.generation]);
+        assert!(st.clusters.len() >= 2);
+        assert!(hub.is_serving());
+    }
+
+    /// ESC-3 with SEC-1: the rolling repack stays inside each trust group.
+    /// No step of it puts a stranger in a copy with trusted nodes, and a
+    /// copy of strangers that never comes up does not hold the trusted
+    /// repack back. Negative control: the strangers do form their own copy.
+    #[test]
+    fn a_rolling_repack_never_mixes_trusted_nodes_with_strangers() {
+        let keys: Vec<NodeKey> = (0..6).map(|_| NodeKey::generate()).collect();
+        let trusted: std::collections::HashSet<String> = keys.iter().map(|k| k.node_id()).collect();
+        let hub = hub_with(PoolConfig { trusted: Some(trusted.clone()), ..rolling() });
+        let admit = |key: &NodeKey, name: &str, gib: u64| {
+            let (tx, rx) = unbounded_channel();
+            let mut h = hello(key, "nonce-1", name, gib);
+            h.cached_models = vec!["mid".into()];
+            let session = hub.admit("nonce-1", h, None, tx).unwrap();
+            FakeNode { key: NodeKey::from_secret(&key.secret_bytes()).unwrap(), rx, session }
+        };
+        let mixed = || {
+            let inner = hub.inner.lock().unwrap();
+            inner.clusters.iter().any(|g| {
+                let t = g.plan.members.iter().filter(|m| trusted.contains(&m.node_id)).count();
+                t > 0 && t < g.plan.members.len()
+            })
+        };
+        // The fragmented trusted pool of `fragmented`: two copies on 30+30,
+        // and two 12 GiB machines that can each close a copy.
+        let mut ours = vec![admit(&keys[0], "p", 30), admit(&keys[1], "q", 30)];
+        serve_all(&hub, &mut ours);
+        ours.extend([admit(&keys[2], "r", 30), admit(&keys[3], "s", 30)]);
+        serve_all(&hub, &mut ours);
+        ours.extend([admit(&keys[4], "w", 12), admit(&keys[5], "x", 12)]);
+        serve_all(&hub, &mut ours);
+        // Strangers with an invented budget; their copy forms and never comes up.
+        let (s1, s2) = (NodeKey::generate(), NodeKey::generate());
+        let _strangers = [admit(&s1, "s1", 1000), admit(&s2, "s2", 1000)];
+        let stranger_copy = || {
+            let inner = hub.inner.lock().unwrap();
+            inner.clusters.iter().filter(|g| g.plan.contains(&s1.node_id()) || g.plan.contains(&s2.node_id())).count()
+        };
+        assert!(stranger_copy() >= 1, "the strangers form copies of their own");
+        assert!(!mixed());
+
+        std::thread::sleep(Duration::from_millis(60));
+        for _ in 0..5 {
+            hub.tick();
+            assert!(!mixed(), "no step of the repack mixes the groups");
+            assert!(hub.is_serving(), "a trusted copy serves throughout");
+            serve_all(&hub, &mut ours);
+        }
+        let ours_serving = hub
+            .stats()
+            .clusters
+            .iter()
+            .filter(|c| c.state == PoolState::Serving)
+            .count();
+        assert_eq!(ours_serving, 3, "the trusted repack finished although the strangers' copy still forms");
+        let mut heads = Vec::new();
+        while let Some(slot) = hub.reserve_front_slot() {
+            heads.push(slot.head.clone());
+            std::mem::forget(slot);
+        }
+        assert_eq!(heads.len(), 6, "three trusted copies, two slots each");
+        assert!(heads.iter().all(|h| trusted.contains(h)));
     }
 }

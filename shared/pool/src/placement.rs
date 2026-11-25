@@ -375,7 +375,8 @@ fn pack<'a>(model: &ModelSpec, mut free: VecDeque<&'a Candidate>, max_members: u
     }
 }
 
-fn still_feasible(plan: &Plan, candidates: &[Candidate]) -> bool {
+/// Whether every member of `plan` still lends what its share needs.
+pub fn still_feasible(plan: &Plan, candidates: &[Candidate]) -> bool {
     feasible_in(plan, &candidates.iter().map(|c| (c.node_id.as_str(), c)).collect())
 }
 
