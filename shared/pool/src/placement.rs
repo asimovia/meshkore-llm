@@ -18,13 +18,61 @@
 //!    lend system RAM; layers go there only when the GPUs of the chosen
 //!    machines cannot hold the copy, and never on the head, whose engine
 //!    drives its own GPU only.
+//! 6. Every machine adds or stays out (operator, 2026-11-24; audit ESC-2).
+//!    A node whose measured RPC link would slow any copy it joins stays in
+//!    reserve while copies form without it; it joins only when no copy
+//!    would form otherwise, or when demand needs one more copy. A copy
+//!    that holds one is moved to a layout without it once the pool is
+//!    stable. A node never measured is not slow: it gets its chance.
+//! 7. Demand (POOL35): while requests queue at the front door, the ladder
+//!    prefers the strongest model that gives one more copy than the pool
+//!    runs; when it does not, the strongest model that fits once.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 use crate::catalog::{Catalog, ModelSpec};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// What a head measured of its RPC link to a node, the last time that node
+/// was its worker (POOL21, from `HeadStats.links`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LinkQuality {
+    /// `direct`, `relay` or `hub`.
+    pub path: String,
+    pub rtt_ms: u64,
+    /// Average wait per round trip: network both ways plus the worker's
+    /// compute.
+    pub ms_per_wait: f64,
+}
+
+/// Wait assumed for a link never measured.
+pub const UNKNOWN_WAIT_MS: f64 = 15.0;
+/// The head's own work per generated token, on top of the waits.
+pub const HEAD_TOKEN_MS: f64 = 60.0;
+/// A link is slow when its wait is more than this many times the best
+/// measured link among the candidates...
+pub const SLOW_FACTOR: f64 = 2.0;
+/// ...and above this many milliseconds: a few ms of difference on a LAN
+/// is noise, not a bottleneck.
+pub const SLOW_FLOOR_MS: f64 = 30.0;
+
+/// Front-door demand, as the hub sees it (POOL35).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Demand {
+    /// Requests waiting for a slot.
+    pub queued: usize,
+    /// The queue has stayed non-empty long enough to count; a burst of a
+    /// few seconds does not reshape the pool.
+    pub sustained: bool,
+}
+
+impl Demand {
+    pub fn pressure(&self) -> bool {
+        self.sustained && self.queued > 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Candidate {
     pub node_id: String,
     /// Everything the node lends: accelerator plus system RAM.
@@ -41,6 +89,49 @@ pub struct Candidate {
     /// assignment would go to a dead channel and the copy would sit in
     /// `Forming` until the node is dropped.
     pub away: bool,
+    /// Its link as a worker, when a head has measured it.
+    pub link: Option<LinkQuality>,
+}
+
+impl Candidate {
+    fn measured_wait(&self) -> Option<f64> {
+        self.link.as_ref().map(|l| l.ms_per_wait).filter(|w| *w > 0.0)
+    }
+
+    /// Wait per round trip this node adds to a copy as a worker.
+    pub fn wait_ms(&self) -> f64 {
+        self.measured_wait().unwrap_or(UNKNOWN_WAIT_MS)
+    }
+}
+
+/// Estimated decode speed of `plan`, in tokens per second: the head's own
+/// work plus one round trip to every worker per token. Coarse, but it ranks
+/// layouts the right way: fewer and faster links first.
+pub fn estimated_tps(plan: &Plan, candidates: &[Candidate]) -> f64 {
+    let by_id: HashMap<&str, &Candidate> = candidates.iter().map(|c| (c.node_id.as_str(), c)).collect();
+    let waits: f64 = plan
+        .members
+        .iter()
+        .skip(1)
+        .map(|m| by_id.get(m.node_id.as_str()).map_or(UNKNOWN_WAIT_MS, |c| c.wait_ms()))
+        .sum();
+    1000.0 / (HEAD_TOKEN_MS + waits)
+}
+
+/// Nodes whose measured link would slow any copy they join (ESC-2): a wait
+/// more than [`SLOW_FACTOR`] times the best measured one, and above
+/// [`SLOW_FLOOR_MS`]. With no measurement, nobody is slow.
+pub fn slow_nodes(candidates: &[Candidate]) -> std::collections::HashSet<&str> {
+    let best = candidates.iter().filter_map(Candidate::measured_wait).fold(f64::INFINITY, f64::min);
+    if !best.is_finite() {
+        return Default::default();
+    }
+    let limit = (best * SLOW_FACTOR).max(SLOW_FLOOR_MS);
+    candidates
+        .iter()
+        .filter(|c| c.measured_wait().is_some_and(|w| w > limit))
+        .map(|c| c.node_id.as_str())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,15 +347,37 @@ pub fn decide_clusters(
     upgrade_allowed: bool,
     policy: &Policy,
 ) -> ClusterDecision {
+    decide_clusters_with(catalog, candidates, current, upgrade_allowed, policy, Demand::default())
+}
+
+/// [`decide_clusters`] with link speed (rule 6) and front-door demand
+/// (rule 7) taken into account.
+pub fn decide_clusters_with(
+    catalog: &Catalog,
+    candidates: &[Candidate],
+    current: &[&Plan],
+    upgrade_allowed: bool,
+    policy: &Policy,
+    demand: Demand,
+) -> ClusterDecision {
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+    let slow = slow_nodes(candidates);
+    let fits_once = |m: &&ModelSpec| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some();
 
     let target = match &policy.fixed_model {
         Some(id) => catalog.get(id),
-        None => catalog
-            .ranked()
-            .iter()
-            .find(|m| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some()),
+        None if demand.pressure() => {
+            // One copy more than the pool runs, on the strongest model that
+            // gives it; else the strongest that fits once.
+            let want = current.len() + 1;
+            catalog
+                .ranked()
+                .iter()
+                .find(|m| pack(m, sorted.iter().copied().collect(), policy.max_members, policy.floor()).len() >= want)
+                .or_else(|| catalog.ranked().iter().find(fits_once))
+        }
+        None => catalog.ranked().iter().find(fits_once),
     };
     let Some(target) = target else {
         return ClusterDecision::default();
@@ -291,10 +404,23 @@ pub fn decide_clusters(
     let used: std::collections::HashSet<&str> =
         keep.iter().flat_map(|&i| current[i].members.iter().map(|m| m.node_id.as_str())).collect();
     let free: Vec<&Candidate> = sorted.iter().copied().filter(|c| !used.contains(c.node_id.as_str())).collect();
-    let start = pack(target, free.into(), policy.max_members, policy.floor());
+    // Copies on fast nodes first; slow ones only when nothing would serve
+    // otherwise, or when the queue needs the capacity.
+    let pack_preferring_fast = |pool: &[&Candidate], serving: bool| -> Vec<Plan> {
+        let fast: Vec<&Candidate> = pool.iter().copied().filter(|c| !slow.contains(c.node_id.as_str())).collect();
+        let mut plans = pack(target, fast.into(), policy.max_members, policy.floor());
+        if (!serving && plans.is_empty()) || demand.pressure() {
+            let taken: std::collections::HashSet<&str> =
+                plans.iter().flat_map(|p| p.members.iter().map(|m| m.node_id.as_str())).collect();
+            let rest: Vec<&Candidate> = pool.iter().copied().filter(|c| !taken.contains(c.node_id.as_str())).collect();
+            plans.extend(pack(target, rest.into(), policy.max_members, policy.floor()));
+        }
+        plans
+    };
+    let start = pack_preferring_fast(&free, !keep.is_empty());
 
     if upgrade_allowed {
-        let fresh = pack(target, sorted.iter().copied().collect(), policy.max_members, policy.floor());
+        let fresh = pack_preferring_fast(&sorted, false);
         let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
         if fresh.len() > serving_target + start.len() {
             return ClusterDecision { keep: vec![], start: fresh };
@@ -310,6 +436,19 @@ pub fn decide_clusters(
             && keep.iter().all(|&i| current[i].model_id == target.id)
             && now_ram > 0
             && ram_of(&mut fresh.iter()) == 0
+        {
+            return ClusterDecision { keep: vec![], start: fresh };
+        }
+        // Same number of copies, but a copy carries a node whose link slows
+        // it and a fresh layout leaves every slow node out (rule 6).
+        let slow_in = |plans: &mut dyn Iterator<Item = &Plan>| {
+            plans.flat_map(|p| p.members.iter()).any(|m| slow.contains(m.node_id.as_str()))
+        };
+        if !fresh.is_empty()
+            && fresh.len() == keep.len() + start.len()
+            && keep.iter().all(|&i| current[i].model_id == target.id)
+            && slow_in(&mut keep.iter().map(|&i| current[i]).chain(start.iter()))
+            && !slow_in(&mut fresh.iter())
         {
             return ClusterDecision { keep: vec![], start: fresh };
         }
@@ -420,6 +559,91 @@ mod tests {
                 urls: vec![],
             }],
         }
+    }
+
+    fn linked(id: &str, gib: u64, ms: f64) -> Candidate {
+        Candidate { link: Some(LinkQuality { path: "relay".into(), rtt_ms: ms as u64, ms_per_wait: ms }), ..node(id, gib) }
+    }
+
+    /// ESC-2: a node whose measured link is far slower than the others is
+    /// kept out of a new copy while one forms without it. Negative
+    /// controls: with nothing else to form a copy it joins (the pool never
+    /// stands by for speed), and a node never measured is not slow.
+    #[test]
+    fn a_slow_link_stays_out_while_a_copy_forms_without_it() {
+        let policy = fixed("mid").with_min_members(2);
+        let cands = [linked("a", 25, 8.0), linked("slow", 25, 200.0), linked("b", 25, 10.0)];
+        assert_eq!(slow_nodes(&cands).into_iter().collect::<Vec<_>>(), vec!["slow"]);
+        let d = decide_clusters(&catalog(), &cands, &[], false, &policy);
+        assert_eq!(d.start.len(), 1);
+        assert!(!d.start[0].contains("slow"), "{:?}", d.start);
+        let p = &d.start[0];
+        let with_slow = Plan { model_id: "mid".into(), members: vec![p.members[0].clone(), Member { node_id: "slow".into(), ..p.members[1].clone() }] };
+        assert!(estimated_tps(p, &cands) > estimated_tps(&with_slow, &cands));
+
+        let only = [linked("a", 25, 8.0), linked("slow", 25, 200.0)];
+        let d = decide_clusters(&catalog(), &only, &[], false, &policy);
+        assert_eq!(d.start.len(), 1, "no other way to serve: it joins");
+        assert!(d.start[0].contains("slow"));
+
+        let unknown = [linked("a", 25, 8.0), node("new", 25)];
+        assert!(slow_nodes(&unknown).is_empty());
+        // A LAN where every link is a few ms: nobody is slow.
+        assert!(slow_nodes(&[linked("a", 25, 2.0), linked("b", 25, 9.0)]).is_empty());
+    }
+
+    /// ESC-2: a serving copy that holds a slow node moves to a layout
+    /// without it once the pool is stable. Negative controls: not before,
+    /// and not when every layout needs it.
+    #[test]
+    fn a_stable_pool_moves_a_copy_off_a_slow_link() {
+        let policy = fixed("mid").with_min_members(2);
+        let cur = Plan {
+            model_id: "mid".into(),
+            members: vec![
+                Member { node_id: "a".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+                Member { node_id: "slow".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+            ],
+        };
+        let cands = [linked("a", 25, 8.0), linked("slow", 25, 200.0), node("b", 25)];
+        assert_eq!(decide_clusters(&catalog(), &cands, &[&cur], false, &policy).keep, vec![0]);
+        let d = decide_clusters(&catalog(), &cands, &[&cur], true, &policy);
+        assert!(d.keep.is_empty());
+        assert!(d.start.len() == 1 && !d.start[0].contains("slow"), "{d:?}");
+        let needed = [linked("a", 25, 8.0), linked("slow", 25, 200.0)];
+        assert_eq!(decide_clusters(&catalog(), &needed, &[&cur], true, &policy).keep, vec![0]);
+    }
+
+    /// POOL35: with a sustained queue the ladder takes the strongest model
+    /// that gives one more copy; idle, the strongest that fits once. Slow
+    /// nodes add a copy under pressure. Negative controls: a short burst
+    /// (not sustained) changes nothing, and the floor of two machines holds.
+    #[test]
+    fn demand_chooses_more_copies_over_a_bigger_model() {
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
+        // 4 x 25 GiB: "big" (100) fits once on all four; "mid" (40) twice.
+        let cands = [node("a", 25), node("b", 25), node("c", 25), node("d", 25)];
+        let idle = decide_clusters_with(&catalog(), &cands, &[], true, &policy, Demand::default());
+        assert_eq!(idle.start.len(), 1);
+        assert_eq!(idle.start[0].model_id, "big");
+        let busy = Demand { queued: 5, sustained: true };
+        let current = &idle.start[0];
+        let d = decide_clusters_with(&catalog(), &cands, &[current], true, &policy, busy);
+        let copies: Vec<&str> = d.start.iter().map(|p| p.model_id.as_str()).collect();
+        assert_eq!(copies, vec!["mid", "mid"], "{d:?}");
+        assert!(d.start.iter().all(|p| p.members.len() >= 2), "never fewer than two machines");
+        let burst = Demand { queued: 5, sustained: false };
+        let d = decide_clusters_with(&catalog(), &cands, &[current], true, &policy, burst);
+        assert_eq!(d.keep, vec![0]);
+        assert!(d.start.is_empty());
+
+        // A slow pair forms a second copy only under pressure.
+        let fixed2 = fixed("mid").with_min_members(2);
+        let mixed = [linked("a", 25, 8.0), linked("b", 25, 9.0), linked("s1", 25, 200.0), linked("s2", 25, 220.0)];
+        let quiet = decide_clusters_with(&catalog(), &mixed, &[], false, &fixed2, Demand::default());
+        assert_eq!(quiet.start.len(), 1);
+        let loud = decide_clusters_with(&catalog(), &mixed, &[], false, &fixed2, busy);
+        assert_eq!(loud.start.len(), 2);
     }
 
     /// INT-6: a node whose session dropped keeps its cluster through the

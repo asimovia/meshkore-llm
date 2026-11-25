@@ -49,6 +49,7 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {
+                    h.set_demand(front::QUEUE.len());
                     h.tick();
                     r.sweep();
                     front::KEYS.refresh();

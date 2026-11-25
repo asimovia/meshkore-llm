@@ -152,7 +152,8 @@ impl PoolConfig {
                 var("HYVERK_POOL_MAX_MEMBERS").unwrap_or(base.policy.max_members),
                 std::env::var("HYVERK_POOL_MODEL").ok().filter(|m| !m.is_empty()),
             )
-            .with_min_members(var("HYVERK_POOL_MIN_MEMBERS").unwrap_or(2)),
+            // Never below two: the operator's rule, not a tunable.
+            .with_min_members(var::<usize>("HYVERK_POOL_MIN_MEMBERS").unwrap_or(2).max(2)),
             max_nodes: var("HYVERK_POOL_MAX_NODES").unwrap_or(base.max_nodes),
             max_nodes_per_ip: var("HYVERK_POOL_MAX_NODES_PER_IP").unwrap_or(base.max_nodes_per_ip),
             max_api_links_per_node: var("HYVERK_POOL_MAX_API_LINKS").unwrap_or(base.max_api_links_per_node),
@@ -218,6 +219,14 @@ pub struct PoolHub {
     pub replans: AtomicU64,
     draining: std::sync::atomic::AtomicBool,
 }
+
+/// How long a link measurement counts for placement. A node kept out for
+/// a slow link gets its chance again after this (and is measured again).
+const LINK_MEMORY: Duration = Duration::from_secs(30 * 60);
+/// Round trips a head must have made on a link before it counts.
+const LINK_MIN_WAITS: u64 = 50;
+/// How long the front-door queue must stay non-empty to reshape the pool.
+pub const DEMAND_SUSTAIN: Duration = Duration::from_secs(60);
 
 /// 2026-01-01T00:00:00Z.
 const GENERATION_EPOCH: u64 = 1_767_225_600;
@@ -340,6 +349,12 @@ struct Inner {
     first_generation: u64,
     /// Clusters from an earlier hub whose members are reporting back.
     adopting: HashMap<u64, Adoption>,
+    /// Each node's RPC link as its last head measured it (ESC-2).
+    links: HashMap<String, (Instant, placement::LinkQuality)>,
+    /// Requests waiting at the front door, and since when it has not been
+    /// empty (POOL35).
+    queued: usize,
+    queued_since: Option<Instant>,
 }
 
 /// A live cluster from before a restart, as its members report it.
@@ -560,6 +575,9 @@ impl PoolHub {
                 next_generation: first_generation(unix_now()),
                 first_generation: first_generation(unix_now()),
                 adopting: HashMap::new(),
+                links: HashMap::new(),
+                queued: 0,
+                queued_since: None,
                 next_session: 1,
                 clusters: Vec::new(),
                 pool_changed_at: now,
@@ -784,7 +802,7 @@ impl PoolHub {
                 self.reconcile(&mut inner, now);
             }
             ToCoordinator::Stats(s) => {
-                let Inner { clusters, traffic, .. } = &mut *inner;
+                let Inner { clusters, traffic, links, .. } = &mut *inner;
                 let Some(g) = clusters.iter_mut().find(|g| g.id == s.generation) else { return };
                 if node_id != g.plan.head() {
                     return;
@@ -800,6 +818,14 @@ impl PoolHub {
                         g.hub_path_logged = true;
                         warn!(generation = g.id, worker = %short(&l.node_id), "RPC to this worker goes through the hub relay: two extra internet trips per token until the cluster reforms");
                     }
+                }
+                for l in s.links.iter().filter(|l| l.waits >= LINK_MIN_WAITS) {
+                    let q = placement::LinkQuality {
+                        path: l.path.clone(),
+                        rtt_ms: l.rtt_ms,
+                        ms_per_wait: l.wait_ms as f64 / l.waits as f64,
+                    };
+                    links.insert(l.node_id.clone(), (now, q));
                 }
                 let activity = head_activity(&s);
                 let working = s.requests_active > 0 && !s.links.is_empty();
@@ -826,6 +852,19 @@ impl PoolHub {
         }
     }
 
+    /// What the front door holds in its queue now (POOL35). The hub's tick
+    /// loop calls this before [`PoolHub::tick`].
+    pub fn set_demand(&self, queued: usize) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        inner.queued = queued;
+        if queued == 0 {
+            inner.queued_since = None;
+        } else if inner.queued_since.is_none() {
+            inner.queued_since = Some(now);
+        }
+    }
+
     /// Periodic housekeeping: cooldown expiry, stalled generations, upgrades.
     pub fn tick(&self) {
         let now = Instant::now();
@@ -847,6 +886,7 @@ impl PoolHub {
             warn!(generation, "Not every member of a live cluster came back; reforming it");
             abandon_adoption(&mut inner, generation);
         }
+        inner.links.retain(|_, (at, _)| now.duration_since(*at) < LINK_MEMORY);
         let before = inner.benched_until.len();
         inner.benched_until.retain(|_, until| *until > now);
         if inner.benched_until.len() != before {
@@ -1384,6 +1424,7 @@ impl PoolHub {
                 accel_bytes: n.budget_bytes,
                 cached_models: n.hello.cached_models.clone(),
                 away: false,
+                link: None,
             })
             .collect()
     }
@@ -1409,6 +1450,11 @@ impl PoolHub {
                 accel_bytes: n.budget_bytes,
                 cached_models: n.hello.cached_models.clone(),
                 away: n.away_since.is_some(),
+                link: inner
+                    .links
+                    .get(&n.hello.node_id)
+                    .filter(|(at, _)| now.duration_since(*at) < LINK_MEMORY)
+                    .map(|(_, q)| q.clone()),
             })
             .collect();
 
@@ -1418,6 +1464,10 @@ impl PoolHub {
             inner.pool_changed_at = now;
         }
         let upgrade_allowed = now.duration_since(inner.pool_changed_at) >= self.cfg.upgrade_after;
+        let demand = placement::Demand {
+            queued: inner.queued,
+            sustained: inner.queued_since.is_some_and(|t| now.duration_since(t) >= DEMAND_SUSTAIN),
+        };
         // Trusted and other nodes are planned apart, so a copy is never
         // mixed (SEC-1). With no trust list there is one group. Each group
         // also rolls its own changes out (ESC-3): the rolling step only
@@ -1433,7 +1483,7 @@ impl PoolHub {
                 .filter(|&i| inner.clusters[i].plan.members.iter().all(|m| trusted(&m.node_id)) == group)
                 .collect();
             let plans: Vec<&Plan> = idx.iter().map(|&i| &inner.clusters[i].plan).collect();
-            let d = placement::decide_clusters(&self.catalog, &cands, &plans, upgrade_allowed, &self.cfg.policy);
+            let d = placement::decide_clusters_with(&self.catalog, &cands, &plans, upgrade_allowed, &self.cfg.policy, demand);
             let d = placement::ClusterDecision { keep: d.keep.into_iter().map(|k| idx[k]).collect(), start: d.start };
             let (d, draining) = roll_out(inner, &idx, d, &cands);
             decision.keep.extend(d.keep);
@@ -2534,6 +2584,61 @@ mod tests {
                 assert!(bring_up(&hub, &mut nodes).is_some(), "the other two serve again");
             }
         }
+    }
+
+    /// ESC-2 end to end: the hub keeps the link its head measured for each
+    /// worker, and a stable pool moves the copy off a worker that is far
+    /// slower than the reserve. Negative control: a fast worker stays.
+    #[test]
+    fn a_worker_on_a_slow_link_is_swapped_for_the_reserve() {
+        for (worker_ms, swapped) in [(200u64, true), (9, false)] {
+            let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, ..pair_cfg() });
+            let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+            let gen = bring_up(&hub, &mut nodes).expect("serving");
+            let (head, worker) = {
+                let inner = hub.inner.lock().unwrap();
+                let p = &inner.clusters[0].plan;
+                (p.members[0].node_id.clone(), p.members[1].node_id.clone())
+            };
+            let reserve = nodes.iter().map(|n| n.id()).find(|id| *id != head && *id != worker).unwrap();
+            // The reserve was a worker once, on a fast link.
+            hub.inner.lock().unwrap().links.insert(
+                reserve.clone(),
+                (Instant::now(), placement::LinkQuality { path: "direct".into(), rtt_ms: 5, ms_per_wait: 8.0 }),
+            );
+            let stats = HeadStats {
+                generation: gen,
+                requests_total: 10,
+                predicted_tokens_total: 100,
+                links: vec![hyverk_pool::protocol::LinkStats {
+                    node_id: worker.clone(),
+                    path: "relay".into(),
+                    rtt_ms: worker_ms,
+                    waits: 100,
+                    wait_ms: 100 * worker_ms,
+                }],
+                ..HeadStats::default()
+            };
+            hub.on_message(&head, ToCoordinator::Stats(stats));
+            hub.tick();
+            let members: Vec<String> = hub.inner.lock().unwrap().clusters.iter().flat_map(|g| g.plan.members.iter().map(|m| m.node_id.clone())).collect();
+            assert_eq!(!members.contains(&worker), swapped, "{worker_ms} ms: {members:?}");
+        }
+    }
+
+    /// POOL35: a queue that stays full for the sustain window counts as
+    /// demand; one that empties resets it.
+    #[test]
+    fn demand_needs_a_sustained_queue() {
+        let hub = hub_with(pair_cfg());
+        hub.set_demand(3);
+        let sustained = |hub: &PoolHub| hub.inner.lock().unwrap().queued_since.is_some_and(|t| t.elapsed() >= DEMAND_SUSTAIN);
+        assert!(!sustained(&hub));
+        hub.inner.lock().unwrap().queued_since = Some(Instant::now() - DEMAND_SUSTAIN);
+        hub.set_demand(4);
+        assert!(sustained(&hub), "still queued: the clock keeps running");
+        hub.set_demand(0);
+        assert!(!sustained(&hub));
     }
 
     /// POOL30, the operator's churn rules with three machines (two hold a
