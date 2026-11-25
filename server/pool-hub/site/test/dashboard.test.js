@@ -7,7 +7,7 @@ const assert = require("node:assert");
 const {
   mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending,
   publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
-  heroSentence, quantNote, qualityFor, contribution, windowDelta,
+  heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta,
 } = require("../app.js");
 
 const frame = (uptime, nodes, extra = {}) =>
@@ -272,4 +272,12 @@ test("quantization notes, published quality, contribution, deltas", () => {
     { id: "b", lending: true, budget_bytes: 8 * g, online_secs: 3600 },
   ];
   assert.deepStrictEqual(sortNodes(nodes, "contrib", -1, []).map((n) => n.id), ["b", "a"], "a leaderboard by contribution");
+});
+
+test("the hero's key words are the model and the speed, nothing else", () => {
+  const s = { traffic: {}, clusters: [{ state: "serving", machines: 2, model_name: "Qwen3.6 35B-A3B (Q6_K)", single_stream_tps: 3.8 }] };
+  const kws = heroParts(s).filter((p) => p.kw).map((p) => p.text);
+  assert.deepStrictEqual(kws, ["Qwen3.6 35B-A3B", "3.8 tok/s"]);
+  // Negative control: with nothing to say about a model or a speed, no key word.
+  assert.deepStrictEqual(heroParts({ clusters: [], nodes_total: 0 }).filter((p) => p.kw), []);
 });
