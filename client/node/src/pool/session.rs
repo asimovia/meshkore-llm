@@ -89,6 +89,9 @@ pub struct Session {
     pub p2p: Option<Arc<super::p2p::P2p>>,
     /// What outlives one hub session (POOL27).
     pub keep: std::sync::Mutex<Keep>,
+    /// The latest head address for a worker generation, when the hub moved
+    /// it after the assignment started (the head restarted).
+    pub head_peer: std::sync::Mutex<Option<(u64, Option<String>)>>,
 }
 
 /// An engine kept through a dropped hub session, and the event channel its
@@ -150,6 +153,23 @@ struct Up {
 }
 
 impl Session {
+    /// A worker's head came back at a new address: admit it from now on.
+    fn update_worker_gate(&self, a: &Assignment) {
+        let Role::Worker { head_peer, .. } = &a.role else { return };
+        *self.head_peer.lock().unwrap() = Some((a.generation, head_peer.clone()));
+        if let Some(p2p) = &self.p2p {
+            if p2p.gate_generation() == Some(a.generation) {
+                self.set_worker_gate(p2p, a.generation, head_peer.as_deref());
+            }
+        }
+    }
+
+    fn set_worker_gate(&self, p2p: &super::p2p::P2p, generation: u64, head_peer: Option<&str>) {
+        let head = head_peer.and_then(super::p2p::parse_addr).map(|a| a.id);
+        let seeder = self.seeder.lock().unwrap().as_ref().filter(|(g, _)| *g == generation).map(|(_, s)| s.clone());
+        p2p.set_gate(head.map(|head| super::p2p::WorkerGate { generation, head, rpc_port: self.rpc_port, seeder }));
+    }
+
     pub async fn run(self, shutdown: CancellationToken) {
         let me = Arc::new(self);
         let mut backoff = Duration::from_secs(1);
@@ -342,6 +362,22 @@ impl Session {
                             if running.as_ref().is_some_and(|r| r.assignment == a) {
                                 let state = self.rt.view.read().unwrap().state.clone();
                                 info!(generation = a.generation, "Assignment kept through the reconnect");
+                                if let Some(state) = state {
+                                    let _ = ev_tx.send(Outbound::Engine(a.generation, state));
+                                }
+                                continue;
+                            }
+                            // The same worker share whose head came back with
+                            // a new direct-link address (it restarted for an
+                            // update): keep the engine, and a download in
+                            // progress, and only let the new address in. It
+                            // used to restart, cancel 78 GiB of download and
+                            // report Stopped (2026-11-25, Qwen3.8).
+                            if let Some(r) = running.as_mut().filter(|r| same_but_head_peer(&r.assignment, &a)) {
+                                info!(generation = a.generation, "Head moved; worker share kept");
+                                r.assignment = a.clone();
+                                self.update_worker_gate(&a);
+                                let state = self.rt.view.read().unwrap().state.clone();
                                 if let Some(state) = state {
                                     let _ = ev_tx.send(Outbound::Engine(a.generation, state));
                                 }
@@ -618,14 +654,11 @@ impl Session {
                 .map_err(|e| e.to_string())?;
                 // Direct links from this generation's head only.
                 if let Some(p2p) = &self.p2p {
-                    let head = head_peer.as_deref().and_then(super::p2p::parse_addr).map(|a| a.id);
-                    let seeder = self.seeder.lock().unwrap().as_ref().filter(|(g, _)| *g == a.generation).map(|(_, s)| s.clone());
-                    p2p.set_gate(head.map(|head| super::p2p::WorkerGate {
-                        generation: a.generation,
-                        head,
-                        rpc_port: self.rpc_port,
-                        seeder,
-                    }));
+                    // The hub may have moved the head while this share
+                    // downloaded: use its latest address.
+                    let moved = self.head_peer.lock().unwrap().clone().filter(|(g, _)| *g == a.generation).map(|(_, p)| p);
+                    let head_peer = moved.unwrap_or_else(|| head_peer.clone());
+                    self.set_worker_gate(p2p, a.generation, head_peer.as_deref());
                 }
                 let addr = format!("{}:{}", url_host(&bind), self.rpc_port);
                 tokio::select! {
@@ -730,6 +763,17 @@ impl Session {
                 }
             }
         }
+    }
+}
+
+/// `b` is `a` with only the worker's head address changed.
+fn same_but_head_peer(a: &Assignment, b: &Assignment) -> bool {
+    match (&a.role, &b.role) {
+        (
+            Role::Worker { mem_limit_bytes: m1, ram_bytes: r1, head_peer: p1 },
+            Role::Worker { mem_limit_bytes: m2, ram_bytes: r2, head_peer: p2 },
+        ) => a.generation == b.generation && a.model == b.model && m1 == m2 && r1 == r2 && p1 != p2,
+        _ => false,
     }
 }
 
@@ -893,5 +937,22 @@ mod tests {
         assert!(check_worker_share(19 * GIB, 12 * GIB, gpu, ram).is_err());
         assert!(check_worker_share(8 * GIB, 1 * GIB, gpu, 0).is_err());
         assert!(check_worker_share(1 * GIB, 2 * GIB, gpu, ram).is_err());
+    }
+
+    /// A head that restarted comes back at a new address: the worker keeps
+    /// its share (and its download). Negative controls: another share,
+    /// another generation, or the same address are not this case.
+    #[test]
+    fn a_moved_head_keeps_the_worker_share() {
+        let m = hyverk_pool::catalog::Catalog::builtin().ranked()[0].clone();
+        let w = |g: u64, mem: u64, peer: &str| Assignment {
+            generation: g,
+            model: m.clone(),
+            role: Role::Worker { mem_limit_bytes: mem, ram_bytes: 0, head_peer: Some(peer.into()) },
+        };
+        assert!(same_but_head_peer(&w(1, 5, "a"), &w(1, 5, "b")));
+        assert!(!same_but_head_peer(&w(1, 5, "a"), &w(1, 6, "b")));
+        assert!(!same_but_head_peer(&w(1, 5, "a"), &w(2, 5, "b")));
+        assert!(!same_but_head_peer(&w(1, 5, "a"), &w(1, 5, "a")));
     }
 }

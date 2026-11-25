@@ -950,7 +950,22 @@ impl PoolHub {
                     return;
                 }
                 g.last_progress = now;
-                let failed = matches!(state, EngineState::Failed { .. } | EngineState::Stopped);
+                // Stopped is the node cancelling its own assignment (a new
+                // one replaced it, or it is shutting down), not a fault of
+                // the machine: it is not benched. A member of a live copy
+                // that stopped although the hub did not release it gets its
+                // assignment again, and a download resumes where it was
+                // (2026-11-25: a five-minute bench of a worker 30 GiB into
+                // Qwen3.8 left the public service idle).
+                if state == EngineState::Stopped {
+                    g.states.remove(node_id);
+                    if inner.nodes.get(node_id).is_some_and(|n| n.away_since.is_none()) {
+                        info!(node = %short(node_id), generation, "Member stopped its engine; handing its role back");
+                        resend_assignment(&mut inner, node_id);
+                    }
+                    return;
+                }
+                let failed = matches!(state, EngineState::Failed { .. });
                 let progress_only = matches!(state, EngineState::Downloading { .. } | EngineState::Starting);
                 // A network that refuses our model source will refuse it again
                 // in five minutes, and on managed networks each refusal can
@@ -4540,6 +4555,51 @@ mod tests {
         hub.inner.lock().unwrap().leases.clear();
         hub.begin_drain();
         assert_eq!(ask(&mut spare), Some(false), "a stopping hub lets no one go");
+    }
+
+    /// A worker that reports Stopped (it cancelled its own assignment) is
+    /// not benched: it gets its role back and the copy keeps forming.
+    /// Negative control: Failed still benches.
+    #[test]
+    fn a_stopped_member_gets_its_role_back_and_is_not_benched() {
+        for (state, benched) in [(EngineState::Stopped, false), (EngineState::Failed { detail: "x".into() }, true)] {
+            let hub = hub_with(pair_cfg());
+            let mut x = join(&hub, "x", 23);
+            let mut y = join(&hub, "y", 23);
+            let gen = hub.status().generation.unwrap();
+            let (mut worker, _head) = if in_gen(&x.drain(), gen).is_some() { (x, y) } else { y.drain(); (y, x) };
+            hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Downloading { done_bytes: 1, total_bytes: 9 } });
+            worker.drain();
+            hub.on_message(&worker.id(), ToCoordinator::Engine { generation: gen, state: state.clone() });
+            let is_benched = hub.inner.lock().unwrap().benched_until.contains_key(&worker.id());
+            assert_eq!(is_benched, benched, "{state:?}");
+            if !benched {
+                assert_eq!(hub.status().generation, Some(gen), "the copy keeps forming");
+                assert!(in_gen(&worker.drain(), gen).is_some(), "the worker gets its role back");
+            }
+        }
+    }
+
+    /// An idle pool forms its first copy at once, whatever the stability
+    /// clock says: there is nothing to protect. Negative control: a serving
+    /// copy of another model is only replaced once the pool is stable.
+    #[test]
+    fn an_idle_pool_forms_at_once_after_a_change() {
+        let hub = hub_with(pair_cfg()); // upgrade_after one hour, model "mid"
+        let mut a = join(&hub, "a", 23);
+        assert!(!hub.has_clusters(), "one machine is below the floor");
+        hub.inner.lock().unwrap().pool_changed_at = Instant::now();
+        let _b = join(&hub, "b", 23);
+        assert!(hub.has_clusters(), "idle: forms at once although the pool just changed");
+        a.drain();
+
+        let cfg = PoolConfig { policy: Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2), ..pair_cfg() };
+        let hub = hub_with(cfg);
+        let _x = join(&hub, "x", 11);
+        let _y = join(&hub, "y", 11);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"));
+        let _z = join(&hub, "z", 30);
+        assert_eq!(hub.status().model_id.as_deref(), Some("small"), "serving: the upgrade waits for stability");
     }
 
     /// POOL43: a member of a cluster with front-door requests in flight
