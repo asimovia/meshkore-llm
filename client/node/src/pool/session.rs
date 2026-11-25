@@ -642,7 +642,7 @@ impl Session {
                 // The local copy only spares the link: a worker whose disk
                 // cannot hold the model (the PC on 2026-11-25: 13 GB free
                 // for an 84 GB model) takes its share over the link instead
-                // of failing the copy, and keeps the model it has.
+                // of failing the copy.
                 let room = self.direct || self.store.make_room(&a.model);
                 let missing = self.store.room_for(&a.model).0;
                 if !self.direct && !room {
@@ -651,7 +651,16 @@ impl Session {
                         missing_gib = missing / GIB,
                         "No room on disk for the model; the share comes over the link"
                     );
+                    // The models the pool no longer serves go anyway: the
+                    // engine caches what it receives (ggml-rpc-server -c), and
+                    // that cache needs room so the next start reads it from
+                    // disk instead of the link (2026-11-25: the PC had 10 GB
+                    // free for a 14 GB share).
+                    self.store.prune(&a.model.id);
                 }
+                // The engine's tensor cache holds another model's weights:
+                // they are never asked for again.
+                engine::reset_rpc_cache(&llama_cache.join("rpc"), &a.model.id);
                 if !self.direct && room {
                     let files = tokio::select! {
                         _ = cancel.cancelled() => return Ok(None),

@@ -157,6 +157,40 @@ pub fn cpu_share_threads() -> u32 {
     (cores / 2).max(1)
 }
 
+/// Empty the RPC server's tensor cache (`$LLAMA_CACHE/rpc`) when it was
+/// filled for another model, and mark it as `model`'s. Returns the bytes
+/// removed.
+pub fn reset_rpc_cache(dir: &Path, model: &str) -> u64 {
+    let marker = dir.join(".model");
+    match std::fs::read_to_string(&marker) {
+        Ok(m) if m.trim() == model => return 0,
+        Ok(_) => {}
+        // A cache from before the marker existed is taken as this model's:
+        // emptying it could throw away the share a worker is receiving now.
+        Err(_) => {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(&marker, model);
+            return 0;
+        }
+    }
+    let mut freed = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p != marker {
+                freed += e.metadata().map(|m| m.len()).unwrap_or(0);
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    if freed > 0 {
+        tracing::info!(model, freed_gib = freed / (1 << 30), "Cleared another model's tensor cache");
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&marker, model);
+    freed
+}
+
 pub fn worker_args(w: &WorkerSpec) -> Vec<String> {
     let mut args = vec![
         "-H".into(),
@@ -648,5 +682,22 @@ mod tests {
         let t = Instant::now();
         long.stop().await;
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The tensor cache is kept for the same model and emptied for another
+    /// (negative controls: an unmarked cache and the same model again
+    /// remove nothing).
+    #[test]
+    fn rpc_cache_is_kept_per_model() {
+        let d = tempfile::tempdir().unwrap();
+        let rpc = d.path().join("rpc");
+        std::fs::create_dir_all(&rpc).unwrap();
+        std::fs::write(rpc.join("00000000000000aa"), vec![0u8; 100]).unwrap();
+        assert_eq!(reset_rpc_cache(&rpc, "q6"), 0, "unmarked: taken as this model's, kept");
+        std::fs::write(rpc.join("00000000000000bb"), vec![0u8; 50]).unwrap();
+        assert_eq!(reset_rpc_cache(&rpc, "q6"), 0, "same model: kept");
+        assert!(rpc.join("00000000000000bb").is_file());
+        assert_eq!(reset_rpc_cache(&rpc, "q38"), 150, "new model: emptied");
+        assert_eq!(std::fs::read_to_string(rpc.join(".model")).unwrap(), "q38");
     }
 }
