@@ -559,7 +559,19 @@ impl Session {
                 // instead of through the relay (POOL13). Over a trusted LAN
                 // (direct) the head sends the bytes itself.
                 let llama_cache = self.rt.state_dir.root().join("llama-cache");
-                if !self.direct {
+                // The local copy only spares the link: a worker whose disk
+                // cannot hold the model (the PC on 2026-11-25: 13 GB free
+                // for an 84 GB model) takes its share over the link instead
+                // of failing the copy, and keeps the model it has.
+                let (missing, room) = self.store.room_for(&a.model);
+                if !self.direct && !room {
+                    warn!(
+                        model = %a.model.id,
+                        missing_gib = missing / GIB,
+                        "No room on disk for the model; the share comes over the link"
+                    );
+                }
+                if !self.direct && room {
                     let files = tokio::select! {
                         _ = cancel.cancelled() => return Ok(None),
                         r = self.store.ensure_all(&a.model, |done, total| {

@@ -217,6 +217,23 @@ impl ModelStore {
         Ok(paths)
     }
 
+    /// Bytes of `model` not on disk yet (shared parts another model holds
+    /// count as present), and whether the disk has room for them.
+    pub fn room_for(&self, model: &ModelSpec) -> (u64, bool) {
+        let prefix = format!("{}/", self.dir.to_string_lossy());
+        let shared = |f: &ModelFile| {
+            self.verified.lock().unwrap().iter().any(|(k, e)| {
+                k.starts_with(&prefix) && e.sha256 == f.sha256 && e.size == f.bytes && Path::new(k).is_file()
+            })
+        };
+        let missing: u64 =
+            model.files.iter().filter(|f| self.locate(model, f).is_none() && !shared(f)).map(|f| f.bytes).sum();
+        if missing == 0 {
+            return (0, true);
+        }
+        (missing, check_space(&self.model_dir(model).join("x"), missing).is_ok())
+    }
+
     fn locate(&self, model: &ModelSpec, file: &ModelFile) -> Option<PathBuf> {
         let single = model.files.len() == 1;
         let mut candidates = Vec::with_capacity(3);
@@ -1025,6 +1042,25 @@ mod tests {
         let mut c = split_spec("qc", "c", &[b"quant b", &[6u8; 4000]], Some(&base));
         c.files[1].urls.clear();
         assert!(matches!(store.ensure_all(&c, |_, _| {}).await, Err(ModelError::Unavailable { .. })));
+    }
+
+    /// A model that is on disk needs no room; one that is not, and is
+    /// larger than any disk, does not fit. Negative control for the
+    /// worker that skips its local copy when the disk cannot hold it.
+    #[tokio::test]
+    async fn room_for_counts_only_what_is_missing() {
+        let body = vec![3u8; 2000];
+        let url = serve(Arc::new(body.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let model = spec(&body, vec![url]);
+        assert_eq!(store.room_for(&model), (2000, true));
+        store.ensure(&model, |_, _| {}).await.unwrap();
+        assert_eq!(store.room_for(&model), (0, true));
+        let mut huge = spec(b"other", vec![]);
+        huge.id = "huge".into();
+        huge.files[0].bytes = 1 << 60;
+        assert_eq!(store.room_for(&huge), (1 << 60, false));
     }
 
     #[tokio::test]
