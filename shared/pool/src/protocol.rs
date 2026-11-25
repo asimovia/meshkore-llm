@@ -61,6 +61,10 @@ pub enum ToNode {
     /// Answer to [`ToCoordinator::UpdateLease`]: restart now, or ask again
     /// after `retry_secs`. Older nodes ignore it.
     UpdateLease { granted: bool, retry_secs: u64 },
+    /// The head of a copy that is forming: fetch the model now, alongside
+    /// the workers, instead of after them (POOL41). The head's role follows
+    /// once the workers are ready. Older nodes ignore it.
+    Prefetch { generation: u64, model: ModelSpec },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
