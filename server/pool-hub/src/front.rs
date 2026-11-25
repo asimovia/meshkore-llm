@@ -488,10 +488,19 @@ pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Body) -> 
         Ok(b) => b,
         Err(r) => return r,
     };
-    let Ok(serde_json::Value::Object(parsed)) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(serde_json::Value::Object(mut parsed)) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None);
     };
     let stream = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Only the fields we know go to a head (SEC-2).
+    let dropped = hyverk_pool::protocol::allow_chat_fields(&mut parsed);
+    if !dropped.is_empty() {
+        info!(holder, dropped = ?dropped, "Front door: unknown request fields dropped");
+    }
+    let body = match serde_json::to_vec(&parsed) {
+        Ok(b) => Bytes::from(b),
+        Err(_) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "body must be a JSON object", None),
+    };
     drop(parsed);
     // A hub that is stopping takes nothing new; what it holds, it finishes.
     if s.hub.is_draining() || !s.hub.is_serving() {

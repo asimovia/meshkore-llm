@@ -339,10 +339,70 @@ pub enum PoolState {
     Serving,
 }
 
+/// Chat request fields a head is sent from outside its own machine
+/// (audit SEC-2): the OpenAI ones plus the common sampling knobs. Anything
+/// else is llama-server's own (`id_slot` pins a slot, `n_probs` and
+/// `cache_prompt` cost the pool, `grammar` can be made arbitrarily slow)
+/// and is dropped.
+pub const CHAT_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "repeat_penalty",
+    "seed",
+    "response_format",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "logprobs",
+    "top_logprobs",
+    "user",
+];
+
+/// Keep only [`CHAT_FIELDS`] of a chat request. Returns the names dropped.
+pub fn allow_chat_fields(obj: &mut serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let dropped: Vec<String> = obj.keys().filter(|k| !CHAT_FIELDS.contains(&k.as_str())).cloned().collect();
+    for k in &dropped {
+        obj.remove(k);
+    }
+    if let Some(n) = obj.get("top_logprobs").and_then(|v| v.as_u64()) {
+        obj.insert("top_logprobs".into(), n.min(20).into());
+    }
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::budget::Accelerator;
+
+    /// SEC-2: known fields pass, llama-server's own are dropped. Negative
+    /// control: a plain OpenAI request comes through unchanged.
+    #[test]
+    fn only_allowed_chat_fields_pass() {
+        let plain = serde_json::json!({"model": "m", "messages": [], "stream": true, "temperature": 0.2});
+        let mut obj = plain.as_object().unwrap().clone();
+        assert!(allow_chat_fields(&mut obj).is_empty());
+        assert_eq!(serde_json::Value::Object(obj), plain);
+        let mut obj = serde_json::json!({"messages": [], "id_slot": 0, "n_probs": 99, "cache_prompt": false, "grammar": "x", "top_logprobs": 500})
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut dropped = allow_chat_fields(&mut obj);
+        dropped.sort();
+        assert_eq!(dropped, ["cache_prompt", "grammar", "id_slot", "n_probs"]);
+        assert_eq!(obj["top_logprobs"], 20);
+    }
 
     #[test]
     fn messages_round_trip_with_stable_tags() {
