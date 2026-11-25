@@ -672,6 +672,12 @@ impl PoolHub {
         if !self.cfg.p2p_links {
             hello.peer = None;
         }
+        // Plain RPC has no authentication: only on a private network. A
+        // node that offers it elsewhere still joins, over links (SEC-4).
+        if hello.direct.as_ref().is_some_and(|d| !hyverk_pool::protocol::is_private_host(&d.host)) {
+            warn!(node = %short(&hello.node_id), "Direct RPC offered on a public address; ignored");
+            hello.direct = None;
+        }
 
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
@@ -3167,6 +3173,40 @@ mod tests {
         drop(others);
     }
 
+    /// SEC-4: a worker offering plain RPC on a public address is driven
+    /// over links instead. Negative control: a private address is used.
+    #[test]
+    fn direct_rpc_needs_a_private_address() {
+        for (host, used) in [("203.0.113.7", false), ("192.168.1.7", true)] {
+            let hub = hub_with(pair_cfg());
+            let mut nodes = Vec::new();
+            for name in ["a", "b"] {
+                let key = NodeKey::generate();
+                let (tx, rx) = unbounded_channel();
+                let mut h = hello(&key, "n", name, 23);
+                h.direct = Some(DirectRpc { host: host.into(), port: 50052 });
+                let session = hub.admit("n", h, None, tx).unwrap();
+                nodes.push(FakeNode { key, rx, session });
+            }
+            let gen = hub.status().generation.unwrap();
+            let mut head_role = None;
+            for _ in 0..2 {
+                for n in nodes.iter_mut() {
+                    for m in n.drain() {
+                        if let ToNode::Assign(a) = m {
+                            match a.role {
+                                Role::Worker { .. } => hub.on_message(&n.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready }),
+                                r @ Role::Head { .. } => head_role = Some(r),
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(Role::Head { peers, .. }) = head_role else { panic!("no head") };
+            assert_eq!(peers[0].direct.is_some(), used, "{host}");
+        }
+    }
+
     /// ESC-6: route() follows the live count, not the head's 5 s old report.
     #[test]
     fn route_uses_live_slot_counts() {
@@ -3246,12 +3286,12 @@ mod tests {
     fn direct_rpc_only_when_both_ends_opt_in() {
         let hub = hub(Duration::ZERO);
         let mut nodes = vec![];
-        for (name, direct) in [("x", true), ("y", true)] {
+        for (i, (name, direct)) in [("x", true), ("y", true)].into_iter().enumerate() {
             let key = NodeKey::generate();
             let (tx, rx) = unbounded_channel();
             let mut h = hello(&key, "n", name, 23);
             if direct {
-                h.direct = Some(DirectRpc { host: format!("{name}.lan"), port: 50052 });
+                h.direct = Some(DirectRpc { host: format!("192.168.7.{}", 10 + i), port: 50052 });
             }
             let session = hub.admit("n", h, None, tx).unwrap();
             nodes.push(FakeNode { key, rx, session });
@@ -3264,7 +3304,7 @@ mod tests {
         let head = &mut nodes[1 - worker_idx];
         let msgs = head.drain();
         let Role::Head { peers, .. } = &in_gen(&msgs, gen).unwrap().role else { panic!() };
-        assert!(peers[0].direct.as_deref().unwrap().ends_with(".lan:50052"));
+        assert!(peers[0].direct.as_deref().unwrap().starts_with("192.168.7."));
     }
 
     #[test]

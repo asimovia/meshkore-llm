@@ -136,6 +136,32 @@ pub const PAUSE_LOW_POWER: &str = "low_power";
 /// The host stayed under memory pressure (POOL31).
 pub const PAUSE_MEMORY: &str = "memory_pressure";
 
+/// Whether `ip` belongs to a private network: the only kind direct RPC may
+/// use, since llama.cpp RPC has no authentication (audit SEC-4). RFC 1918,
+/// loopback and link-local for IPv4; loopback, unique local (fc00::/7) and
+/// link-local (fe80::/10) for IPv6.
+pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments()[0];
+            v6.is_loopback() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// `host` or `host:port` (IPv6 in brackets) names a private IP literal.
+pub fn is_private_host(host: &str) -> bool {
+    let h = host.trim();
+    if let Ok(sa) = h.parse::<std::net::SocketAddr>() {
+        return is_private_ip(sa.ip());
+    }
+    h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(is_private_ip)
+}
+
 /// Address where this node's RPC server listens without a link, for a head
 /// on the same trusted network. llama.cpp RPC has no authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +411,18 @@ pub fn allow_chat_fields(obj: &mut serde_json::Map<String, serde_json::Value>) -
 mod tests {
     use super::*;
     use crate::budget::Accelerator;
+
+    /// SEC-4: direct RPC only on private networks. Negative controls: a
+    /// public address and a host name are not private.
+    #[test]
+    fn only_private_addresses_count_for_direct_rpc() {
+        for h in ["192.168.1.5", "10.0.0.2:50052", "172.16.3.4", "127.0.0.1", "169.254.1.1", "[fd00::1]:5", "fe80::1", "::1", "::ffff:10.1.2.3"] {
+            assert!(is_private_host(h), "{h}");
+        }
+        for h in ["8.8.8.8", "203.0.113.9:50052", "[2001:db8::1]:5", "2606:4700::1", "mac.local", "example.com:1", "172.32.0.1"] {
+            assert!(!is_private_host(h), "{h}");
+        }
+    }
 
     /// SEC-2: known fields pass, llama-server's own are dropped. Negative
     /// control: a plain OpenAI request comes through unchanged.

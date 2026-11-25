@@ -197,7 +197,15 @@ impl Session {
                     .unwrap_or_else(|| LOOPBACK.into()),
             };
             *self.advertised.lock().unwrap() = host.clone();
-            Some(DirectRpc { host, port: self.rpc_port })
+            // Plain RPC has no authentication: never on a public address
+            // (SEC-4). The node still joins, over links.
+            if hyverk_pool::protocol::is_private_host(&host) {
+                Some(DirectRpc { host, port: self.rpc_port })
+            } else {
+                warn!(%host, "Direct RPC needs a private network address; using links");
+                *self.advertised.lock().unwrap() = LOOPBACK.into();
+                None
+            }
         } else {
             *self.advertised.lock().unwrap() = LOOPBACK.into();
             None
@@ -629,7 +637,7 @@ impl Session {
                 let mut rpc = Vec::with_capacity(peers.len());
                 for p in peers {
                     match &p.direct {
-                        Some(addr) if self.direct => rpc.push(addr.clone()),
+                        Some(addr) if self.direct && hyverk_pool::protocol::is_private_host(addr) => rpc.push(addr.clone()),
                         _ => {
                             let direct = self
                                 .p2p

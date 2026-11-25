@@ -108,7 +108,16 @@ pub struct P2p {
     pub endpoint: Endpoint,
     gate: Mutex<Option<WorkerGate>>,
     conns: Mutex<HashMap<EndpointId, Connection>>,
+    /// Connections this worker accepted, with the gate (generation, head)
+    /// they came in under. Closed when the gate changes (SEC-4).
+    accepted: Mutex<Vec<(u64, EndpointId, Connection)>>,
     gave_up: GaveUp,
+}
+
+/// Whether a connection accepted under `(generation, head)` may go on with
+/// the gate as it is now.
+pub fn gate_admits(now: Option<(u64, EndpointId)>, generation: u64, head: EndpointId) -> bool {
+    now == Some((generation, head))
 }
 
 /// The node's iroh key, created once next to the identity key.
@@ -176,7 +185,13 @@ impl P2p {
         // The relay makes the address reachable behind NAT; without it the
         // address still carries the local candidates.
         let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
-        let p2p = Arc::new(Self { endpoint, gate: Mutex::new(None), conns: Mutex::new(HashMap::new()), gave_up: GaveUp::default() });
+        let p2p = Arc::new(Self {
+            endpoint,
+            gate: Mutex::new(None),
+            conns: Mutex::new(HashMap::new()),
+            accepted: Mutex::new(Vec::new()),
+            gave_up: GaveUp::default(),
+        });
         tokio::spawn(accept_loop(p2p.clone()));
         info!(id = %p2p.endpoint.id().fmt_short(), "Direct links ready");
         Some(p2p)
@@ -187,8 +202,23 @@ impl P2p {
         serde_json::to_string(&self.endpoint.addr()).ok().filter(|s| s.len() <= MAX_ADDR_LEN)
     }
 
+    /// Admit direct links from this head for this generation only. Links
+    /// already open under another gate are closed: they reached the RPC
+    /// server under a head or generation that no longer holds (SEC-4).
     pub fn set_gate(&self, gate: Option<WorkerGate>) {
+        let now = gate.as_ref().map(|g| (g.generation, g.head));
         *self.gate.lock().unwrap() = gate;
+        self.accepted.lock().unwrap().retain(|(generation, head, c)| {
+            let keep = gate_admits(now, *generation, *head) && c.close_reason().is_none();
+            if !keep {
+                c.close(2u32.into(), b"gate changed");
+            }
+            keep
+        });
+    }
+
+    fn current_gate(&self) -> Option<(u64, EndpointId)> {
+        self.gate.lock().unwrap().as_ref().map(|g| (g.generation, g.head))
     }
 
     /// A connection to `addr`, reused while it lives.
@@ -298,7 +328,14 @@ async fn accept_loop(p2p: Arc<P2p>) {
             }
             let (path, rtt) = path_of(&conn);
             info!(generation = gate.generation, path, rtt_ms = rtt.as_millis() as u64, "Head connected directly");
+            p2p.accepted.lock().unwrap().push((gate.generation, gate.head, conn.clone()));
             while let Ok((send, recv)) = conn.accept_bi().await {
+                // Each stream checks the gate as it is now, not as it was
+                // when the connection came in.
+                if !gate_admits(p2p.current_gate(), gate.generation, gate.head) {
+                    conn.close(2u32.into(), b"gate changed");
+                    break;
+                }
                 let gate = gate.clone();
                 tokio::spawn(async move {
                     let tcp = match TcpStream::connect(("127.0.0.1", gate.rpc_port)).await {
@@ -339,6 +376,18 @@ async fn serve_stream(tcp: TcpStream, mut send: iroh::endpoint::SendStream, recv
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+
+    /// SEC-4: a link accepted under one gate is admitted only while the
+    /// gate is the same generation and head. Negative controls: another
+    /// generation, another head, no gate.
+    #[test]
+    fn a_changed_gate_admits_no_old_link() {
+        let (h1, h2) = (SecretKey::generate().public(), SecretKey::generate().public());
+        assert!(gate_admits(Some((5, h1)), 5, h1));
+        assert!(!gate_admits(Some((6, h1)), 5, h1));
+        assert!(!gate_admits(Some((5, h2)), 5, h1));
+        assert!(!gate_admits(None, 5, h1));
+    }
 
     /// POOL27: the only relay is the hub's own host; number 0's never.
     #[test]
