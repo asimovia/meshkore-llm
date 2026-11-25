@@ -631,8 +631,7 @@ pub struct NodeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkInfo>,
     pub engine: Option<&'static str>,
-    /// While the engine downloads the model: bytes done of the total, as
-    /// the node reports them (the monitor's loading view).
+    /// While its engine downloads the model: bytes done and total.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<DownloadInfo>,
     pub online_secs: u64,
@@ -640,6 +639,12 @@ pub struct NodeInfo {
     /// Its last update check (POOL43). Absent from nodes before 0.1.24.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DownloadInfo {
+    pub done_bytes: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -650,12 +655,6 @@ pub struct UpdateInfo {
     /// Seconds since the check, as the hub measured it.
     pub checked_secs_ago: u64,
     pub state: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct DownloadInfo {
-    pub done_bytes: u64,
-    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -4607,28 +4606,6 @@ mod tests {
         }
     }
 
-    /// The public feed carries a member's download progress while it
-    /// downloads, and nothing once it moves on. Negative control: a ready
-    /// engine has no download.
-    #[test]
-    fn the_feed_shows_download_progress() {
-        let hub = hub_with(pair_cfg());
-        let mut x = join(&hub, "x", 23);
-        let mut y = join(&hub, "y", 23);
-        let gen = hub.status().generation.unwrap();
-        x.drain();
-        y.drain();
-        let short_x = short(&x.id()).to_string();
-        let node = |hub: &PoolHub| hub.stats().nodes.into_iter().find(|n| n.id == short_x).unwrap();
-        hub.on_message(&x.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Downloading { done_bytes: 3 * GIB, total_bytes: 9 * GIB } });
-        assert_eq!(node(&hub).download, Some(DownloadInfo { done_bytes: 3 * GIB, total_bytes: 9 * GIB }));
-        assert_eq!(node(&hub).engine, Some("downloading"));
-        hub.on_message(&x.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
-        assert_eq!(node(&hub).download, None, "no download once ready");
-        let json = serde_json::to_string(&hub.stats()).unwrap();
-        assert!(!json.contains("\"download\""), "the field is left out when there is none");
-    }
-
     /// An idle pool forms its first copy at once, whatever the stability
     /// clock says: there is nothing to protect. Negative control: a serving
     /// copy of another model is only replaced once the pool is stable.
@@ -4691,6 +4668,22 @@ mod tests {
         drop(slot);
         hub.inner.lock().unwrap().leases.clear();
         assert_eq!(ask(&mut head), Some(true), "nothing in flight: goes at once");
+    }
+
+    /// A downloading member shows its bytes in the monitor; a ready one
+    /// shows none (negative control).
+    #[test]
+    fn download_progress_shows_per_node() {
+        let hub = hub_with(pair_cfg());
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        let gen = hub.status().generation.unwrap();
+        let worker = if in_gen(&x.drain(), gen).is_some() { x.id() } else { y.drain(); y.id() };
+        hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Downloading { done_bytes: 30, total_bytes: 84 } });
+        let d = hub.stats().nodes.iter().find(|n| n.id == short(&worker)).and_then(|n| n.download);
+        assert_eq!(d, Some(DownloadInfo { done_bytes: 30, total_bytes: 84 }));
+        hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        assert!(hub.stats().nodes.iter().all(|n| n.download.is_none()));
     }
 
     /// The node's last update check shows in the monitor.

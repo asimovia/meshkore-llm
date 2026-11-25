@@ -332,3 +332,10 @@ test("'no cluster serving' while nothing served is expected, not a failure", () 
   assert.strictEqual(e.failed, 3, "5xx plus not_serving while a copy was serving");
   assert.strictEqual(e.rejected, 3);
 });
+
+test("download text: percent and bytes while a node fetches the model", () => {
+  const { downloadText } = require("../app.js");
+  assert.equal(downloadText(undefined), "downloading model");
+  assert.equal(downloadText({ done_bytes: 30e9, total_bytes: 83.6e9 }), "downloading model 35% (30.0 of 83.6 GB)");
+  assert.equal(downloadText({ done_bytes: 0, total_bytes: 0 }), "downloading model");
+});
