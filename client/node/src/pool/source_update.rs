@@ -181,6 +181,7 @@ fn cargo() -> PathBuf {
 /// Run the update loop for `src` until `shutdown`.
 pub async fn run(rt: Arc<Runtime>, src: SourceInstall, shutdown: CancellationToken) {
     rt.updates.set_mode("source");
+    rt.updates.enable();
     let mut wait = Duration::from_secs(5 * 60);
     loop {
         tokio::select! {
@@ -238,9 +239,59 @@ async fn check_and_build(rt: &Runtime, src: &SourceInstall, shutdown: &Cancellat
     Ok(Some(exe))
 }
 
-/// Start `exe` with this process's arguments, detached, before this one
-/// exits. The new node waits for the local API port (`HYVERK_RESTARTED`).
+/// Hold `<state>/node.lock` for the life of the node. A node another one
+/// started (`HYVERK_RESTARTED`) waits up to a minute for it; any other
+/// second node refuses to start.
+pub async fn single_instance(state_root: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(state_root)?;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(state_root.join("node.lock"))?;
+    let mut tries = if std::env::var_os("HYVERK_RESTARTED").is_some() { 60 } else { 1 };
+    loop {
+        tries -= 1;
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) if tries > 0 => tokio::time::sleep(Duration::from_secs(1)).await,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::other(format!(
+                    "another node runs from {} (node.lock held); not starting a second one",
+                    state_root.display()
+                )))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// Put the new build in place of this one before this process exits.
+///
+/// Under a supervisor that starts the node again when it exits
+/// (`HYVERK_SUPERVISED=1`, e.g. a scheduled task looping on the same
+/// path), the new binary replaces the running one at its own path (the
+/// running file is renamed aside first, which Windows allows) and nothing
+/// else is started: the supervisor brings it up. Without one, the new
+/// binary is started detached with this process's arguments.
 pub fn relaunch(exe: &Path, log: Option<&Path>) -> std::io::Result<()> {
+    if std::env::var("HYVERK_SUPERVISED").is_ok_and(|v| v == "1") {
+        let me = std::env::current_exe()?;
+        replace_in_place(&me, exe)?;
+        return Ok(());
+    }
+    spawn_detached(exe, log)
+}
+
+/// `new` at `path`, the old file kept beside it as `<name>.old`.
+pub fn replace_in_place(path: &Path, new: &Path) -> std::io::Result<()> {
+    let old = path.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(path, &old)?;
+    if let Err(e) = std::fs::copy(new, path) {
+        let _ = std::fs::rename(&old, path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn spawn_detached(exe: &Path, log: Option<&Path>) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1)).env("HYVERK_RESTARTED", "1").stdin(std::process::Stdio::null());
     match log.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
@@ -309,5 +360,29 @@ mod tests {
         assert!(err.contains("not in our repository"), "{err}");
         src.prune(&[]);
         assert!(!wt.exists());
+    }
+
+    /// A second node on the same state dir refuses to start while the
+    /// first holds the lock (negative control: once it lets go, it starts).
+    #[tokio::test]
+    async fn one_node_per_state_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let first = single_instance(d.path()).await.unwrap();
+        let err = single_instance(d.path()).await.unwrap_err();
+        assert!(err.to_string().contains("another node"), "{err}");
+        drop(first);
+        assert!(single_instance(d.path()).await.is_ok());
+    }
+
+    #[test]
+    fn replace_in_place_keeps_the_old_beside() {
+        let d = tempfile::tempdir().unwrap();
+        let cur = d.path().join(EXE);
+        let new = d.path().join("new");
+        std::fs::write(&cur, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        replace_in_place(&cur, &new).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), b"new");
+        assert_eq!(std::fs::read(cur.with_extension(if cfg!(windows) { "exe.old" } else { "old" })).unwrap(), b"old");
     }
 }

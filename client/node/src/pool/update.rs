@@ -288,6 +288,11 @@ impl Updates {
         }
     }
 
+    /// This node updates itself (headless or source).
+    pub fn enable(&self) {
+        self.set(|s| s.enabled = true);
+    }
+
     pub fn set_mode(&self, mode: &str) {
         self.set(|s| s.mode = mode.into());
     }

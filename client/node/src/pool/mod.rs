@@ -298,6 +298,10 @@ pub async fn run_pool_node(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = &config.pool;
     let state_dir = StateDir::new(pool.state_dir.clone().unwrap_or_else(StateDir::default_root))?;
+    // One node per state dir: a supervisor that starts the node while a
+    // node that replaced itself already runs must not make a second one
+    // with the same identity (POOL44). Held until this function returns.
+    let _instance = source_update::single_instance(state_dir.root()).await?;
     let key = state_dir.load_or_create_key()?;
     let node_id = key.node_id();
     let mut settings = state_dir.load_settings(Settings {
@@ -424,7 +428,7 @@ pub async fn run_pool_node(
     if let Some(exe) = rt.updates.relaunch.lock().unwrap().take() {
         let log = rt.state_dir.logs().join("node-source.log");
         match source_update::relaunch(&exe, Some(&log)) {
-            Ok(()) => info!(exe = %exe.display(), "Started the new build; this one exits"),
+            Ok(()) => info!(exe = %exe.display(), "New build in place; this one exits"),
             Err(e) => tracing::warn!(exe = %exe.display(), error = %e, "Could not start the new build"),
         }
     }
