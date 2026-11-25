@@ -189,7 +189,7 @@ if ((Get-Command nvidia-smi -ErrorAction SilentlyContinue) -and (& nvidia-smi -L
 elseif (Test-Path (Join-Path $env:WINDIR "System32\vulkan-1.dll")) { $Accel = "vulkan" }
 
 # --- manifest ---------------------------------------------------------------
-if ($ReleaseKey -in @("@RELEASE_KEY@", "UNSET", "")) { Fail "this installer has no release key; download it from https://llm.meshkore.com/install.ps1" }
+if ($ReleaseKey -notmatch "^[0-9a-f]{64}$") { Fail "this installer has no release key; download it from https://llm.meshkore.com/install.ps1" }
 Assert-Verifier
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) "hyverk-install-$([guid]::NewGuid())"
 New-Item -ItemType Directory $Tmp | Out-Null

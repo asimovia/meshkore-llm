@@ -202,7 +202,7 @@ verify_openssl() { # keyhex sighex file
 verify_manifest() { # file sigfile
   sig="$(tr -d ' \r\n' < "$2")"
   case "$RELEASE_KEY" in
-    @RELEASE_KEY@ | UNSET | "") die "this installer has no release key; download it from https://llm.meshkore.com/install.sh" ;;
+    *@* | UNSET | "") die "this installer has no release key; download it from https://llm.meshkore.com/install.sh" ;;
   esac
   rc=2
   [ "${HYVERK_INSTALL_TEST_VERIFIER:-}" = python ] || { rc=0; verify_openssl "$RELEASE_KEY" "$sig" "$1" || rc=$?; }

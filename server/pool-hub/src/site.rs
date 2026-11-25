@@ -118,6 +118,10 @@ mod tests {
         ] {
             assert!(raw.contains("@RELEASE_KEY@"), "{name}: placeholder in the source");
             assert!(!served.contains("@RELEASE_KEY@") && served.contains(key), "{name}: key put in");
+            // The served script must accept its own key: a guard that
+            // compares against the placeholder would be rewritten to the
+            // key itself and refuse every install (seen live on v70).
+            assert_eq!(served.matches(key).count(), 1, "{name}: the key appears once, never inside a guard");
         }
         assert!(INSTALL_SH_KEYED.contains("TEAM_ID=\"L8N2VZD89J\""));
         assert!(INSTALL_SH.starts_with("#!/bin/sh\n"));
