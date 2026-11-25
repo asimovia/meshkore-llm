@@ -171,7 +171,7 @@ impl Session {
     /// the hub as this generation's download. A failure is only logged: the
     /// role, when it comes, fetches again and reports it.
     fn prefetch(self: &Arc<Self>, generation: u64, model: hyverk_pool::catalog::ModelSpec, events: Events) {
-        if self.catalog.get(&model.id) != Some(&model) {
+        if !self.catalog.get(&model.id).is_some_and(|m| m.same_files(&model)) {
             warn!(model = %model.id, "Prefetch of a model this node does not know; ignored");
             return;
         }
@@ -630,7 +630,8 @@ impl Session {
         // The hub names the model; the node only runs files it knows from
         // its own catalog, so a hub cannot push arbitrary URLs.
         match self.catalog.get(&a.model.id) {
-            Some(m) if *m == a.model => {}
+            // Same bytes; the hub's release may size it differently.
+            Some(m) if m.same_files(&a.model) => {}
             _ => return Err(format!("model {} is not in this node's catalog", a.model.id)),
         }
         let device = self

@@ -176,15 +176,26 @@ pub struct Policy {
     pub fixed_model: Option<String>,
     /// Fewest machines in one copy. 0 and 1 both mean no floor.
     pub min_members: usize,
+    /// Every lending machine joins the one copy, each up to what it lends
+    /// (operator, 2026-11-26: "we only have these machines"), instead of
+    /// the fewest machines that hold it. A machine that leaves shrinks the
+    /// copy; one that comes back grows it once the pool is stable. Link
+    /// speed does not keep a machine out.
+    pub spread: bool,
 }
 
 impl Policy {
     pub fn new(max_members: usize, fixed_model: Option<String>) -> Self {
-        Self { max_members, fixed_model, min_members: 1 }
+        Self { max_members, fixed_model, min_members: 1, spread: false }
     }
 
     pub fn with_min_members(mut self, min_members: usize) -> Self {
         self.min_members = min_members;
+        self
+    }
+
+    pub fn with_spread(mut self, spread: bool) -> Self {
+        self.spread = spread;
         self
     }
 
@@ -374,7 +385,16 @@ pub fn decide_clusters_with(
 ) -> ClusterDecision {
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
-    let slow = slow_nodes(candidates);
+    // Spread: one copy on every lending machine, as many as the cap allows.
+    let spread_floor = sorted.len().min(policy.max_members);
+    let spread_policy;
+    let policy = if policy.spread && spread_floor > policy.floor() {
+        spread_policy = Policy { min_members: spread_floor, ..policy.clone() };
+        &spread_policy
+    } else {
+        policy
+    };
+    let slow = if policy.spread { Default::default() } else { slow_nodes(candidates) };
     let fits_once = |m: &&ModelSpec| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some();
 
     let target = match &policy.fixed_model {
@@ -435,6 +455,17 @@ pub fn decide_clusters_with(
         let fresh = pack_preferring_fast(&sorted, false);
         let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
         if fresh.len() > serving_target + start.len() {
+            return ClusterDecision { keep: vec![], start: fresh };
+        }
+        // Spread: a machine came back, the copy grows to take it once the
+        // pool is stable.
+        if policy.spread
+            && fresh.len() == 1
+            && keep.len() == 1
+            && start.is_empty()
+            && current[keep[0]].model_id == fresh[0].model_id
+            && fresh[0].members.len() > current[keep[0]].members.len()
+        {
             return ClusterDecision { keep: vec![], start: fresh };
         }
         // Same number of copies, but the current layout runs layers on a
@@ -565,6 +596,7 @@ mod tests {
             parallel: 1,
             overhead_pct: 0,
             head_bytes: 0,
+            head_mapped_bytes: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights_gib * GIB,
@@ -732,39 +764,35 @@ mod tests {
         vec![mac("mac1"), mac("mac2"), pc]
     }
 
-    /// Qwen3.8-Flash-Next keeps its 28.8 GB n-gram table on the head. The
-    /// head is a Mac that holds it plus its part of the layers within what
-    /// it lends; the PC, whose GPU cannot hold the table, is never head.
+    /// Qwen3.8-Flash-Next keeps its n-gram table on the head's CPU, mapped
+    /// from the file (not reserved), plus a small reserve for token_embd
+    /// and the table's page cache. On the 92.5 GB the machines lent on
+    /// 2026-11-25 the strongest quant, Q3_K_XL, fits the two Macs. The head
+    /// holds its reserve on top of its layers, within what it lends.
     #[test]
-    fn the_head_holds_the_input_layer_on_top_of_its_layers() {
-        let builtin = Catalog::builtin();
+    fn the_head_holds_its_reserve_on_top_of_its_layers() {
+        let builtin = Catalog::with_pending();
         let nodes = pool_2026_11_25();
         let policy = Policy::new(DEFAULT_MAX_MEMBERS, None).with_min_members(2);
         let plan = best_fit(&builtin, &nodes, &policy).expect("a Qwen3.8 quant fits");
-        assert_eq!(plan.model_id, "qwen3.8-flash-next-iq3xxs");
+        assert_eq!(plan.model_id, "qwen3.8-flash-next-q3kxl", "the strongest that fits, table mapped");
         let m = builtin.get(&plan.model_id).unwrap();
         assert_ne!(plan.head(), "pc");
         assert_eq!(plan.members.iter().map(|x| x.share_bytes).sum::<u64>(), m.footprint_bytes());
         let head = &plan.members[0];
         assert!(head.share_bytes <= 37_580_963_840 && head.share_bytes > m.head_bytes);
         assert_within_lent(&plan, &nodes);
-        // The hub's own path, clusters, forms the same copy on all three.
         let d = decide_clusters(&builtin, &nodes, &[], true, &policy);
-        assert_eq!(d.start.len(), 1);
         assert_eq!(d.start[0].model_id, plan.model_id);
-        assert_eq!(d.start[0].members.len(), 3);
         assert_within_lent(&d.start[0], &nodes);
-        eprintln!("2026-11-25 pool: {:?}", d.start[0]);
 
-        // Negative control: the same model with no reserve spreads the
-        // layers as if the head's memory were free, and the head's layers
-        // plus the table it must also hold go past what its owner lends.
-        let mut blind = m.clone();
-        let reserve = blind.head_bytes;
-        blind.head_bytes = 0;
-        blind.overhead_pct = 0;
-        let p = plan_for(&blind, &nodes.iter().collect::<Vec<_>>()).unwrap();
-        assert!(p.members[0].share_bytes + reserve > 37_580_963_840, "a head without the reserve would swap");
+        // Negative control: had the 28.8 GB table been reserved in memory
+        // like loaded tensors, Q3_K_XL would not fit what is lent.
+        let mut loaded = m.clone();
+        loaded.head_bytes += loaded.head_mapped_bytes;
+        loaded.head_mapped_bytes = 0;
+        let c = Catalog::from_models(vec![loaded]).unwrap();
+        assert_eq!(best_fit(&c, &nodes, &policy), None);
     }
 
     fn assert_within_lent(plan: &Plan, nodes: &[Candidate]) {
@@ -1129,5 +1157,87 @@ mod tests {
         let (small, large) = (cost(2000), cost(8000));
         let ratio = large.as_secs_f64() / small.as_secs_f64();
         assert!(ratio < 9.0, "8000 nodes cost {ratio:.1}x of 2000 ({large:?} vs {small:?})");
+    }
+}
+
+#[cfg(test)]
+mod qwen38_slack {
+    use super::*;
+
+    fn pool(fill: u64, ram: bool, model: &str) -> Vec<Candidate> {
+        let f = |b: u64| b * fill / 100;
+        let mac = 37_580_963_840u64;
+        let (gpu, rammem) = (7_190_295_142u64, 10_173_474_816u64);
+        vec![
+            Candidate { node_id: "head-mac".into(), budget_bytes: f(mac), accel_bytes: f(mac), cached_models: vec![model.into()], ..Default::default() },
+            Candidate { node_id: "work-mac".into(), budget_bytes: f(mac), accel_bytes: f(mac), ..Default::default() },
+            Candidate { node_id: "pc".into(), budget_bytes: f(gpu + if ram { rammem } else { 0 }), accel_bytes: f(gpu), ..Default::default() },
+        ]
+    }
+
+    /// The step before Q3_K_XL (2026-11-26): IQ3_XXS with 15 % slack and no
+    /// RAM layers fits the two Macs alone; the PC, which would only slow the
+    /// copy, stays out. Each Mac under 85 % of what it lends.
+    #[test]
+    fn iq3xxs_with_slack_runs_on_the_two_macs() {
+        let c = Catalog::builtin();
+        let id = "qwen3.8-flash-next-iq3xxs";
+        let pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        let p = &decide_clusters(&c, &pool(85, false, id), &[], true, &pol).start[0];
+        assert_eq!(p.members.len(), 2);
+        assert!(!p.contains("pc"));
+        assert!(p.members.iter().all(|m| m.share_bytes * 100 <= 37_580_963_840 * 85));
+    }
+
+    /// Spread (operator, 2026-11-26): IQ3_XXS on all three machines, the
+    /// PC on its GPU only, each Mac with slack. Without the PC it still
+    /// serves on the two Macs; once the PC is back and the pool stable, the
+    /// copy grows to take it again (negative control: not before).
+    #[test]
+    fn spread_uses_every_machine_and_shrinks_without_one() {
+        let c = Catalog::builtin();
+        let id = "qwen3.8-flash-next-iq3xxs";
+        let mut pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        pol.spread = true;
+        let all = pool(85, false, id);
+        let p = decide_clusters(&c, &all, &[], true, &pol).start.remove(0);
+        eprintln!("spread: {:?}", p);
+        assert_eq!(p.members.len(), 3);
+        assert!(p.members.iter().all(|m| m.ram_bytes == 0));
+        assert!(p.members.iter().all(|m| m.node_id == "pc" || m.share_bytes * 100 <= 37_580_963_840 * 85));
+        let two: Vec<Candidate> = all.iter().filter(|c| c.node_id != "pc").cloned().collect();
+        let small = decide_clusters(&c, &two, &[], true, &pol).start.remove(0);
+        assert_eq!(small.members.len(), 2, "without the PC it serves on the Macs");
+        assert!(decide_clusters(&c, &all, &[&small], false, &pol).start.is_empty(), "not before the pool is stable");
+        let grown = decide_clusters(&c, &all, &[&small], true, &pol);
+        assert!(grown.keep.is_empty() && grown.start[0].members.len() == 3, "then it grows");
+        // A slow link does not keep a machine out when spreading.
+        let mut slow = all.clone();
+        slow[1].link = Some(LinkQuality { path: "direct".into(), rtt_ms: 5, ms_per_wait: 1.0 });
+        slow[2].link = Some(LinkQuality { path: "direct".into(), rtt_ms: 5, ms_per_wait: 80.0 });
+        assert_eq!(decide_clusters(&c, &slow, &[], true, &pol).start[0].members.len(), 3);
+    }
+
+    /// The operator's three machines, 2026-11-26: with the n-gram table
+    /// mapped (not reserved), Q3_K_XL fits the two Macs; with 15 % of each
+    /// machine's lent memory kept free and no layers in the PC's RAM it
+    /// takes the PC's GPU as a third member, and every Mac stays under 85 %.
+    /// Negative control: without the slack it packs the two Macs fuller.
+    #[test]
+    fn q3kxl_fits_with_slack_and_the_pc_gpu_only() {
+        let c = Catalog::with_pending();
+        let id = "qwen3.8-flash-next-q3kxl";
+        let pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        let d = decide_clusters(&c, &pool(85, false, id), &[], true, &pol);
+        let p = &d.start[0];
+        assert_eq!(p.members.len(), 3);
+        assert!(p.members.iter().all(|m| m.ram_bytes == 0), "no layers in system RAM");
+        for m in &p.members {
+            let lent = if m.node_id == "pc" { 7_190_295_142 } else { 37_580_963_840 };
+            assert!(m.share_bytes * 100 <= lent * 85, "{} over 85 %", m.node_id);
+        }
+        let full = decide_clusters(&c, &pool(100, false, id), &[], true, &pol);
+        assert_eq!(full.start[0].members.len(), 2, "no slack: the two Macs alone");
+        assert!(full.start[0].members.iter().any(|m| m.share_bytes * 100 > 37_580_963_840 * 85));
     }
 }

@@ -785,6 +785,7 @@ mod tests {
             parallel: 1,
             overhead_pct: 0,
             head_bytes: 0,
+            head_mapped_bytes: 0,
             files: vec![ModelFile {
                 name: "tiny.gguf".into(),
                 bytes: bytes.len() as u64,
