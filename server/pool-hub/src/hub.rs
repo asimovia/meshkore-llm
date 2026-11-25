@@ -559,9 +559,12 @@ impl PoolHub {
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
         if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
             info!(node = %short(&node_id), old_session = old.session, "Node reconnected; old session replaced");
-            if old.away_since.is_some() {
-                resend_assignment(&mut inner, &node_id);
-            }
+            // Always hand the role back, also when the new session arrives
+            // before the old one was seen to drop: a node that restarted
+            // fast (an app update) otherwise never gets its role again and
+            // the hub routes to an engine that is not there. A node that
+            // kept its engine keeps it on the same assignment.
+            resend_assignment(&mut inner, &node_id);
         }
         let n = &inner.nodes[&node_id];
         info!(
@@ -1900,6 +1903,29 @@ mod tests {
         assert!(!hub.is_serving(), "reloading");
         hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
         assert!(hub.is_serving(), "ready again: serving");
+    }
+
+    /// The field case of 2026-11-25: the head restarted (self-update) and
+    /// its new session replaced the old one before the hub saw it drop. It
+    /// must get its head role back and the copy must wait for it.
+    /// Negative control: without the resend, no assignment reaches it.
+    #[test]
+    fn a_fast_restart_gets_its_role_back() {
+        let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, reconnect_grace: Duration::from_secs(90), ..PoolConfig::default() });
+        let (mut head, _worker, gen) = serving_pair(&hub);
+        head.drain();
+        // No disconnect first: the new session simply replaces the old one.
+        let (tx, mut rx) = unbounded_channel();
+        hub.admit("nonce-3", hello(&head.key, "nonce-3", "h", 23), None, tx).unwrap();
+        let mut got = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            got.push(m);
+        }
+        let a = in_gen(&got, gen).expect("the head role comes back on the new session");
+        assert!(matches!(a.role, Role::Head { .. }));
+        assert!(!hub.is_serving(), "until the head reports ready");
+        hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        assert!(hub.is_serving());
     }
 
     /// SEC-1 (audit 2026-11-25): a stranger with a fresh key and an invented
