@@ -76,6 +76,14 @@ pub struct PoolConfig {
     /// it to reconnect. Company proxies reset long sockets every few
     /// minutes; the member's engine keeps running meanwhile.
     pub reconnect_grace: Duration,
+    /// The same for a session that went silent (no frame for the idle
+    /// timeout) instead of closing. A node from INT-6 on drops a silent
+    /// session itself after 25 s and dials again at once, so by the time
+    /// the hub notices, a live node is already back: one that is still
+    /// missing is gone for good (powered off, cut off) and its cluster
+    /// should reform on the reserve without waiting out the full grace
+    /// (POOL30).
+    pub silent_grace: Duration,
     /// A serving cluster whose head reports requests in flight and no work
     /// on its RPC links for this long is hung and gets reformed (audit
     /// INT-3). Zero turns the check off.
@@ -118,6 +126,7 @@ impl Default for PoolConfig {
             p2p_links: true,
             // Off by default (and in tests); `from_env` turns it on.
             reconnect_grace: Duration::ZERO,
+            silent_grace: Duration::ZERO,
             hung_after: Duration::from_secs(120),
             trusted: None,
             adopt_window: Duration::from_secs(45),
@@ -150,7 +159,12 @@ impl PoolConfig {
             link_rate_per_sec: base.link_rate_per_sec,
             link_burst: base.link_burst,
             p2p_links: std::env::var("HYVERK_POOL_P2P").map(|v| v != "off").unwrap_or(base.p2p_links),
-            reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(90)),
+            // A live node reconnects within seconds of a reset (its backoff
+            // restarts at 1 s after a session that held); 30 s covers a slow
+            // TLS handshake through a company proxy. It was 90 s, from
+            // before nodes noticed a dead session themselves (POOL30).
+            reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(30)),
+            silent_grace: secs("HYVERK_POOL_SILENT_GRACE_SECS", Duration::from_secs(10)),
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
             trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", base.adopt_window),
@@ -239,6 +253,17 @@ struct NodeEntry {
     /// Its session dropped while it was in a cluster: the cluster waits for
     /// it until [`PoolConfig::reconnect_grace`] runs out (POOL27).
     away_since: Option<Instant>,
+    /// How long its cluster waits for it, by how the session ended.
+    away_grace: Duration,
+}
+
+/// How a node's control session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Departure {
+    /// The socket closed or reset: a proxy, a hub-side drop, a restart.
+    Closed,
+    /// Nothing arrived for the idle timeout.
+    Silent,
 }
 
 impl NodeEntry {
@@ -618,6 +643,7 @@ impl PoolHub {
             tx,
             p2p_id,
             away_since: None,
+            away_grace: Duration::ZERO,
         };
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
         if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
@@ -646,17 +672,26 @@ impl PoolHub {
     }
 
     pub fn disconnect(&self, node_id: &str, session: u64) {
+        self.disconnect_as(node_id, session, Departure::Closed);
+    }
+
+    pub fn disconnect_as(&self, node_id: &str, session: u64, how: Departure) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         if inner.nodes.get(node_id).map(|n| n.session) != Some(session) {
             return;
         }
         let in_cluster = inner.clusters.iter().any(|g| g.plan.members.iter().any(|m| m.node_id == node_id));
-        if in_cluster && !self.cfg.reconnect_grace.is_zero() {
+        let grace = match how {
+            Departure::Closed => self.cfg.reconnect_grace,
+            Departure::Silent => self.cfg.silent_grace,
+        };
+        if in_cluster && !grace.is_zero() {
             if let Some(n) = inner.nodes.get_mut(node_id) {
                 n.away_since = Some(now);
+                n.away_grace = grace;
             }
-            info!(node = %short(node_id), grace_secs = self.cfg.reconnect_grace.as_secs(), "Pool node away; its cluster waits for it");
+            info!(node = %short(node_id), grace_secs = grace.as_secs(), ?how, "Pool node away; its cluster waits for it");
             return;
         }
         inner.nodes.remove(node_id);
@@ -795,11 +830,10 @@ impl PoolHub {
     pub fn tick(&self) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let grace = self.cfg.reconnect_grace;
         let gone: Vec<String> = inner
             .nodes
             .iter()
-            .filter(|(_, n)| n.away_since.is_some_and(|t| now.duration_since(t) > grace))
+            .filter(|(_, n)| n.away_since.is_some_and(|t| now.duration_since(t) > n.away_grace))
             .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
@@ -2470,6 +2504,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         hub.on_message(&head.id(), ToCoordinator::Lending { lending: true, budget_bytes: 30 * GIB, paused: None, ram_budget_bytes: None });
         assert!(at() > t1, "so does a lender that lends more");
+    }
+
+    /// POOL30: a member whose session went silent is gone for good once its
+    /// short grace runs out, and the reserve takes its place; one whose
+    /// socket closed still has the longer grace to dial back. Negative
+    /// control: the closed one is still waited for at the same moment.
+    #[test]
+    fn a_silent_member_is_replaced_sooner_than_a_reset_one() {
+        for (how, replaced) in [(Departure::Silent, true), (Departure::Closed, false)] {
+            let hub = hub_with(PoolConfig {
+                reconnect_grace: Duration::from_secs(30),
+                silent_grace: Duration::from_secs(10),
+                ..pair_cfg()
+            });
+            let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+            let g1 = bring_up(&hub, &mut nodes).expect("serving");
+            let worker = hub.inner.lock().unwrap().clusters[0].plan.members[1].node_id.clone();
+            let w = nodes.iter().position(|n| n.id() == worker).unwrap();
+            hub.disconnect_as(&worker, nodes[w].session, how);
+            assert!(hub.has_clusters(), "{how:?}: the cluster waits at first");
+            // 15 s later: past the silent grace, inside the closed one.
+            hub.inner.lock().unwrap().nodes.get_mut(&worker).unwrap().away_since = Some(Instant::now() - Duration::from_secs(15));
+            hub.tick();
+            nodes.remove(w);
+            let gen = hub.status().generation;
+            assert_eq!(gen != Some(g1), replaced, "{how:?}");
+            if replaced {
+                assert!(bring_up(&hub, &mut nodes).is_some(), "the other two serve again");
+            }
+        }
     }
 
     /// POOL30, the operator's churn rules with three machines (two hold a

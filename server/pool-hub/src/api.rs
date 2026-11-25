@@ -9,7 +9,7 @@
 //! - `GET  /pool/v1/status`, `/pool/v1/stats`: public state, no addresses.
 //! - `GET  /pool/v1/events`: the stats as server-sent events.
 
-use crate::hub::{unix_now, LinkError, RouteError};
+use crate::hub::{unix_now, Departure, LinkError, RouteError};
 use crate::relay::{self, AcceptError};
 use crate::AppState;
 use axum::body::Bytes;
@@ -287,12 +287,14 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
         }
     });
 
+    let mut how = Departure::Closed;
     loop {
         let msg = match tokio::time::timeout(idle_timeout(), stream.next()).await {
             Ok(Some(Ok(m))) => m,
             Ok(_) => break,
             Err(_) => {
                 warn!(node = %crate::hub::short(&node_id), "Pool session silent; dropping it");
+                how = Departure::Silent;
                 break;
             }
         };
@@ -306,7 +308,7 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
         }
     }
 
-    hub.disconnect(&node_id, session_id);
+    hub.disconnect_as(&node_id, session_id, how);
     writer.abort();
 }
 

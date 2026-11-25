@@ -51,6 +51,13 @@ const PING_EVERY: Duration = Duration::from_secs(10);
 /// that forgot the flow) otherwise looks connected until TCP gives up,
 /// minutes after the hub gave the node up and its grace ran out.
 const PONG_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// `HYVERK_POOL_PONG_SECS` overrides [`PONG_TIMEOUT`], for a proxy that
+/// holds small frames longer (the hub has the same knob for its side,
+/// `HYVERK_POOL_IDLE_SECS`).
+fn pong_timeout() -> Duration {
+    std::env::var("HYVERK_POOL_PONG_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(PONG_TIMEOUT)
+}
 const STATS_EVERY: Duration = Duration::from_secs(5);
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Loading streams the workers' share of the weights to them: 30 GB over
@@ -242,8 +249,8 @@ impl Session {
                         break Err("ping failed".into());
                     }
                 }
-                _ = tokio::time::sleep_until(heard + PONG_TIMEOUT) => {
-                    break Err(format!("no word from the hub in {} s", PONG_TIMEOUT.as_secs()));
+                _ = tokio::time::sleep_until(heard + pong_timeout()) => {
+                    break Err(format!("no word from the hub in {} s", pong_timeout().as_secs()));
                 }
                 changed = async {
                     tokio::select! {
