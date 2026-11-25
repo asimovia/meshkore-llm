@@ -111,8 +111,11 @@ impl KeyStore {
     }
 
     /// The plan of `holder` (metered when the file says nothing and the
-    /// holder is not one of ours).
+    /// holder is not one of ours; the open demo's own plan for `demo`).
     pub fn plan(&self, holder: &str) -> KeyPlan {
+        if holder == DEMO_HOLDER {
+            return KeyPlan::from_fields(holder, ["demo"].into_iter());
+        }
         self.plans
             .read()
             .unwrap()
@@ -246,6 +249,8 @@ struct QueueState {
     running: std::collections::HashMap<String, u32>,
     /// Keys without per-key caps (internal holders, POOL37).
     uncapped: std::collections::HashSet<String>,
+    /// Keys with a running cap of their own (the demo, POOL39).
+    active_caps: std::collections::HashMap<String, u32>,
     len: usize,
 }
 
@@ -253,7 +258,8 @@ impl QueueState {
     /// The ticket that may take the next free slot.
     fn next(&self, max_active: u32) -> Option<u64> {
         self.turn.iter().find_map(|k| {
-            let capped = !self.uncapped.contains(k) && self.running.get(k).copied().unwrap_or(0) >= max_active;
+            let cap = self.active_caps.get(k).copied().unwrap_or(max_active);
+            let capped = !self.uncapped.contains(k) && self.running.get(k).copied().unwrap_or(0) >= cap;
             if capped {
                 return None;
             }
@@ -316,6 +322,11 @@ impl Queue {
     /// Keys exempt from the per-key caps (internal holders).
     pub fn set_uncapped(&self, keys: impl IntoIterator<Item = String>) {
         self.state.lock().unwrap().uncapped = keys.into_iter().collect();
+    }
+
+    /// `key` runs at most `cap` requests at once.
+    pub fn set_active_cap(&self, key: &str, cap: u32) {
+        self.state.lock().unwrap().active_caps.insert(key.to_string(), cap);
     }
 
     pub fn join(&self, key: &str) -> Result<Ticket<'_>, QueueFull> {
@@ -386,7 +397,11 @@ impl Drop for Ticket<'_> {
     }
 }
 
-pub static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::default);
+pub static QUEUE: LazyLock<Queue> = LazyLock::new(|| {
+    let q = Queue::default();
+    q.set_active_cap(DEMO_HOLDER, DEMO_ACTIVE);
+    q
+});
 
 /// How often a waiting streamed request sends a comment to its client.
 /// Proxies cut a response that stays silent (Fly's after about a minute).
@@ -521,11 +536,87 @@ pub async fn read_body(body: Body) -> Result<Bytes, Response> {
     }
 }
 
+/// Holder name of requests that came in through the open demo (POOL39).
+pub const DEMO_HOLDER: &str = "demo";
+/// Demo requests one address may send per hour.
+pub const DEMO_PER_IP_HOUR: usize = 30;
+/// Demo requests running at once: internal keys always find room.
+pub const DEMO_ACTIVE: u32 = 1;
+
+/// `2026-12-01T18:00:00Z` (or with a `+hh:mm` / `-hh:mm` offset, and
+/// optional fractional seconds) as Unix seconds.
+pub fn parse_rfc3339(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (date, time) = s.split_once(['T', 't', ' '])?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, mo, da) = (d.next()??, d.next()??, d.next()??);
+    let (clock, offset) = if let Some(c) = time.strip_suffix(['Z', 'z']) {
+        (c, 0i64)
+    } else {
+        let at = time.rfind(['+', '-'])?;
+        let (c, o) = time.split_at(at);
+        let sign = if o.starts_with('-') { -1 } else { 1 };
+        let (oh, om) = o[1..].split_once(':')?;
+        (c, sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60))
+    };
+    let clock = clock.split('.').next()?;
+    let mut c = clock.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+    let (h, mi, se) = (c.next()??, c.next()??, c.next()??);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + da - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + se - offset).ok()
+}
+
+/// Whether the open demo is on at `now`: `HYVERK_DEMO_OPEN_UNTIL` names a
+/// time still ahead. Read at each request, so it ends on its own at that
+/// time; unset, unparseable or past, it is off.
+pub fn demo_open(until: Option<&str>, now: u64) -> bool {
+    until.and_then(parse_rfc3339).is_some_and(|t| now < t)
+}
+
+static DEMO_RECENT: LazyLock<Mutex<HashMap<std::net::IpAddr, Vec<Instant>>>> = LazyLock::new(Default::default);
+
+/// Admits a demo request from `ip` when it sent fewer than `per_hour` in
+/// the last hour. Addresses group by /64 for IPv6, as one host holds a
+/// whole /64.
+pub fn demo_admit(recent: &Mutex<HashMap<std::net::IpAddr, Vec<Instant>>>, ip: Option<std::net::IpAddr>, per_hour: usize, now: Instant) -> bool {
+    let Some(ip) = ip.map(crate::hub::ip_group) else { return false };
+    let mut recent = recent.lock().unwrap();
+    recent.retain(|_, v| {
+        v.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
+        !v.is_empty()
+    });
+    let v = recent.entry(ip).or_default();
+    if v.len() >= per_hour {
+        return false;
+    }
+    v.push(now);
+    true
+}
+
 /// `POST /v1/chat/completions`.
-pub async fn chat(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+pub async fn chat(State(s): State<AppState>, crate::api::ClientIp(ip): crate::api::ClientIp, headers: HeaderMap, body: Body) -> Response {
     let keys = KEYS.current();
-    let Some(holder) = authorise(&keys, &headers) else {
-        return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None);
+    let open = demo_open(std::env::var("HYVERK_DEMO_OPEN_UNTIL").ok().as_deref(), crate::hub::unix_now());
+    let holder = match authorise(&keys, &headers) {
+        Some(h) => h,
+        // The open demo (POOL39): no key at all is the demo key, within its
+        // per-address rate. A wrong key is still refused.
+        None if open && !headers.contains_key(header::AUTHORIZATION) => {
+            if !demo_admit(&DEMO_RECENT, ip, DEMO_PER_IP_HOUR, Instant::now()) {
+                return openai_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "demo limit reached for your address; try again later", Some(600));
+            }
+            DEMO_HOLDER
+        }
+        None => return openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or unknown API key", None),
     };
     let plan = KEYS.plan(holder);
     if let Err(q) = s.hub.ledger.allow(holder, &plan, crate::hub::unix_now()) {
@@ -857,6 +948,52 @@ mod tests {
         assert_eq!(plans["alice"].daily_tokens, Some(9));
         assert_eq!(plans["bob"].plan, crate::credits::Plan::Metered);
         assert!(!plans.contains_key("bad"));
+    }
+
+    /// POOL39: the demo is open only before its end time. Negative
+    /// controls: unset, garbage or past is closed.
+    #[test]
+    fn the_demo_opens_until_its_time() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2026-12-01T18:00:00Z"), Some(1_796_148_000));
+        assert_eq!(parse_rfc3339("2026-12-01T19:00:00+01:00"), Some(1_796_148_000));
+        assert_eq!(parse_rfc3339("2026-12-01T18:00:00.250Z"), Some(1_796_148_000));
+        assert_eq!(parse_rfc3339("2026-13-01T00:00:00Z"), None);
+        let at = 1_796_148_000;
+        assert!(demo_open(Some("2026-12-01T18:00:00Z"), at - 1));
+        assert!(!demo_open(Some("2026-12-01T18:00:00Z"), at), "ends on its own");
+        assert!(!demo_open(None, at));
+        assert!(!demo_open(Some("tomorrow"), at));
+    }
+
+    /// POOL39: a demo address is rate limited per hour, IPv6 by /64.
+    /// Negative control: another address is not held by the first.
+    #[test]
+    fn demo_requests_are_limited_per_address() {
+        let recent = Mutex::new(HashMap::new());
+        let now = Instant::now();
+        let a: std::net::IpAddr = "2001:db8:1:2::10".parse().unwrap();
+        let same64: std::net::IpAddr = "2001:db8:1:2::99".parse().unwrap();
+        let other: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(demo_admit(&recent, Some(a), 2, now));
+        assert!(demo_admit(&recent, Some(same64), 2, now));
+        assert!(!demo_admit(&recent, Some(a), 2, now), "the /64 used its two");
+        assert!(demo_admit(&recent, Some(other), 2, now));
+        assert!(!demo_admit(&recent, None, 2, now), "no address, no demo");
+        assert!(demo_admit(&recent, Some(a), 2, now + Duration::from_secs(3601)), "an hour later");
+    }
+
+    /// POOL39: the demo key runs one request at a time while others pass.
+    #[test]
+    fn the_demo_runs_one_at_a_time() {
+        let q = Queue::with_caps(8, 4);
+        q.set_active_cap(DEMO_HOLDER, 1);
+        let d1 = q.join(DEMO_HOLDER).unwrap();
+        let d2 = q.join(DEMO_HOLDER).unwrap();
+        let _r = q.take(&d1);
+        let k = q.join("reddit-classifier").unwrap();
+        assert!(q.is_first(k.id), "the demo's second waits; the key goes first");
+        assert!(!q.is_first(d2.id));
     }
 
     #[test]

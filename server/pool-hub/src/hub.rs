@@ -2177,6 +2177,21 @@ fn url_host(host: &str) -> String {
     }
 }
 
+/// The address a per-address limit counts: IPv4 as is, IPv6 by its /64,
+/// since one host or one home routes a whole /64 (audit ESC-7).
+pub fn ip_group(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
 pub fn short(node_id: &str) -> &str {
     &node_id[..node_id.len().min(12)]
 }

@@ -25,6 +25,38 @@ GET  https://llm.meshkore.com/v1/models
   cluster fails before answering, another one takes it. A stream broken
   in the middle ends with an `error` event.
 - Answers name the model by its catalog id (`qwen3.6-35b-a3b-q6`).
+- Each key has a plan: our own systems are free and uncapped; other keys
+  have a daily token quota (429 `insufficient_quota` past it, until
+  00:00 UTC), at most 32 requests waiting and 4 running at once. Keys
+  take turns in the queue. `GET /pool/v1/credits` with the key shows
+  its usage. See [Credits](credits.md).
+- Every answer carries `x-request-id`; quote it when reporting a problem.
+
+## Open demo
+
+For a demo stage the operator can open the front door to anyone for a
+while, without a key:
+
+```text
+HYVERK_DEMO_OPEN_UNTIL=2026-12-01T18:00:00Z   # on the hub; RFC 3339
+```
+
+Until that time, a request **without** an `Authorization` header is
+served as the `demo` key:
+
+```bash
+curl -s https://llm.meshkore.com/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":200}'
+```
+
+- 30 requests per address per hour (IPv6 counted by /64), one demo
+  request running at a time, and the demo plan's daily quota for all
+  visitors together. Internal keys are never held behind the demo.
+- A wrong key is still refused; the demo is only for no key at all.
+- At the set time the demo closes on its own. To close it at once,
+  unset the variable (or set a past time) and restart the hub; clusters
+  are adopted back after the restart.
 
 ## Endpoints
 
