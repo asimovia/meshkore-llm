@@ -246,9 +246,9 @@ test("the hero sentence says what the network is doing, from the data", () => {
     traffic: { single_stream_tps: 3.42 },
     clusters: [{ state: "serving", machines: 2, model_name: "Qwen3.6 35B-A3B (Q6_K)", single_stream_tps: 3.42 }],
   };
-  assert.strictEqual(heroSentence(serving), "2 machines holding Qwen3.6 35B-A3B between them, answering at 3.4 tok/s per request.");
+  assert.strictEqual(heroSentence(serving), "The clusters currently run Qwen3.6 35B-A3B · 2 machines hold it between them, answering at 3.4 tok/s per request.");
   const two = { clusters: [serving.clusters[0], { ...serving.clusters[0], machines: 3 }], traffic: {} };
-  assert.match(heroSentence(two), /^5 machines holding Qwen3.6 35B-A3B between them in 2 clusters, answering at 3\.4 tok\/s per request\.$/);
+  assert.match(heroSentence(two), /^The clusters currently run Qwen3.6 35B-A3B · 5 machines hold it between them in 2 clusters, answering at 3\.4 tok\/s per request\.$/);
   const waiting = { clusters: [], waiting: { nodes_lending: 1, lent_bytes: 48 * 2 ** 30, model_name: "Big (Q4_K_M)", footprint_bytes: 120 * 2 ** 30, min_members: 2 } };
   assert.strictEqual(heroSentence(waiting), "1 machine lending 48.0 GiB. Big needs 120 GiB on at least 2 machines.");
   assert.strictEqual(heroSentence({ clusters: [], nodes_total: 0 }), "No machine is connected yet.");

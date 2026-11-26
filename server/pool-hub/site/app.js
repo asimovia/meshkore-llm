@@ -460,7 +460,7 @@ function heroParts(s) {
     const what = models.length === 1 ? models[0] : `${models.length} models`;
     const copies = serving.length > 1 ? ` in ${serving.length} clusters` : "";
     const upTo = new Set(speeds.map((v) => fmtRate(v))).size > 1 ? "up to " : "";
-    const parts = [P(`${machines(members)} holding `), P(what, true), P(` between them${copies}`)];
+    const parts = [P("The clusters currently run "), P(what, true), P(` · ${machines(members)} hold it between them${copies}`)];
     if (speed) parts.push(P(`, answering at ${upTo}`), P(`${fmtRate(speed)} tok/s`, true), P(" per request."));
     else parts.push(P("."));
     return parts;
