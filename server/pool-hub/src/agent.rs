@@ -177,7 +177,7 @@ pub fn public_card(url: &str, serving: bool, model: Option<(&str, &str)>, welcom
             "currency": "credits",
             "credit": "1 credit = 1 token (prompt tokens plus answer tokens)",
             "welcome_credits": welcome_credits,
-            "note": "Credits are not money and cannot be bought, sold or moved. A new caller gets the welcome package once; a machine that lends memory to the network earns more, automatically.",
+            "note": "Credits are not money and cannot be bought, sold or moved. A new caller gets the welcome package once, as one balance for prompt and answer tokens alike. The only way to get more is to lend a machine to the network; it earns automatically.",
         },
         "availability": { "now": serving },
         "auth": {
@@ -271,7 +271,7 @@ pub(crate) fn out_of_credits(b: &Balance) -> Response {
         StatusCode::PAYMENT_REQUIRED,
         Json(json!({ "error": {
             "type": "insufficient_credits",
-            "message": "this key has no credits left. Credits are not sold: lend a machine to the network to earn more (https://meshkore.com/llm#join).",
+            "message": "this key has no credits left. Nothing is for sale: the only way to get more is to lend a machine to the network (https://meshkore.com/llm#join).",
             "credits": b,
         }})),
     )
@@ -337,7 +337,7 @@ fn caller(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, bod
 
 /// What both skills do first. 503 while no cluster serves comes before the
 /// caller is even looked at: a prober with no key learns the pool's state.
-async fn admit(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, body: Body) -> Result<(String, KeyPlan, Bytes), Response> {
+pub(crate) async fn admit(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, body: Body) -> Result<(String, KeyPlan, Bytes), Response> {
     if s.hub.is_draining() || !s.hub.is_serving() {
         return Err(crate::front::not_serving());
     }

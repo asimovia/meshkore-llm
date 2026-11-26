@@ -28,7 +28,8 @@ A caller that signs with its own key (`MeshKore-Sig`, see
   tokens;
 - a welcome package of 50,000 credits, once per person (about thirty to
   forty requests like the ones our own agents send);
-- plus what the node with the same key earned by lending, added by itself;
+- plus what the node with the same key earned by lending, added by itself.
+  Lending is the only way to get more: nothing is for sale;
 - with none left the answer is `402 insufficient_credits`.
 
 Its balance is `GET /pool/v1/credits`, signed the same way. Issued keys

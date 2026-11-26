@@ -2885,6 +2885,43 @@ mod tests {
         (head, worker, gen)
     }
 
+    /// POOL46, standard §27: the agent's skills answer for the pool as it
+    /// is. With no cluster a caller gets 503 whoever it is; once a cluster
+    /// serves, a caller with no signature gets 401 (the route exists, which
+    /// is what a probe checks) and a signed stranger is let in with its
+    /// welcome credits. Negative control: the same signed request is refused
+    /// again when the cluster stops serving.
+    #[tokio::test]
+    async fn the_agent_skills_follow_the_pool() {
+        use crate::agent::{admit, ASK_PATH, SIG_HEADER};
+        use axum::body::Body;
+        use axum::http::{HeaderMap, StatusCode};
+        let hub = hub_with(pair_cfg());
+        let (_tx, feed) = tokio::sync::watch::channel::<Arc<str>>("{}".into());
+        let s = crate::AppState { hub: hub.clone(), relay: hub.relay.clone(), feed };
+        let caller = NodeKey::generate();
+        let ip = Some("192.0.2.77".parse().unwrap());
+        let signed = || {
+            let mut h = HeaderMap::new();
+            h.insert(SIG_HEADER, caller.meshkore_sig("POST", ASK_PATH, b"{}", unix_now()).parse().unwrap());
+            h
+        };
+        let status = |r: Result<_, axum::response::Response>| r.map(|_: (String, crate::credits::KeyPlan, axum::body::Bytes)| ()).map_err(|r| r.status());
+
+        assert_eq!(status(admit(&s, &signed(), ip, ASK_PATH, Body::from("{}")).await), Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!hub.ledger.has_account(&caller.node_id()), "nothing is granted while nothing serves");
+
+        let (head, _worker, _gen) = serving_pair(&hub);
+        assert!(hub.is_serving());
+        assert_eq!(status(admit(&s, &HeaderMap::new(), ip, ASK_PATH, Body::from("{}")).await), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(status(admit(&s, &signed(), ip, ASK_PATH, Body::from("{}")).await), Ok(()));
+        assert_eq!(hub.ledger.balance(&caller.node_id()).balance, crate::agent::POLICY.credits as i64);
+
+        hub.disconnect(&head.id(), head.session);
+        assert!(!hub.is_serving());
+        assert_eq!(status(admit(&s, &signed(), ip, ASK_PATH, Body::from("{}")).await), Err(StatusCode::SERVICE_UNAVAILABLE));
+    }
+
     #[test]
     fn rejects_bad_signature_wrong_protocol_and_bad_fields() {
         let hub = hub(Duration::ZERO);
