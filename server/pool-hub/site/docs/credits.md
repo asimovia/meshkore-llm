@@ -11,8 +11,9 @@ counted and where it is going.
   daily token quota (prompt plus answer); past it the door answers 429
   `insufficient_quota` until 00:00 UTC. `demo` is the open demo link.
 - **Every lending machine** earns from what its cluster's head reports:
-  each token the cluster serves is shared among its members in
-  proportion to the part of the model each one holds. A machine kept out
+  each token the cluster processes, prompt or answer, is shared among its
+  members in proportion to the part of the model each one holds. So what a
+  request costs is what the machines that served it earn. A machine kept out
   of every copy earns nothing.
 - `GET https://llm.meshkore.com/pool/v1/credits` with your key
   (`Authorization: Bearer ...`) shows your usage, plan and today's quota.

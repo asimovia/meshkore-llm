@@ -63,7 +63,6 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
                     front::KEYS.refresh();
                     front::QUEUE.set_uncapped(front::KEYS.internal_holders());
                     h.ledger.set_key_wallets(front::KEYS.wallets());
-                    agent::watch_wallets(&h);
                     h.ledger.flush();
                     h.flush_links();
                     h.history.flush();

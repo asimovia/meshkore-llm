@@ -2747,11 +2747,12 @@ fn gib(bytes: u64) -> f64 {
     (bytes as f64 / hyverk_pool::GIB as f64 * 10.0).round() / 10.0
 }
 
-/// `HYVERK_EARN_PROMPT=1`: machines also earn the prompt tokens their
-/// cluster processed (POOL47). Off unless set: see [`crate::credits::earned_tokens`].
+/// Machines earn the prompt tokens their cluster processed as well as the
+/// ones it generated (operator, 2026-11-26; POOL47). `HYVERK_EARN_PROMPT=0`
+/// goes back to generated tokens only: see [`crate::credits::earned_tokens`].
 fn earn_prompt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("HYVERK_EARN_PROMPT").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")))
+    *ON.get_or_init(|| !std::env::var("HYVERK_EARN_PROMPT").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off")))
 }
 
 pub fn unix_now() -> u64 {
