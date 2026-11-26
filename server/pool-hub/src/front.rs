@@ -94,6 +94,8 @@ pub struct KeyStore {
     plans: std::sync::RwLock<Arc<HashMap<String, KeyPlan>>>,
     /// Holders whose spend a wallet pays (`wallet=mkw_...` in the key file).
     wallets: std::sync::RwLock<Arc<HashMap<String, String>>>,
+    /// Bound holders served even with their wallet in the red (`overdraft`).
+    overdraft: std::sync::RwLock<Arc<std::collections::HashSet<String>>>,
     seen: Mutex<Option<std::time::SystemTime>>,
 }
 
@@ -104,6 +106,7 @@ impl KeyStore {
             keys: std::sync::RwLock::new(Arc::new(parse_keys(builtin))),
             plans: std::sync::RwLock::new(Arc::new(parse_plans(builtin))),
             wallets: std::sync::RwLock::new(Arc::new(parse_wallets(builtin))),
+            overdraft: std::sync::RwLock::new(Arc::new(parse_overdraft(builtin))),
             seen: Mutex::new(None),
         };
         store.refresh();
@@ -133,6 +136,11 @@ impl KeyStore {
         self.wallets.read().unwrap().as_ref().clone()
     }
 
+    /// Bound holders that are never refused for lack of credits (POOL47).
+    pub fn overdraft(&self) -> std::collections::HashSet<String> {
+        self.overdraft.read().unwrap().as_ref().clone()
+    }
+
     /// Holders free of per-key caps.
     pub fn internal_holders(&self) -> Vec<String> {
         self.plans.read().unwrap().iter().filter(|(_, p)| p.is_internal()).map(|(n, _)| n.clone()).collect()
@@ -159,6 +167,7 @@ impl KeyStore {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         *self.plans.write().unwrap() = Arc::new(parse_plans(&text));
         *self.wallets.write().unwrap() = Arc::new(parse_wallets(&text));
+        *self.overdraft.write().unwrap() = Arc::new(parse_overdraft(&text));
     }
 }
 
@@ -225,6 +234,24 @@ pub fn parse_wallets(text: &str) -> HashMap<String, String> {
             }
             let wallet = f.find_map(|x| x.strip_prefix("wallet=")).and_then(crate::credits::parse_wallet)?;
             Some((name.to_string(), wallet))
+        })
+        .collect()
+}
+
+/// The holders whose line carries the word `overdraft` beside a wallet
+/// (POOL47): our own consumers, which must never stop. Such a key is served
+/// with its wallet at zero or below; the debt is booked against the wallet
+/// and its machines' later earnings pay it. Without a valid wallet on the
+/// same line the word means nothing.
+pub fn parse_overdraft(text: &str) -> std::collections::HashSet<String> {
+    let bound = parse_wallets(text);
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let name = f.next()?;
+            (bound.contains_key(name) && f.any(|x| x == "overdraft")).then(|| name.to_string())
         })
         .collect()
 }
@@ -720,10 +747,15 @@ pub(crate) async fn serve(s: AppState, holder: String, plan: KeyPlan, body: Byte
         // An issued key bound to a wallet (POOL47): no free tier and no
         // daily quota; the wallet's balance is the limit.
         let b = s.hub.ledger.balance(&wallet);
-        if b.balance <= 0 {
-            return (crate::agent::out_of_credits(&b), label);
+        // Our own consumers never stop (operator: "que nada se pare"): a
+        // key marked `overdraft` is served in the red, uncapped, and the
+        // wallet carries the debt. Any other bound key stops at zero.
+        if !s.hub.ledger.may_overdraw(holder) {
+            if b.balance <= 0 {
+                return (crate::agent::out_of_credits(&b), label);
+            }
+            left = Some(b.balance as u64);
         }
-        left = Some(b.balance as u64);
     } else if plan.plan == crate::credits::Plan::Credits {
         let b = s.hub.ledger.balance(holder.strip_prefix(crate::credits::ACCOUNT_PREFIX).unwrap_or(holder));
         if b.balance <= 0 {
@@ -1106,6 +1138,9 @@ mod tests {
         let wallets = parse_wallets(&text);
         assert_eq!(wallets.get("ours"), Some(&w));
         assert_eq!(wallets.len(), 1, "{wallets:?}");
+        // `overdraft` counts only beside a wallet that parsed.
+        let od = parse_overdraft(&format!("ours {hash} internal wallet=mkw_{w} overdraft\nplain {hash} wallet=mkw_{w}\nnone {hash} overdraft\nleak {hash} wallet=mkwsec_{w} overdraft\n"));
+        assert_eq!(od, ["ours".to_string()].into_iter().collect());
         // The plan on the line still parses beside the wallet.
         assert!(parse_plans(&text)["ours"].is_internal());
     }

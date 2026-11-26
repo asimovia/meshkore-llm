@@ -368,6 +368,10 @@ pub struct Ledger {
     /// Issued keys bound to a wallet (from the key file, not saved here):
     /// what such a key spends is charged to the wallet.
     key_wallets: Mutex<HashMap<String, String>>,
+    /// Of those, the keys that are served even when the wallet is at zero
+    /// or below (`overdraft` in the key file): the debt is booked and the
+    /// wallet's later earnings pay it.
+    overdraft: Mutex<std::collections::HashSet<String>>,
 }
 
 pub fn utc_day(unix_secs: u64) -> u64 {
@@ -396,7 +400,7 @@ impl Ledger {
                 Err(_) => None,
             })
             .unwrap_or_default();
-        Self { path, state: Mutex::new((data, false)), key_wallets: Mutex::new(HashMap::new()) }
+        Self { path, state: Mutex::new((data, false)), key_wallets: Mutex::new(HashMap::new()), overdraft: Mutex::new(Default::default()) }
     }
 
     pub fn from_env() -> Self {
@@ -439,6 +443,18 @@ impl Ledger {
     /// now. Replaces what was set before.
     pub fn set_key_wallets(&self, map: HashMap<String, String>) {
         *self.key_wallets.lock().unwrap() = map;
+    }
+
+    /// Which bound keys are never refused for lack of credits. Replaces
+    /// what was set before. A key that is not bound to a wallet has nothing
+    /// to overdraw and is not affected by being listed.
+    pub fn set_overdraft(&self, holders: std::collections::HashSet<String>) {
+        *self.overdraft.lock().unwrap() = holders;
+    }
+
+    /// May this bound key go on with its wallet at zero or below?
+    pub fn may_overdraw(&self, holder: &str) -> bool {
+        self.overdraft.lock().unwrap().contains(holder)
     }
 
     /// The wallet an issued key is bound to.

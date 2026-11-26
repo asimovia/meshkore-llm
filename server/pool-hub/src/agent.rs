@@ -673,6 +673,28 @@ mod tests {
         s.hub.ledger.credit(&[("m1".into(), 1)], 5000);
         let (r, _) = crate::front::serve(s.clone(), "meshkore-agents".into(), KeyPlan::internal(), body()).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "paid for; only the empty pool stops it");
+        // Our own wallet never blocks our consumers: marked `overdraft`,
+        // the key is served with the wallet empty and far in the red, and
+        // the debt shows in the balance for later earnings to pay.
+        let ours = "0d".repeat(32);
+        s.hub.ledger.set_key_wallets([("meshkore-agents".to_string(), ours.clone()), ("partner".to_string(), wallet.clone())].into());
+        s.hub.ledger.set_overdraft(["meshkore-agents".to_string()].into_iter().collect());
+        s.hub.ledger.spend("meshkore-agents", 9000, 1000, 1);
+        assert_eq!(s.hub.ledger.balance(&ours).balance, -10_000);
+        let (r, _) = crate::front::serve(s.clone(), "meshkore-agents".into(), KeyPlan::internal(), body()).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "in the red and still let through to the pool");
+        s.hub.ledger.credit(&[("m9".into(), 1)], 0);
+        s.hub.ledger.bind("m9", Some(&ours), 0);
+        s.hub.ledger.credit(&[("m9".into(), 1)], 4000);
+        assert_eq!(s.hub.ledger.balance(&ours).balance, -6000, "earnings pay the debt down");
+        // Negative control: someone else's wallet, bound without the mark,
+        // is refused at zero, as before.
+        s.hub.ledger.spend("partner", 5000, 0, 1);
+        assert!(s.hub.ledger.balance(&wallet).balance <= 0);
+        let (r, _) = crate::front::serve(s.clone(), "partner".into(), KeyPlan::internal(), body()).await;
+        assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+        // And the mark on a key with no wallet changes nothing for others.
+        assert!(!s.hub.ledger.may_overdraw("partner"));
         // Unbound: the old free tier, never asked for credits.
         s.hub.ledger.set_key_wallets(HashMap::new());
         let (r, _) = crate::front::serve(s.clone(), "reddit-classifier".into(), KeyPlan::internal(), body()).await;
