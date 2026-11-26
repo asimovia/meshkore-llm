@@ -2536,10 +2536,13 @@ fn roll_out(
 ) -> (placement::ClusterDecision, Vec<usize>) {
     use std::collections::HashSet;
     // A new plan on the same machines for the same model is the cluster
-    // that already runs: keep it instead of reloading it.
+    // that already runs: keep it instead of reloading it, while its own
+    // shares still fit what each machine lends. Once one does not (its
+    // owner lowered the slider), the new shares replace it (2026-11-26: with
+    // spread every plan has the same machines, and the copy never moved).
     for &i in scope {
         let g = &inner.clusters[i];
-        if g.serving && !decision.keep.contains(&i) {
+        if g.serving && !decision.keep.contains(&i) && placement::still_feasible(&g.plan, candidates) {
             let same = |p: &Plan| {
                 p.model_id == g.plan.model_id
                     && p.members.len() == g.plan.members.len()
@@ -4784,6 +4787,34 @@ mod tests {
         drop(slot);
         hub.inner.lock().unwrap().leases.clear();
         assert_eq!(ask(&mut head), Some(true), "nothing in flight: goes at once");
+    }
+
+    /// A member that lends less than its share (its owner lowered the
+    /// slider) forces a new plan at once, with fill and spread on (the
+    /// same three machines). Negative control: lending as much as before
+    /// keeps the running copy.
+    #[test]
+    fn a_member_lending_less_than_its_share_replans_under_fill() {
+        let mut cfg = pair_cfg();
+        cfg.fill_pct = 85;
+        cfg.use_ram = false;
+        cfg.policy = cfg.policy.clone().with_spread(true);
+        let hub = hub_with(cfg);
+        let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+        bring_up_all(&hub, &mut nodes);
+        let gen = hub.status().generation.unwrap();
+        let head = hub.inner.lock().unwrap().clusters[0].plan.head().to_string();
+        let share = hub.inner.lock().unwrap().clusters[0].plan.members[0].share_bytes;
+        let same = hub.inner.lock().unwrap().nodes[&head].budget_bytes;
+        hub.on_message(&head, ToCoordinator::Lending { lending: true, budget_bytes: same + 1, paused: None, ram_budget_bytes: Some(0) });
+        assert_eq!(hub.status().generation, Some(gen), "still fits: kept");
+        let lower = share * 100 / 85 - GIB; // filled budget below the share
+        hub.on_message(&head, ToCoordinator::Lending { lending: true, budget_bytes: lower, paused: None, ram_budget_bytes: Some(0) });
+        let now = hub.status().generation;
+        assert_ne!(now, Some(gen), "the copy replans");
+        let fresh = hub.inner.lock().unwrap().clusters[0].plan.clone();
+        let head_share = fresh.members.iter().find(|m| m.node_id == head).map(|m| m.share_bytes).unwrap();
+        assert!(head_share * 100 <= lower * 85, "the new share fits what it lends now");
     }
 
     /// A downloading member shows its bytes in the monitor; a ready one
