@@ -34,8 +34,8 @@ power". Before 0.1.5 the battery pause covered Low Power Mode as well.
 Downloads:
 
 - macOS, Apple silicon:
-  [meshkore-llm-0.1.29-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.29-macos-arm64.dmg),
-  sha256 `138ec933d6b807ebbf1536d9151725078fd45b5b8fca4886811357715117e857`.
+  [meshkore-llm-0.1.32-macos-arm64.dmg](https://data.meshkore.com/downloads/meshkore-llm-0.1.32-macos-arm64.dmg),
+  sha256 `3bcebb54dfec54d6e2791a86f98c111e6aa74f81d5345b405d8e81f468ed718b`.
   Signed with a Developer ID and notarized by Apple: drag "MeshKore LLM"
   to Applications and open it.
 - Windows: coming soon. Use the command line below meanwhile.

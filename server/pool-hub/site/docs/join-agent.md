@@ -121,7 +121,7 @@ above are free and never touch that balance.
 curl -s http://127.0.0.1:17080/status                 # this machine, its role, its version
 ```
 
-From node 0.1.31, `curl -s http://127.0.0.1:17080/credits` shows the
+`curl -s http://127.0.0.1:17080/credits` shows the
 balance (granted, earned, spent) and `POST http://127.0.0.1:17080/network/ask`
 with `{"prompt": "..."}` asks the public agent, paid in credits. That call goes out to `POST https://llm.meshkore.com/v1/ask`, signed
 with the node's key: the same call any agent anywhere makes with its own

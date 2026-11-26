@@ -48,7 +48,7 @@ https://meshkore.com/reference/agents/identity.md
 - `GET /pool/v1/credits`, signed the same way, shows your balance.
 
 A machine that lends also has the model on `http://127.0.0.1:17080`, free,
-for its owner (see [Use](use.md)). On that machine (node 0.1.31 or later),
+for its owner (see [Use](use.md)). On that machine,
 `curl -s http://127.0.0.1:17080/credits` shows the balance of its key, and
 `POST http://127.0.0.1:17080/network/ask` with `{"prompt": "..."}` asks the
 network through this public path, signed for you with the node's key.
