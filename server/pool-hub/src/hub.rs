@@ -1108,7 +1108,7 @@ impl PoolHub {
                 // was credited by the earlier hub.
                 if !(first && g.id < first_gen) {
                     let shares: Vec<(String, u64)> = g.plan.members.iter().map(|m| (m.node_id.clone(), m.share_bytes)).collect();
-                    self.ledger.credit(&shares, served);
+                    self.ledger.credit(&shares, crate::credits::earned_tokens(served, d_in, earn_prompt()));
                 }
                 // A head that holds requests does RPC round trips for every
                 // token. None at all for `hung_after` means its engine is
@@ -2347,6 +2347,9 @@ fn validate_hello(h: &Hello) -> Result<(), String> {
     if h.cached_models.len() > 64 || h.cached_models.iter().any(|m| m.len() > 96) {
         return Err("cached_models too long".into());
     }
+    if h.wallet.as_ref().is_some_and(|w| w.len() > 80 || !printable(w)) {
+        return Err("wallet must be a public wallet id".into());
+    }
     if h.peer.as_ref().is_some_and(|p| p.len() > 2048 || !printable(p)) {
         return Err("peer address too long".into());
     }
@@ -2783,6 +2786,13 @@ fn gib(bytes: u64) -> f64 {
     (bytes as f64 / hyverk_pool::GIB as f64 * 10.0).round() / 10.0
 }
 
+/// `HYVERK_EARN_PROMPT=1`: machines also earn the prompt tokens their
+/// cluster processed (POOL47). Off unless set: see [`crate::credits::earned_tokens`].
+fn earn_prompt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HYVERK_EARN_PROMPT").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")))
+}
+
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2866,6 +2876,7 @@ mod tests {
     fn hello(key: &NodeKey, nonce: &str, name: &str, budget_gib: u64) -> Hello {
         Hello {
             caps: None,
+            wallet: None,
             protocol: PROTOCOL_VERSION,
             node_id: key.node_id(),
             sig: key.sign_hello(nonce),

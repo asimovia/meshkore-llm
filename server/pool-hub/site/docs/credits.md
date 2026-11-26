@@ -36,6 +36,28 @@ Its balance is `GET /pool/v1/credits`, signed the same way. Issued keys
 (above) keep their plans. A lender's own machine uses the model on its
 loopback endpoint without spending.
 
+## Wallets
+
+A wallet is a key pair; its public key, written `mkw_` and 64 hex
+characters, is its name. There is nothing to register.
+
+- A machine earns into the wallet named in its settings (`wallet` in
+  `pool.toml`, `--wallet`, or `HYVERK_WALLET`). With none, it earns into its
+  own key. Several machines can name the same wallet.
+- A machine only ever holds the wallet's public id. The secret stays with
+  the person, off every machine that lends.
+- A request signed by a wallet's key spends from it.
+- One welcome package per wallet and per person, however many machines
+  name it.
+- To change wallet, the old one signs a merge into the new one
+  (`POST /pool/v1/credits/merge`, `{"to": "mkw_..."}`): everything it
+  earned moves and its machines earn into the new one from then on.
+  Welcome credits stay where they were given. There is no other way to
+  move credits.
+- A machine may name a different wallet once a day.
+- A lost wallet secret cannot be recovered and what it holds cannot be
+  spent. Point the machines at a new wallet and they keep earning.
+
 ## The idea
 
 - Lending earns credits in proportion to the tokens a machine helps

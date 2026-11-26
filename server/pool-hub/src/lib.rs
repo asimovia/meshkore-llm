@@ -45,6 +45,7 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
     let relay = hub.relay.clone();
     let (feed_tx, feed) = watch::channel::<Arc<str>>(snapshot(&hub));
     front::QUEUE.set_uncapped(front::KEYS.internal_holders());
+    hub.ledger.set_key_wallets(front::KEYS.wallets());
 
     agent::spawn_heartbeat(hub.clone(), shutdown.clone());
 
@@ -61,6 +62,8 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
                     r.sweep();
                     front::KEYS.refresh();
                     front::QUEUE.set_uncapped(front::KEYS.internal_holders());
+                    h.ledger.set_key_wallets(front::KEYS.wallets());
+                    agent::watch_wallets(&h);
                     h.ledger.flush();
                     h.flush_links();
                     h.history.flush();

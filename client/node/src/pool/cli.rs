@@ -25,6 +25,9 @@ Options:
                      or HYVERK_STATE_DIR)
   --engine-dir DIR   Folder with llama-server and ggml-rpc-server
   --api-port PORT    Local API port (default 17080)
+  --wallet ID        Wallet this node earns credits into: mkw_ and 64 hex
+                     characters, a public id (or HYVERK_WALLET). Without
+                     it the node earns into its own key
   --lend, --no-lend  Switch lending on or off now (saved). Without either,
                      the saved choice stands; a first start does not lend
   --pause-on-battery on|off
@@ -45,6 +48,7 @@ pub struct PoolArgs {
     pub state_dir: Option<PathBuf>,
     pub engine_dir: Option<PathBuf>,
     pub api_port: Option<u16>,
+    pub wallet: Option<String>,
     /// `--lend` / `--no-lend`: `None` keeps the saved choice.
     pub lend: Option<bool>,
     pub pause_on_battery: Option<bool>,
@@ -66,6 +70,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<PoolArgs, S
             "--name" => out.name = Some(value()?),
             "--state-dir" => out.state_dir = Some(PathBuf::from(value()?)),
             "--engine-dir" => out.engine_dir = Some(PathBuf::from(value()?)),
+            "--wallet" => out.wallet = Some(value()?),
             "--api-port" => out.api_port = Some(value()?.parse().map_err(|_| "--api-port must be a port number")?),
             "--lend" => {
                 out.lend = Some(match inline.as_deref() {
@@ -139,6 +144,12 @@ pub fn node_config(args: &PoolArgs, env_hub: Option<String>, env_state: Option<S
     if let Some(p) = args.api_port {
         node.pool.local_api_port = p;
     }
+    // Flag, then HYVERK_WALLET (the desktop app has no flags), then pool.toml.
+    let wallet = args.wallet.clone().or_else(|| std::env::var("HYVERK_WALLET").ok().filter(|w| !w.trim().is_empty())).or(node.pool.wallet.take());
+    node.pool.wallet = match wallet {
+        Some(w) => Some(wallet_id(&w)?),
+        None => None,
+    };
     if args.pause_on_low_power.is_some() {
         node.pool.pause_on_low_power = args.pause_on_low_power;
     }
@@ -146,6 +157,21 @@ pub fn node_config(args: &PoolArgs, env_hub: Option<String>, env_state: Option<S
         node.pool.pause_on_battery = args.pause_on_battery;
     }
     Ok(node)
+}
+
+/// A wallet setting as the hub wants it: `mkw_` and the public key in hex.
+/// A secret pasted here by mistake is refused with a message that says so,
+/// instead of being sent to the hub in a hello.
+pub fn wallet_id(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.starts_with("mkwsec_") {
+        return Err("wallet: that is a wallet SECRET. A node only needs the public id (mkw_...). Remove the secret from this machine.".into());
+    }
+    let hex_part = s.strip_prefix("mkw_").ok_or("wallet must be a public wallet id: mkw_ and 64 hex characters")?;
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("wallet must be a public wallet id: mkw_ and 64 hex characters".into());
+    }
+    Ok(format!("mkw_{}", hex_part.to_ascii_lowercase()))
 }
 
 /// Host name cut to the hub's 48 character limit.
@@ -162,6 +188,22 @@ fn host_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// POOL47: only a public wallet id is ever taken. Negative controls: a
+    /// secret, a bare key and a short id are refused.
+    #[test]
+    fn wallet_setting_takes_a_public_id_and_refuses_a_secret() {
+        let hex64 = "AB".repeat(32);
+        assert_eq!(wallet_id(&format!(" mkw_{hex64} ")), Ok(format!("mkw_{}", hex64.to_lowercase())));
+        assert!(wallet_id(&format!("mkwsec_{hex64}")).unwrap_err().contains("SECRET"));
+        assert!(wallet_id(&hex64).is_err(), "a bare key could be a secret: refused");
+        assert!(wallet_id("mkw_abcd").is_err());
+        let a = parse_args(["--wallet".to_string(), format!("mkw_{hex64}")]).unwrap();
+        let c = node_config(&a, None, Some(std::env::temp_dir().join("hyverk-wallet-test").to_string_lossy().into())).unwrap();
+        assert_eq!(c.pool.wallet, Some(format!("mkw_{}", hex64.to_lowercase())));
+        let bad = parse_args(["--wallet".to_string(), format!("mkwsec_{hex64}")]).unwrap();
+        assert!(node_config(&bad, None, Some(std::env::temp_dir().join("hyverk-wallet-test").to_string_lossy().into())).is_err());
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
