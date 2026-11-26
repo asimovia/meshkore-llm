@@ -162,7 +162,7 @@ impl Session {
     /// Tell the hub whether the disk holds the assigned model (POOL41).
     fn tell_disk(&self) {
         if let Some(tx) = self.rt.updates.to_hub.lock().unwrap().as_ref() {
-            let _ = tx.send(ToCoordinator::DiskShort(super::models::disk_short()));
+            let _ = tx.send(ToCoordinator::DiskShort { short: super::models::disk_short() });
         }
     }
 

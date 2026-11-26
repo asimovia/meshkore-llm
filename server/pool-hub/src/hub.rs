@@ -936,7 +936,7 @@ impl PoolHub {
         }
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
-            ToCoordinator::DiskShort(d) => {
+            ToCoordinator::DiskShort { short: d } => {
                 if let Some(n) = inner.nodes.get_mut(node_id) {
                     if n.disk_short != d {
                         if let Some(d) = &d {
@@ -4728,9 +4728,9 @@ mod tests {
         let hub = hub_with(pair_cfg());
         let (head, _worker, _gen) = serving_pair(&hub);
         let d = hyverk_pool::protocol::DiskShort { needs_free_bytes: 86 * GIB, free_bytes: Some(7 * GIB), volume: "C:".into() };
-        hub.on_message(&head.id(), ToCoordinator::DiskShort(Some(d.clone())));
+        hub.on_message(&head.id(), ToCoordinator::DiskShort { short: Some(d.clone()) });
         assert_eq!(hub.stats().nodes.iter().find_map(|n| n.disk_short.clone()), Some(d));
-        hub.on_message(&head.id(), ToCoordinator::DiskShort(None));
+        hub.on_message(&head.id(), ToCoordinator::DiskShort { short: None });
         assert!(hub.stats().nodes.iter().all(|n| n.disk_short.is_none()));
     }
 
