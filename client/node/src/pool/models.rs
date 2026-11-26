@@ -288,6 +288,7 @@ impl ModelStore {
                 needs_free_bytes: need,
                 free_bytes: disk_space(&self.dir).map(|(f, _)| f),
                 volume: volume_of(&self.dir),
+                over_link: false,
             }));
             warn!(
                 model = %model.id,
@@ -692,6 +693,13 @@ pub fn volume_of(dir: &Path) -> String {
 /// The model the hub assigned does not fit this disk (POOL41): what
 /// `/status` and the hub show the owner. One store per process.
 static SHORT: Mutex<Option<hyverk_pool::protocol::DiskShort>> = Mutex::new(None);
+
+/// The node serves without the model on disk (a worker over the link).
+pub fn short_over_link() {
+    if let Some(s) = SHORT.lock().unwrap().as_mut() {
+        s.over_link = true;
+    }
+}
 
 pub fn disk_short() -> Option<hyverk_pool::protocol::DiskShort> {
     SHORT.lock().unwrap().clone()

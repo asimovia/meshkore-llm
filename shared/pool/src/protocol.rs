@@ -116,6 +116,10 @@ pub struct DiskShort {
     pub free_bytes: Option<u64>,
     /// The disk: a drive (`C:`) or a mount point (`/`), never a full path.
     pub volume: String,
+    /// The node serves anyway, its share coming over the link (a worker):
+    /// information for the owner, not a fault. Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over_link: bool,
 }
 
 /// What a node reports in [`ToCoordinator::UpdateCheck`].
@@ -673,7 +677,7 @@ mod tests {
     /// Negative control: the shape that broke it fails to serialize.
     #[test]
     fn every_node_message_round_trips() {
-        let short = DiskShort { needs_free_bytes: 1, free_bytes: None, volume: "C:".into() };
+        let short = DiskShort { needs_free_bytes: 1, free_bytes: None, volume: "C:".into(), over_link: true };
         let msgs = vec![
             ToCoordinator::DiskShort { short: Some(short) },
             ToCoordinator::DiskShort { short: None },

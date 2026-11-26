@@ -354,3 +354,13 @@ test("hardware and system read what the node reports, else the kind", () => {
   assert.strictEqual(systemText({ os: "windows", caps: { os_version: "Windows 11 (26100)" } }), "Windows 11 (26100)");
   assert.strictEqual(systemText({ os: "macos" }), "macOS");
 });
+
+test("disk text over the link is information, not a fault", () => {
+  const { diskText, nodeStatus } = require("../app.js");
+  const d = { needs_free_bytes: 87.4e9, free_bytes: 10e9, volume: "C:", over_link: true };
+  assert.match(diskText(d), /^serving its share over the link; 87.4 GB free on C: would let it keep the full model/);
+  const clusters = [{ generation: 1, state: "serving" }];
+  assert.equal(nodeStatus({ cluster: 1, engine: "ready", disk_short: d }, clusters).group, "active");
+  // Negative control: a node that cannot serve without the disk is a fault.
+  assert.equal(nodeStatus({ cluster: 1, engine: "ready", disk_short: { ...d, over_link: false } }, clusters).group, "error");
+});

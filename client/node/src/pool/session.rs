@@ -667,6 +667,8 @@ impl Session {
                         missing_gib = missing / GIB,
                         "No room on disk for the model; the share comes over the link"
                     );
+                    super::models::short_over_link();
+                    self.tell_disk();
                     // The models the pool no longer serves go anyway: the
                     // engine caches what it receives (ggml-rpc-server -c), and
                     // that cache needs room so the next start reads it from
