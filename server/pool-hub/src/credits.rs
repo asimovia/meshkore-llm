@@ -32,9 +32,88 @@ pub const INTERNAL_HOLDERS: &[&str] = &["reddit-classifier", "meshkore-agents"];
 pub const DEFAULT_DAILY_TOKENS: u64 = 200_000;
 /// Daily token quota of the demo key.
 pub const DEMO_DAILY_TOKENS: u64 = 100_000;
-/// Credits a signed caller gets the first time it is seen (POOL46): enough
-/// for about fifty requests of 2,000 tokens.
-pub const FREE_CREDITS: u64 = 100_000;
+/// Credits in the welcome package (POOL46): measured on the hub, a request
+/// of ours is about 1,150 prompt tokens and 150 of answer, so this is some
+/// thirty to forty of them. One credit is one token, prompt and answer.
+pub const WELCOME_CREDITS: u64 = 50_000;
+
+/// Who gets a welcome package, and how often. The package is meant once
+/// per person; a person is approximated by the network they call from
+/// (and the key they sign with), so the limits are per network.
+///
+/// The defaults below are deliberately plain. The values a deployment runs
+/// with come from the environment (`HYVERK_WELCOME_*`), set as secrets and
+/// written down nowhere public: knowing them only helps someone farm
+/// packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WelcomePolicy {
+    pub credits: u64,
+    /// Seconds a network waits after one package before another key from
+    /// it may get one.
+    pub cooldown_secs: u64,
+    /// Packages one network may get inside `window_secs`.
+    pub per_network: u32,
+    pub window_secs: u64,
+    /// Packages given in a UTC day, to everyone.
+    pub per_day: u32,
+    /// Requests paid in credits one network may send in an hour.
+    pub calls_per_hour: u32,
+}
+
+impl Default for WelcomePolicy {
+    fn default() -> Self {
+        Self { credits: WELCOME_CREDITS, cooldown_secs: 3600, per_network: 2, window_secs: 30 * 86_400, per_day: 200, calls_per_hour: 240 }
+    }
+}
+
+impl WelcomePolicy {
+    /// The defaults, each replaced by its `HYVERK_WELCOME_*` variable when
+    /// that holds a number.
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        let num = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        Self {
+            credits: num("HYVERK_WELCOME_CREDITS").unwrap_or(d.credits),
+            cooldown_secs: num("HYVERK_WELCOME_COOLDOWN_SECS").unwrap_or(d.cooldown_secs),
+            per_network: num("HYVERK_WELCOME_PER_NETWORK").map_or(d.per_network, |v| v as u32),
+            window_secs: num("HYVERK_WELCOME_WINDOW_SECS").unwrap_or(d.window_secs),
+            per_day: num("HYVERK_WELCOME_PER_DAY").map_or(d.per_day, |v| v as u32),
+            calls_per_hour: num("HYVERK_WELCOME_CALLS_PER_HOUR").map_or(d.calls_per_hour, |v| v as u32),
+        }
+    }
+}
+
+/// The network an address belongs to for the welcome rules: the /24 of an
+/// IPv4 address, the /64 of an IPv6 one (one subscriber routes a whole
+/// /64). An unknown address is one network shared by all of them.
+pub fn network_of(ip: Option<std::net::IpAddr>) -> String {
+    use std::net::IpAddr;
+    match ip.map(|ip| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }) {
+        Some(IpAddr::V4(a)) => {
+            let o = a.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        Some(IpAddr::V6(a)) => {
+            let s = a.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        None => "unknown".to_string(),
+    }
+}
+
+/// What asking for a welcome package came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Welcome {
+    /// Given now.
+    Granted,
+    /// This key had its package before.
+    Already,
+    /// Not now: this network had its share, or today's packages are gone.
+    Refused,
+}
 /// Prefix of a signed caller's entry in [`LedgerData::keys`], so its usage
 /// never collides with the name of an issued key.
 pub const ACCOUNT_PREFIX: &str = "mk:";
@@ -161,6 +240,13 @@ pub struct LedgerData {
     pub nodes: HashMap<String, NodeCredit>,
     #[serde(default)]
     pub accounts: HashMap<String, Account>,
+    /// When each network got a welcome package, newest last. The key is a
+    /// salted hash of the network ([`network_of`]): the ledger holds no
+    /// address, and the hash means nothing without this file's salt.
+    #[serde(default)]
+    pub networks: HashMap<String, Vec<u64>>,
+    #[serde(default)]
+    pub network_salt: String,
 }
 
 /// Why a request is refused before it queues.
@@ -259,16 +345,41 @@ impl Ledger {
         self.state.lock().unwrap().0.accounts.contains_key(pubkey)
     }
 
-    /// Open the account of `pubkey` with `credits` free ones. False, and
-    /// nothing changes, when it already has one: the grant is once per key.
-    pub fn grant(&self, pubkey: &str, credits: u64, unix_secs: u64) -> bool {
+    /// Give `pubkey` its welcome package if it never had one and its
+    /// network (see [`network_of`]) is inside `policy`. Once per key, for
+    /// good; per network, what the policy allows. Decided and written under
+    /// one lock, so two requests at once cannot both be first.
+    pub fn welcome(&self, pubkey: &str, network: &str, policy: &WelcomePolicy, unix_secs: u64) -> Welcome {
         let mut st = self.state.lock().unwrap();
         if st.0.accounts.contains_key(pubkey) {
-            return false;
+            return Welcome::Already;
         }
-        st.0.accounts.insert(pubkey.to_string(), Account { granted: credits, first_seen: unix_secs });
+        let today = utc_day(unix_secs);
+        let given_today = st.0.accounts.values().filter(|a| utc_day(a.first_seen) == today).count();
+        if given_today >= policy.per_day as usize {
+            return Welcome::Refused;
+        }
+        if st.0.network_salt.is_empty() {
+            st.0.network_salt = hyverk_pool::identity::random_secret();
+        }
+        let tag = {
+            use sha2::{Digest, Sha256};
+            hex::encode(&Sha256::digest(format!("{}:{network}", st.0.network_salt).as_bytes())[..16])
+        };
+        let since = unix_secs.saturating_sub(policy.window_secs);
+        let seen = st.0.networks.entry(tag).or_default();
+        seen.retain(|t| *t > since);
+        let cooling = seen.last().is_some_and(|last| unix_secs < last.saturating_add(policy.cooldown_secs));
+        if cooling || seen.len() >= policy.per_network as usize {
+            if seen.is_empty() {
+                st.0.networks.retain(|_, v| !v.is_empty());
+            }
+            return Welcome::Refused;
+        }
+        seen.push(unix_secs);
+        st.0.accounts.insert(pubkey.to_string(), Account { granted: policy.credits, first_seen: unix_secs });
         st.1 = true;
-        true
+        Welcome::Granted
     }
 
     /// What the signed caller `pubkey` has: its grant, plus what the node
@@ -365,15 +476,16 @@ mod tests {
     fn account_balance_is_grant_plus_earned_minus_spent() {
         let l = Ledger::open(None);
         assert_eq!(l.balance("aa"), Balance::default(), "unknown key has nothing");
-        assert!(l.grant("aa", FREE_CREDITS, 10));
-        assert!(!l.grant("aa", FREE_CREDITS, 11), "the grant is once per key");
+        let p = WelcomePolicy::default();
+        assert_eq!(l.welcome("aa", "198.51.100.0/24", &p, 10), Welcome::Granted);
+        assert_eq!(l.welcome("aa", "203.0.113.0/24", &p, 11), Welcome::Already, "once per key, from anywhere");
         assert!(l.has_account("aa") && !l.has_account("bb"));
         // The node with the same key serves: 1000 tokens, holding 3/4 of the model.
         l.credit(&[("aa".to_string(), 3), ("cc".to_string(), 1)], 1000);
         l.spend(&account_holder("aa"), 400, 100, 20);
         let b = l.balance("aa");
-        assert_eq!((b.granted, b.earned, b.spent), (FREE_CREDITS, 750, 500));
-        assert_eq!(b.balance, FREE_CREDITS as i64 + 250);
+        assert_eq!((b.granted, b.earned, b.spent), (WELCOME_CREDITS, 750, 500));
+        assert_eq!(b.balance, WELCOME_CREDITS as i64 + 250);
         // A node that only lends, never granted: it can spend what it earned.
         assert_eq!(l.balance("cc").balance, 250);
         // Spending past the balance shows as a negative balance, not a wrap.
@@ -390,9 +502,68 @@ mod tests {
         let path = dir.path().join("credits.json");
         std::fs::write(&path, r#"{"keys":{},"nodes":{}}"#).unwrap();
         let l = Ledger::open(Some(path.clone()));
-        assert!(l.grant("aa", 7, 1));
+        let p = WelcomePolicy { credits: 7, ..WelcomePolicy::default() };
+        assert_eq!(l.welcome("aa", "198.51.100.0/24", &p, 1), Welcome::Granted);
         l.flush();
-        assert_eq!(Ledger::open(Some(path)).balance("aa").granted, 7);
+        let again = Ledger::open(Some(path.clone()));
+        assert_eq!(again.balance("aa").granted, 7);
+        // A restart forgets neither the key nor the network: the same
+        // network asking with a new key right after is still cooling down.
+        assert_eq!(again.welcome("aa", "198.51.100.0/24", &p, 2), Welcome::Already);
+        assert_eq!(again.welcome("bb", "198.51.100.0/24", &p, 2), Welcome::Refused);
+        // The file holds no address, only a salted tag.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("198.51.100"), "{text}");
+    }
+
+    /// The package is once per person, a person being a network. Negative
+    /// controls, each of which must be refused: a second key from the same
+    /// network inside the cooldown; a key past the network's share once the
+    /// cooldown is over; a key when the day's packages are gone. And the
+    /// ones that must pass: another network, and the same network after its
+    /// window has moved on.
+    #[test]
+    fn welcome_is_once_per_network_within_the_policy() {
+        let p = WelcomePolicy { credits: 10, cooldown_secs: 100, per_network: 2, window_secs: 1000, per_day: 50, calls_per_hour: 1 };
+        let l = Ledger::open(None);
+        let net = "198.51.100.0/24";
+        assert_eq!(l.welcome("k1", net, &p, 1000), Welcome::Granted);
+        assert_eq!(l.welcome("k2", net, &p, 1050), Welcome::Refused, "cooling down");
+        assert!(!l.has_account("k2"), "a refused key leaves no account");
+        assert_eq!(l.welcome("k9", "203.0.113.0/24", &p, 1050), Welcome::Granted, "another network is another person");
+        assert_eq!(l.welcome("k2", net, &p, 1100), Welcome::Granted, "after the cooldown, the second of two");
+        assert_eq!(l.welcome("k3", net, &p, 1300), Welcome::Refused, "this network had its share");
+        assert_eq!(l.welcome("k3", net, &p, 1999), Welcome::Refused, "still inside the window");
+        assert_eq!(l.welcome("k3", net, &p, 2200), Welcome::Granted, "the window moved on");
+        assert_eq!(l.balance("k3").granted, 10);
+
+        // The day's packages: two, then no more for anyone.
+        let day = WelcomePolicy { per_day: 2, ..p };
+        let l = Ledger::open(None);
+        assert_eq!(l.welcome("a", "10.0.1.0/24", &day, 86_400), Welcome::Granted);
+        assert_eq!(l.welcome("b", "10.0.2.0/24", &day, 86_401), Welcome::Granted);
+        assert_eq!(l.welcome("c", "10.0.3.0/24", &day, 86_402), Welcome::Refused);
+        assert_eq!(l.welcome("c", "10.0.3.0/24", &day, 2 * 86_400), Welcome::Granted, "next day");
+    }
+
+    /// A person is their /24 or their /64, not one address.
+    #[test]
+    fn a_network_is_a_slash_24_or_a_slash_64() {
+        let n = |s: &str| network_of(Some(s.parse().unwrap()));
+        assert_eq!(n("198.51.100.7"), "198.51.100.0/24");
+        assert_eq!(n("198.51.100.250"), n("198.51.100.7"));
+        assert_ne!(n("198.51.101.7"), n("198.51.100.7"));
+        assert_eq!(n("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+        assert_eq!(n("2001:db8:1:2:ffff:ffff:ffff:ffff"), n("2001:db8:1:2::1"));
+        assert_ne!(n("2001:db8:1:3::1"), n("2001:db8:1:2::1"));
+        assert_eq!(n("::ffff:198.51.100.9"), "198.51.100.0/24", "IPv4 seen through IPv6 is the same network");
+        assert_eq!(network_of(None), "unknown");
+    }
+
+    #[test]
+    fn welcome_policy_reads_numbers_and_keeps_defaults() {
+        assert_eq!(WelcomePolicy::default().credits, WELCOME_CREDITS);
+        assert_eq!(WELCOME_CREDITS, 50_000);
     }
 
     #[test]

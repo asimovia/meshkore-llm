@@ -66,6 +66,8 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/v1/completions", post(proxy))
         .route("/v1/models", get(models))
         .route("/status", get(status))
+        .route("/credits", get(credits))
+        .route("/network/ask", post(network_ask))
         .route("/control/settings", post(update_settings))
         .route("/control/shutdown", post(shutdown))
         .route("/control/update", post(update_now))
@@ -74,6 +76,51 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .layer(middleware::from_fn(loopback_only))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(rt)
+}
+
+/// One call to the hub's agent surface, signed with this node's key (the
+/// MeshKore network's identity header). The hub's answer comes back as it
+/// is: status and JSON.
+async fn hub_signed(rt: &Runtime, method: reqwest::Method, path: &str, body: Vec<u8>) -> Response {
+    let sig = rt.key.meshkore_sig(method.as_str(), path, &body, super::unix_now());
+    let sent = rt
+        .control_http
+        .request(method, format!("{}{path}", rt.coordinator))
+        .header("content-type", "application/json")
+        .header("meshkore-sig", sig)
+        .timeout(Duration::from_secs(30 * 60))
+        .body(body)
+        .send()
+        .await;
+    match sent {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            match resp.bytes().await {
+                Ok(b) => (status, [(header::CONTENT_TYPE, "application/json")], b).into_response(),
+                Err(e) => error_json(StatusCode::BAD_GATEWAY, &format!("hub answer cut: {e}")),
+            }
+        }
+        Err(e) => error_json(StatusCode::BAD_GATEWAY, &format!("hub unreachable: {e}")),
+    }
+}
+
+fn error_json(code: StatusCode, msg: &str) -> Response {
+    (code, Json(serde_json::json!({ "error": { "message": msg } }))).into_response()
+}
+
+/// `GET /credits`: what this node's key holds on the network (welcome
+/// package, earned by lending, spent). One credit is one token. Requests
+/// to this machine's own `/v1/chat/completions` are free and not in it.
+async fn credits(State(rt): State<Arc<Runtime>>) -> Response {
+    hub_signed(&rt, reqwest::Method::GET, "/pool/v1/credits", Vec::new()).await
+}
+
+/// `POST /network/ask`: ask the network as the MeshKore agent it is
+/// (`POST <hub>/v1/ask`), signed with this node's key and paid with its
+/// credits. For checking the public path from the machine that lends; a
+/// program on this machine normally uses `/v1/chat/completions`, free.
+async fn network_ask(State(rt): State<Arc<Runtime>>, body: Bytes) -> Response {
+    hub_signed(&rt, reqwest::Method::POST, "/v1/ask", body.to_vec()).await
 }
 
 async fn loopback_only(req: Request, next: Next) -> Response {

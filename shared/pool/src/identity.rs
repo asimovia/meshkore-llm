@@ -71,6 +71,18 @@ impl NodeKey {
         self.sign(&hello_message(nonce, &self.node_id()))
     }
 
+    /// The value of a `MeshKore-Sig` header for this request: the identity
+    /// header of the MeshKore network, which the hub's agent surface takes
+    /// (POOL46). A node signs with the same key it joins the pool with, so
+    /// the credits it earned are the ones it spends.
+    pub fn meshkore_sig(&self, method: &str, path: &str, body: &[u8], ts: u64) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let nonce = random_nonce();
+        let sig = self.signing.sign(meshkore_canonical(method, path, body, ts, &nonce).as_bytes());
+        format!("v1 {} {ts} {nonce} {}", b64.encode(self.signing.verifying_key().to_bytes()), b64.encode(sig.to_bytes()))
+    }
+
     pub fn sign_request(&self, method: &str, path: &str, body: &[u8], ts: u64) -> SignedRequest {
         let nonce = random_nonce();
         let node = self.node_id();
@@ -136,6 +148,11 @@ pub fn random_secret() -> String {
 
 fn hello_message(nonce: &str, node_id: &str) -> Vec<u8> {
     format!("hyverk-hello-v1\n{nonce}\n{node_id}").into_bytes()
+}
+
+/// What a `MeshKore-Sig` signs: `MK1`, method, path, body hash, time, nonce.
+pub fn meshkore_canonical(method: &str, path: &str, body: &[u8], ts: u64, nonce: &str) -> String {
+    format!("MK1\n{method}\n{path}\n{}\n{ts}\n{nonce}", hex::encode(Sha256::digest(body)))
 }
 
 fn request_message(method: &str, path: &str, ts: u64, nonce: &str, body: &[u8]) -> Vec<u8> {
