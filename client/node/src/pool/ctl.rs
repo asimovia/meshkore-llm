@@ -22,6 +22,7 @@ Commands:
   ram F              Share of free RAM to lend next to the GPU, 0 to 0.9
   battery on|off     Pause lending on battery (saved)
   update             Check for an update now (headless installs)
+  wallet ID          Earn into this wallet from now on (mkw_…, saved)
   logs               Where the logs are
   wait [SECS]        Wait until the node is connected to the hub (default 120)";
 
@@ -84,6 +85,10 @@ pub async fn ctl(args: Vec<String>) -> Result<(), String> {
         Some("ram") => post("/control/settings", serde_json::json!({ "ram_fraction": fraction(rest.get(1))? })).await?,
         Some("battery") => post("/control/settings", serde_json::json!({ "pause_on_battery": on_off(rest.get(1))? })).await?,
         Some("update") => post("/control/update", serde_json::json!({})).await?,
+        Some("wallet") => {
+            let w = rest.get(1).ok_or("wallet needs an id: mkw_ and 64 hex")?;
+            post("/control/wallet", serde_json::json!({ "wallet": w })).await?
+        }
         Some("logs") => get("/status").await?.get("logs").cloned().unwrap_or_default(),
         Some("wait") => {
             let secs: u64 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(120);

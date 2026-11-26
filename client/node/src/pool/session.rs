@@ -300,7 +300,7 @@ impl Session {
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
             running: self.running_report(),
             caps: Some(super::host::caps(self.store.disk_free_bytes())),
-            wallet: self.rt.wallet.clone(),
+            wallet: self.rt.wallet.read().unwrap().clone(),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -333,6 +333,11 @@ impl Session {
         let result = loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),
+                // A new wallet: start the session again so the hello says it.
+                _ = self.rt.rejoin.notified() => {
+                    info!("Rejoining the hub with a new wallet");
+                    break Ok(());
+                }
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Vec::new())).await.is_err() {
                         break Err("ping failed".into());

@@ -53,14 +53,25 @@ const ROUTE_TTL: Duration = Duration::from_secs(30);
 /// being refused there.
 pub const REMOTE_SLOTS: usize = 4;
 
+/// The wallet the owner set through the local API, if it parses.
+fn saved_wallet(state: &StateDir) -> Option<String> {
+    let text = std::fs::read_to_string(state.root().join("wallet")).ok()?;
+    cli::wallet_id(text.trim()).ok()
+}
+
 /// State shared by the session and the local API.
 pub struct Runtime {
     pub key: NodeKey,
     pub node_id: String,
     pub name: String,
     pub coordinator: String,
-    /// The wallet this node earns into, as a public id (POOL47).
-    pub wallet: Option<String>,
+    /// The wallet this node earns into, as a public id (POOL47): the flag,
+    /// `HYVERK_WALLET` or pool.toml when set, else what the owner set
+    /// through the local API (`<state>/wallet`).
+    pub wallet: RwLock<Option<String>>,
+    /// Ends the hub session so the next hello carries a new setting (the
+    /// wallet); the engine is kept and handed back.
+    pub rejoin: tokio::sync::Notify,
     pub host: HostMemory,
     /// System RAM free when the node started; RAM lending is a share of it.
     pub free_ram_bytes: u64,
@@ -138,6 +149,16 @@ impl Runtime {
     /// Budget at the current fraction, whether or not lending is on.
     pub fn budget_if_lending(&self) -> u64 {
         budget::lend_budget(&self.host, self.settings.borrow().memory_fraction)
+    }
+
+    /// Earn into `wallet` from now on (`mkw_…`, a public id): saved, and
+    /// the hub session starts again so the hub hears it. The engine stays.
+    pub fn set_wallet(&self, wallet: &str) -> Result<String, String> {
+        let id = cli::wallet_id(wallet)?;
+        std::fs::write(self.state_dir.root().join("wallet"), format!("{id}\n")).map_err(|e| e.to_string())?;
+        *self.wallet.write().unwrap() = Some(id.clone());
+        self.rejoin.notify_one();
+        Ok(id)
     }
 
     pub fn update_settings(
@@ -340,7 +361,8 @@ pub async fn run_pool_node(
         key,
         name: config.name.clone(),
         coordinator,
-        wallet: config.pool.wallet.clone(),
+        wallet: RwLock::new(config.pool.wallet.clone().or_else(|| saved_wallet(&state_dir))),
+        rejoin: tokio::sync::Notify::new(),
         host,
         free_ram_bytes: host::free_ram_bytes(),
         state_dir,
@@ -442,6 +464,18 @@ pub async fn run_pool_node(
 
 #[cfg(test)]
 mod tests {
+    /// The wallet set through the local API comes back after a restart;
+    /// a file that does not hold a wallet id is ignored (negative control).
+    #[test]
+    fn a_saved_wallet_survives_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let state = StateDir::new(d.path().to_path_buf()).unwrap();
+        let id = format!("mkw_{}", "ab".repeat(32));
+        std::fs::write(state.root().join("wallet"), format!("{id}\n")).unwrap();
+        assert_eq!(saved_wallet(&state), Some(id));
+        std::fs::write(state.root().join("wallet"), "mkwsec_not-a-public-id").unwrap();
+        assert_eq!(saved_wallet(&state), None);
+    }
     use super::power::PowerState;
     use super::*;
 

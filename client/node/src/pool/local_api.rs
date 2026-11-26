@@ -72,6 +72,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/control/shutdown", post(shutdown))
         .route("/control/update", post(update_now))
         .route("/control/update-turn", post(update_turn))
+        .route("/control/wallet", post(set_wallet))
         .route("/control/update-report", post(update_report))
         .layer(middleware::from_fn(loopback_only))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -260,7 +261,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
     let view = rt.view.read().unwrap().clone();
     Json(serde_json::json!({
         "node_id": rt.node_id,
-        "wallet": rt.wallet,
+        "wallet": *rt.wallet.read().unwrap(),
         "name": rt.name,
         "version": crate::VERSION,
         "host": rt.host,
@@ -324,6 +325,22 @@ async fn update_now(State(rt): State<Arc<Runtime>>) -> Response {
     info!("Update check requested through the local API");
     rt.updates.kick.notify_one();
     Json(serde_json::json!({ "checking": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct WalletRequest {
+    wallet: String,
+}
+
+/// Earn into this wallet from now on (POOL47), without a restart.
+async fn set_wallet(State(rt): State<Arc<Runtime>>, Json(req): Json<WalletRequest>) -> Response {
+    match rt.set_wallet(&req.wallet) {
+        Ok(id) => {
+            info!(wallet = %id, "Wallet set through the local API");
+            Json(serde_json::json!({ "wallet": id })).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, &e),
+    }
 }
 
 #[derive(Deserialize)]
