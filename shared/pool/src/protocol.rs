@@ -97,7 +97,14 @@ pub enum ToCoordinator {
     /// The node has no room on its disk for the model the hub assigned it:
     /// its owner has to free space (operator, 2026-11-26: the machines are
     /// theirs). `None` once it fits again. Older hubs ignore it.
-    DiskShort(Option<DiskShort>),
+    ///
+    /// A struct variant: an internally tagged enum cannot serialize a
+    /// newtype variant holding an `Option` (0.1.29 dropped every session
+    /// on its first such message, 2026-11-26).
+    DiskShort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        short: Option<DiskShort>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,5 +666,30 @@ mod tests {
         assert_eq!(LinkPurpose::parse("rpc"), Some(LinkPurpose::Rpc));
         assert_eq!(LinkPurpose::parse("api"), Some(LinkPurpose::Api));
         assert_eq!(LinkPurpose::parse("RPC"), None);
+    }
+
+    /// Every message a node sends serializes and parses back. 0.1.29 sent a
+    /// variant serde could not serialize, and the session ended on it.
+    /// Negative control: the shape that broke it fails to serialize.
+    #[test]
+    fn every_node_message_round_trips() {
+        let short = DiskShort { needs_free_bytes: 1, free_bytes: None, volume: "C:".into() };
+        let msgs = vec![
+            ToCoordinator::DiskShort { short: Some(short) },
+            ToCoordinator::DiskShort { short: None },
+            ToCoordinator::UpdateCheck(UpdateCheck { mode: "app".into(), latest: None, checked_at: 1, state: "x".into() }),
+            ToCoordinator::UpdateLease { version: "0.1.30".into() },
+            ToCoordinator::Lending { lending: true, budget_bytes: 1, paused: None, ram_budget_bytes: Some(0) },
+        ];
+        for m in msgs {
+            let text = serde_json::to_string(&m).expect("serializes");
+            assert_eq!(serde_json::from_str::<ToCoordinator>(&text).unwrap(), m);
+        }
+        #[derive(serde::Serialize)]
+        #[serde(tag = "type")]
+        enum Broken {
+            DiskShort(Option<u8>),
+        }
+        assert!(serde_json::to_string(&Broken::DiskShort(None)).is_err());
     }
 }
