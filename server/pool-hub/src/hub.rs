@@ -656,11 +656,8 @@ pub struct NodeInfo {
     /// cores, OS version, free disk. Bounded text, no names or paths.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caps: Option<hyverk_pool::protocol::HostCaps>,
-    /// What the ledger credits this machine with (POOL37): tokens of its
-    /// clusters weighted by its share of the model. TODO(credits): spent,
-    /// granted and balance come from `Ledger::balance(node_id)` once the
-    /// per-node spend (branch claude/pool-agent-credits) is on main; the
-    /// owner's local endpoint is free and never counted.
+    /// The ledger's account of this machine's key (POOL37, POOL46): what it
+    /// earned serving, was granted, spent as an agent, and its balance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<NodeCreditInfo>,
     /// While its engine downloads the model: bytes done and total.
@@ -681,6 +678,14 @@ pub struct NodeCreditInfo {
     /// Credits earned (1 credit = 1 token), truncated: the ledger's
     /// `NodeCredit.credits`.
     pub earned: u64,
+    /// The welcome credits this key was given, once (POOL46).
+    pub granted: u64,
+    /// Prompt plus answer tokens this key spent calling the network as an
+    /// agent. The owner's local endpoint is free and never counted.
+    pub spent: u64,
+    /// `granted + earned - spent`, from [`crate::credits::Ledger::balance`];
+    /// slightly below zero after a last answer that cost more than was left.
+    pub balance: i64,
     /// Tokens served by the clusters it was in.
     pub tokens_served: u64,
     /// Of those, as head.
@@ -1841,8 +1846,12 @@ impl PoolHub {
                     caps: n.hello.caps.clone().map(|c| c.sanitized()),
                     credits: {
                         let c = self.ledger.node(id);
-                        (c.tokens_served > 0 || c.credits > 0.0).then(|| NodeCreditInfo {
-                            earned: c.credits.floor() as u64,
+                        let b = self.ledger.balance(id);
+                        (c.tokens_served > 0 || c.credits > 0.0 || b.granted > 0 || b.spent > 0).then(|| NodeCreditInfo {
+                            earned: b.earned,
+                            granted: b.granted,
+                            spent: b.spent,
+                            balance: b.balance,
                             tokens_served: c.tokens_served,
                             tokens_as_head: c.tokens_as_head,
                         })
@@ -4873,6 +4882,7 @@ mod tests {
         let st = hub.stats();
         let c = st.nodes.iter().find(|n| n.id == short(&key.node_id())).unwrap().credits.unwrap();
         assert_eq!((c.earned, c.tokens_served, c.tokens_as_head), (750, 1000, 1000));
+        assert_eq!((c.granted, c.spent, c.balance), (0, 0, 750), "the balance is the ledger's, earned only here");
         let c = st.nodes.iter().find(|n| n.id == short(&old.id())).unwrap().credits.unwrap();
         assert_eq!((c.earned, c.tokens_as_head), (250, 0));
         // Truncated, never rounded up (the balance uses floor too): 2/3 of 1000.

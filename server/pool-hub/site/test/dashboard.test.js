@@ -263,13 +263,13 @@ test("quantization notes, published quality, contribution, deltas", () => {
   assert.strictEqual(qualityFor("qwen3.6-35b-a3b-q6").matched, 24);
   assert.strictEqual(qualityFor("qwen3.8-flash-next-iq3"), null, "no check published for another model");
   const g = 2 ** 30;
-  assert.strictEqual(contribution({ lending: true, budget_bytes: 10 * g, ram_budget_bytes: 2 * g, online_secs: 7200 }), 24);
-  assert.strictEqual(contribution({ lending: false, budget_bytes: 10 * g, online_secs: 7200 }), 0, "not lending, no contribution");
+  assert.strictEqual(contribution({ credits: { earned: 750 } }), 750, "the ledger's credits");
+  assert.strictEqual(contribution({ lending: true, budget_bytes: 10 * g, online_secs: 7200 }), 0, "no ledger entry, no contribution: nothing estimated in the browser");
   assert.strictEqual(windowDelta([null, 2, 3, null, 5]), 3);
   assert.strictEqual(windowDelta([4]), 0);
   const nodes = [
-    { id: "a", lending: true, budget_bytes: g, online_secs: 3600 },
-    { id: "b", lending: true, budget_bytes: 8 * g, online_secs: 3600 },
+    { id: "a", credits: { earned: 10 } },
+    { id: "b", credits: { earned: 80 } },
   ];
   assert.deepStrictEqual(sortNodes(nodes, "contrib", -1, []).map((n) => n.id), ["b", "a"], "a leaderboard by contribution");
 });
@@ -317,8 +317,9 @@ test("load progress adds what each member reports; ready members count as done",
   };
   const p = loadProgress(s);
   assert.deepStrictEqual(p.rows.map((r) => [r.id, r.phase]), [["a", "downloading"], ["b", "ready"]], "only members of a forming copy");
-  assert.strictEqual(p.done, 24 * g);
-  assert.strictEqual(p.total, 54 * g);
+  assert.strictEqual(p.done, 10 * g, "bytes only from what downloads");
+  assert.strictEqual(p.total, 40 * g, "a ready member's share is not added to file sizes");
+  assert.strictEqual(p.ready, 1);
   // Negative control: an older hub without byte counts reports no total.
   assert.strictEqual(loadProgress({ clusters: [{ generation: 7, state: "forming" }], nodes: [{ id: "a", cluster: 7, engine: "downloading" }] }).total, null);
 });

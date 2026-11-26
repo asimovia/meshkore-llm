@@ -66,7 +66,7 @@
   <!-- KPI strip -->
   <section class="kpis" aria-label="Key figures">
     <div class="kpi">
-      <p class="k"><span class="tip" id="k-speed-k" tabindex="0" data-tip="How fast one answer is written, token by token, as the head's engine measures it.">Speed per request</span></p>
+      <p class="k"><span class="tip" id="k-speed-k" tabindex="0" data-tip="How fast one answer is written, token by token: the head engine's own average for its requests.">Speed per request</span></p>
       <p class="v t-out glow-out"><span class="num" id="k-speed">–</span><span class="unit" id="k-speed-u">tok/s</span></p>
       <p class="s" id="k-speed-s">&nbsp;</p>
     </div>
@@ -118,7 +118,6 @@
           </div>
           <dl class="mini">
             <div><dt><span class="tip" tabindex="0" data-tip="Requests finished per minute, averaged over the last minute.">Requests</span></dt><dd><span class="num" id="n-rpm">–</span><span class="unit">/min</span></dd></div>
-            <div><dt><span class="tip" tabindex="0" data-tip="An estimate: speed per request times the slots every cluster has. Real output is lower unless every slot is busy.">Capacity, est.</span></dt><dd><span class="num t-out" id="n-cap">–</span><span class="unit">tok/s</span></dd></div>
             <div><dt>Input now</dt><dd><span class="num t-in" id="n-in">–</span><span class="unit">tok/s</span></dd></div>
           </dl>
         </div>
@@ -164,7 +163,7 @@
         <div class="axis"><span class="from"></span><span>now</span></div>
       </article>
       <article class="card c-rate" data-chart="rate">
-        <header class="card-h"><h2><span class="tip" tabindex="0" data-tip="How many tokens per second the network wrote while it was serving: mean of each bucket, the median dashed.">Generation speed</span></h2><span class="window" data-wlabel></span></header>
+        <header class="card-h"><h2><span class="tip" tabindex="0" data-tip="Tokens per second the whole network wrote, all clusters and requests together, sampled every 2 s while a copy was serving: mean of each bucket, the median dashed. Not the speed of one answer.">Network output rate</span></h2><span class="window" data-wlabel></span></header>
         <p class="card-sum"><span class="t-out" id="h-rate">–</span> tok/s average while serving · <span class="key-mean">mean</span> <span class="key-med">median</span></p>
         <div class="plot-box">
           <svg class="chart" role="img" aria-label="Output rate over time, mean and median"></svg>
@@ -228,8 +227,8 @@
               <th scope="col">Memory in use / lent</th>
               <th scope="col">Role</th>
               <th scope="col">Cluster</th>
-              <th scope="col" class="r"><span class="tip" tabindex="0" data-tip="Time connected in this session.">Online</span></th>
-              <th scope="col" class="r"><span class="tip" tabindex="0" data-tip="Memory lent times hours connected, this session.">GiB·h</span></th>
+              <th scope="col" class="r"><span class="tip" tabindex="0" data-tip="Time connected since this machine last joined the hub.">Online</span></th>
+              <th scope="col" class="r"><span class="tip" tabindex="0" data-tip="Credits this machine earned serving, from the hub's ledger: tokens its clusters generated, weighted by its share of the model. 1 credit = 1 token.">Credits</span></th>
               <th scope="col">Status</th>
             </tr>
           </thead>

@@ -409,13 +409,10 @@ function timePath(points, t0, t1, w, h, max, maxGap) {
   return parts.join(" ");
 }
 
-/** GiB lent × hours connected in this session: what a machine has given
- *  the network so far, from data the feed carries. The hub keeps no
- *  per-node history, so it restarts with each session.
- *  TODO(stats-api): cumulative uptime and tokens served per node. */
+/** What a machine contributed, by the hub's ledger: credits it earned
+ *  serving (1 credit = 1 token, weighted by its share of the model). */
 function contribution(n) {
-  if (!n || !n.lending) return 0;
-  return (sharedBytes(n) / GIB) * ((n.online_secs || 0) / 3600);
+  return (n && n.credits && n.credits.earned) || 0;
 }
 
 /** One line on what a quantization means, for people. */
@@ -565,34 +562,33 @@ function pageState(s) {
   return "idle";
 }
 
-/** Download progress of the forming copies, from what each member reports.
- *  `total` is null when no member reports byte counts (an older hub). */
+/** Download progress of the forming copies, from what each member
+ *  reports. Bytes add up only over the members still downloading: a member
+ *  that has the model reports no bytes, and the file a member downloads is
+ *  not its share of the split, so the two never mix. `total` is null when
+ *  nothing reports byte counts. `ready` counts members that have the model. */
 function loadProgress(s) {
   const forming = new Set(((s && s.clusters) || []).filter((c) => c.state !== "serving").map((c) => c.generation));
   const rows = [];
-  let done = 0, total = 0, counted = false;
+  let done = 0, total = 0, ready = 0;
   for (const n of (s && s.nodes) || []) {
     if (!forming.has(n.cluster)) continue;
     const d = n.download;
-    const share = n.share_bytes || 0;
+    const base = { id: n.id, role: n.role, accelerator: n.accelerator, done: 0, total: 0 };
     let row;
     if (d && d.total_bytes > 0) {
-      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: "downloading", done: d.done_bytes, total: d.total_bytes };
-    } else if (n.engine === "ready") {
-      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: "ready", done: share, total: share };
-    } else if (n.engine === "starting") {
-      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: "starting", done: share, total: share };
-    } else {
-      row = { id: n.id, role: n.role, accelerator: n.accelerator, phase: n.engine || "waiting", done: 0, total: 0 };
-    }
-    if (row.total > 0) {
-      counted = true;
-      done += Math.min(row.done, row.total);
+      row = { ...base, phase: "downloading", done: Math.min(d.done_bytes, d.total_bytes), total: d.total_bytes };
+      done += row.done;
       total += row.total;
+    } else if (n.engine === "ready" || n.engine === "starting") {
+      row = { ...base, phase: n.engine === "ready" ? "ready" : "starting" };
+      ready += 1;
+    } else {
+      row = { ...base, phase: n.engine || "waiting" };
     }
     rows.push(row);
   }
-  return { rows, done, total: counted ? total : null };
+  return { rows, done, total: total > 0 ? total : null, ready };
 }
 
 /** Front-door failures over buckets, with "no cluster serving" while the
@@ -758,14 +754,14 @@ function boot() {
     if (state === "loading") {
       const p = loadProgress(s);
       tween("k-speed", p.total ? (100 * p.done) / p.total : NaN, (v) => fmt.num(v, 0));
-      setText("k-speed-u", p.total ? "% loaded" : "");
-      setText("k-speed-s", p.total ? `${fmt.gib(p.done)} of ${fmt.gib(p.total)} GiB in place` : "loading the model");
+      setText("k-speed-u", p.total ? "% downloaded" : "");
+      setText("k-speed-s", `${p.ready} of ${p.rows.length} machines have the model`);
     } else {
       tween("k-speed", speeds.length ? Math.max(...speeds) : NaN, fmt.rate);
       setText("k-speed-u", speeds.length ? "tok/s" : "");
       setText("k-speed-s", speeds.length ? (speeds.length > 1 ? "fastest copy" : "one answer, token by token") : state === "serving" ? "shows after the first answer" : "no copy serving");
     }
-    setText("k-speed-k", state === "loading" ? "Model loaded" : "Speed per request");
+    setText("k-speed-k", state === "loading" ? "Model download" : "Speed per request");
     // A figure that does not exist yet is said in grey, never drawn as a value.
     for (const [id, ok] of [["k-speed", state === "loading" ? loadProgress(s).total : speeds.length], ["k-out", state === "serving"]]) {
       $(id).parentElement.classList.toggle("na", !ok);
@@ -901,7 +897,6 @@ function boot() {
     setText("n-slots", `${busy}/${slots}`);
     gauge("g-slots", slots ? busy / slots : 0, "out");
     tween("n-rpm", t.requests_per_min || 0, (v) => fmt.num(v, v && v < 10 ? 1 : 0));
-    tween("n-cap", t.capacity_tps || 0, fmt.rate);
     tween("n-in", Number.isFinite(t.prompt_tokens_per_sec) ? t.prompt_tokens_per_sec : NaN, fmt.rate);
   }
 
@@ -913,7 +908,7 @@ function boot() {
     setText("load-window", c ? splitModel(c.model_name || c.model_id).name : "now");
     if (p.total) {
       setText("load-done", fmt.gib(p.done));
-      setText("load-of", `of ${fmt.gib(p.total)} GiB in place · ${fmt.num((100 * p.done) / p.total, 0)}%`);
+      setText("load-of", `of ${fmt.gib(p.total)} GiB downloaded by the machines still fetching · ${fmt.num((100 * p.done) / p.total, 0)}% · ${p.ready} of ${p.rows.length} have the model`);
       $("load-bar").style.width = `${Math.min(100, (100 * p.done) / p.total)}%`;
     } else {
       setText("load-done", "");
@@ -1041,7 +1036,7 @@ function boot() {
     };
     members.forEach((x, i) => {
       const lat = x.role === "head" ? "engine" : x.link && x.link.ms_per_wait ? `${fmt.num(x.link.ms_per_wait, 0)} ms` : x.link ? x.link.path : "";
-      add(`${Math.max(1, x.share_bytes || 1)} 1 0`, colour(x, i), `${fmt.gib(x.share_bytes)} GiB`, `${x.role === "head" ? "head" : "worker"} · ${lat}`, `${publicAlias(x.id)} · ${hardwareText(x)} · ${fmt.gib(x.share_bytes)} GiB of the model${x.link && x.link.ms_per_wait ? ` · ${fmt.num(x.link.ms_per_wait, 0)} ms per round trip (${x.link.net || x.link.path})` : ""}`);
+      add(`${Math.max(1, x.share_bytes || 1)} 1 0`, colour(x, i), `${fmt.gib(x.share_bytes)} GiB`, `${x.role === "head" ? "head" : "worker"} · ${lat}`, `${publicAlias(x.id)} · ${hardwareText(x)} · ${fmt.gib(x.share_bytes)} GiB of the model${x.link && x.link.ms_per_wait ? ` · ${fmt.num(x.link.ms_per_wait, 0)} ms waited per round trip: network and its compute (${x.link.net || x.link.path})` : ""}`);
     });
     const missing = (c.machines || 0) - members.length;
     if (missing > 0) {
@@ -1065,16 +1060,19 @@ function boot() {
     add("Memory", `${fmt.gib(n.ram_bytes)} GiB RAM${n.vram_bytes ? ` · ${fmt.gib(n.vram_bytes)} GiB VRAM` : n.accelerator === "apple" ? " (unified)" : ""}`);
     add("Lent", n.lending ? `${fmt.gib(n.budget_bytes)} GiB ${n.accelerator === "apple" ? "unified" : "GPU"}${n.ram_budget_bytes ? ` + ${fmt.gib(n.ram_budget_bytes)} GiB RAM` : ""}` : "not lending");
     add("In the copy", n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB${n.share_ram_bytes ? ` (${fmt.gib(n.share_ram_bytes)} in RAM)` : ""} as ${n.role}` : "–");
-    add("Free disk", Number.isFinite(caps.disk_free_bytes) ? `${fmt.gib(caps.disk_free_bytes)} GiB` : "not reported");
-    add("Link", n.link ? `${n.link.net || n.link.path}${n.link.rtt_ms ? ` · RTT ${n.link.rtt_ms} ms` : ""}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms per round trip` : ""}` : n.role === "head" ? "runs the engine" : "–");
+    add("Free disk when it joined", Number.isFinite(caps.disk_free_bytes) ? `${fmt.gib(caps.disk_free_bytes)} GiB` : "not reported");
+    add("Link", n.link ? `${n.link.net || n.link.path}${n.link.rtt_ms ? ` · RTT ${n.link.rtt_ms} ms` : ""}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms waited per round trip (network and its compute)` : ""}` : n.role === "head" ? "runs the engine" : "–");
     add("Version", shortVersion(n.version) || "unknown");
     const upd = updateLine(n);
     if (upd) add("Updates", upd, "txt");
-    // Credits: what the hub's ledger holds for this machine (POOL37).
-    // TODO(credits): per-machine spending, once the ledger counts it.
-    add("Credits earned", n.credits ? `${fmt.num(n.credits.earned)} credits (1 credit = 1 token) · ${fmt.compact(n.credits.tokens_served)} tokens served by its clusters` : "none yet", "txt");
-    // TODO(credits): credits spent and the balance, from the ledger's
-    // per-node balance once it is published; until then only what it earned.
+    // Credits: the hub ledger's account of this machine's key (1 credit = 1 token).
+    const cr = n.credits;
+    add("Credits earned", cr ? `${fmt.num(cr.earned)} · its clusters generated ${fmt.compact(cr.tokens_served)} tokens` : "none yet", "txt");
+    if (cr && Number.isFinite(cr.balance)) {
+      add("Credits granted", fmt.num(cr.granted || 0));
+      add("Credits spent", `${fmt.num(cr.spent || 0)}`);
+      add("Balance", `${fmt.num(cr.balance)} credits`);
+    }
     const dl = el("dl", "caps");
     for (const [k, v, cls] of items) {
       const d = el("div");
@@ -1156,7 +1154,7 @@ function boot() {
         role,
         td("clu", n.cluster ? clusterLabel(n.cluster) : "–"),
         td("r num", fmt.duration(n.online_secs)),
-        td(`r num ${c ? "" : "dim"}`, c ? fmt.num(c, c < 10 ? 1 : 0) : "–"),
+        td(`r num ${c ? "" : "dim"}`, c ? fmt.compact(c) : "–"),
         state,
       );
       rows.push(tr);
