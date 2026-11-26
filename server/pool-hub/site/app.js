@@ -766,28 +766,23 @@ function boot() {
     }
     setText("k-speed-k", state === "loading" ? "Model download" : "Speed per request");
     // A figure that does not exist yet is said in grey, never drawn as a value.
-    for (const [id, ok] of [["k-speed", state === "loading" ? loadProgress(s).total : speeds.length], ["k-out", state === "serving"]]) {
-      $(id).parentElement.classList.toggle("na", !ok);
-    }
-    // KPI 2: output now.
-    tween("k-out", state === "serving" ? t.tokens_per_sec || 0 : NaN, fmt.rate);
-    setText("k-out-s", state === "serving" ? (Number.isFinite(t.prompt_tokens_per_sec) ? `${fmt.rate(t.prompt_tokens_per_sec)} tok/s input` : "1-minute average") : "nothing served now");
-    // KPI 3: memory used / lent.
+    $("k-speed").parentElement.classList.toggle("na", !(state === "loading" ? loadProgress(s).total : speeds.length));
+    // KPI 2, the peak output rate: from the history, see renderTotals().
+    // KPI 3: memory the network can use, and what holds models now.
     const used = clusters.reduce((a, c) => a + (c.footprint_bytes || 0), 0);
-    tween("k-mem", used / GIB, (v) => fmt.num(v, v >= 100 ? 0 : 1));
-    setText("k-mem-u", `/ ${fmt.gib(s.lent_bytes)} GiB`);
-    setText("k-mem-s", s.lent_bytes ? `${fmt.num((100 * used) / s.lent_bytes, 0)}% of the lent memory holds models` : "no memory lent");
+    tween("k-mem", (s.lent_bytes || 0) / GIB, (v) => fmt.num(v, v >= 100 ? 0 : 1));
+    setText("k-mem-u", "GiB");
+    setText("k-mem-s", s.lent_bytes ? `${fmt.gib(used)} GiB holding models (${fmt.num((100 * used) / s.lent_bytes, 0)}%)` : "no memory lent");
     // KPI 4: machines.
     tween("k-nodes", s.nodes_total || s.nodes_online || 0, (v) => fmt.num(v));
     setText("k-nodes-s", `${fmt.num(s.nodes_lending)} lending · ${fmt.num(s.members)} in clusters`);
     // KPI 5: tokens served.
-    renderServed();
+    renderTotals();
 
     // Cards by state: a loading network shows its download, not zeros.
     show("card-now", state === "serving");
     show("card-model", state !== "loading");
     show("card-load", state === "loading");
-    $("card-model").classList.toggle("full", state !== "serving");
     if (state === "serving") {
       renderLive(s);
       renderSide(s, clusters);
@@ -798,8 +793,24 @@ function boot() {
     if (s.hub) setText("hub", `hub ${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
   }
 
-  function renderServed() {
-    const a = hist && hist.totals_all;
+  /** The all-time figures, kept across hub restarts: tokens served and the
+   *  peak output rate. The hub's own counters until the history loads. */
+  let allTotals = null;
+  function renderTotals() {
+    const a = allTotals || (hist && hist.totals_all);
+    if (a && a.tps_max > 0) {
+      tween("k-peak", a.tps_max, fmt.rate);
+      setText("k-peak-s", `on ${fmt.day(a.tps_max_at)} · ${fmt.rate(a.avg_tps)} tok/s average while serving`);
+      $("k-peak").parentElement.classList.remove("na");
+    } else {
+      tween("k-peak", NaN, fmt.rate);
+      setText("k-peak-s", a && a.since ? "recorded from now on" : "");
+      $("k-peak").parentElement.classList.add("na");
+    }
+    renderServed(a);
+  }
+
+  function renderServed(a) {
     if (a && a.since) {
       tween("k-tok", (a.tokens_in || 0) + (a.tokens_out || 0), fmt.compact);
       setText("k-tok-s", `${fmt.compact(a.tokens_in)} in · ${fmt.compact(a.tokens_out)} out · since ${fmt.day(a.since)}`);
@@ -841,7 +852,7 @@ function boot() {
   function renderLive(s) {
     const t = s.traffic || {};
     const svg = $("live");
-    const W = Math.max(200, svg.clientWidth || 600), H = Math.max(200, svg.clientHeight || 220), top = 16, bottom = H - 6, mid = Math.round(top + (bottom - top) * 0.6);
+    const W = Math.max(200, svg.clientWidth || 600), H = Math.max(100, svg.clientHeight || 220), top = 16, bottom = H - 6, mid = Math.round(top + (bottom - top) * 0.6);
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const samples = (s.history || []).filter((h) => Number.isFinite(h.t));
     const end = samples.length ? Math.max(...samples.map((h) => h.t)) : Math.floor(Date.now() / 1000);
@@ -899,6 +910,7 @@ function boot() {
     const busy = clusters.reduce((a, c) => a + (c.requests_active || 0), 0);
     setText("n-slots", `${busy}/${slots}`);
     gauge("g-slots", slots ? busy / slots : 0, "out");
+    tween("n-out", t.tokens_per_sec || 0, fmt.rate);
     tween("n-rpm", t.requests_per_min || 0, (v) => fmt.num(v, v && v < 10 ? 1 : 0));
     tween("n-in", Number.isFinite(t.prompt_tokens_per_sec) ? t.prompt_tokens_per_sec : NaN, fmt.rate);
   }
@@ -1181,6 +1193,13 @@ function boot() {
   let windowName = "6h";
   const whenOf = (t) => (windowName === "1h" || windowName === "6h" ? fmt.clock(t) : fmt.dayTime(t));
   const charts = {};
+  {
+    const f = $("card-avail");
+    const box = f.querySelector(".plot-box");
+    charts.day = { svg: $("day"), tip: f.querySelector(".ctip"), data: null };
+    box.addEventListener("pointermove", (e) => hover("day", e));
+    box.addEventListener("pointerleave", () => hover("day", null));
+  }
   for (const f of document.querySelectorAll("[data-chart]")) {
     const box = f.querySelector(".plot-box");
     charts[f.dataset.chart] = { svg: f.querySelector("svg"), tip: f.querySelector(".ctip"), data: null };
@@ -1357,7 +1376,6 @@ function boot() {
     const online = pts.map((b) => (b.online > 0 ? seen(b, b.online) : null));
     const clustersV = pts.map((b) => seen(b, b.clusters));
     const memV = pts.map((b) => (b.lent_bytes > 0 ? seen(b, b.lent_bytes / GIB) : null));
-    const upV = pts.map((b) => (b.observed_secs > 0 ? (100 * b.serving_secs) / b.observed_secs : null));
     const lastOf = (v) => {
       const f = v.filter(Number.isFinite);
       return f.length ? f[f.length - 1] : NaN;
@@ -1370,12 +1388,9 @@ function boot() {
     setText("s-clusters-d", signed(clustersV, (v) => fmt.num(v)));
     tween("s-mem", lastOf(memV), (v) => fmt.num(v, v >= 100 ? 0 : 1));
     setText("s-mem-d", signed(memV, (v) => fmt.num(v, 1)));
-    tween("s-up", t.observed_secs ? t.uptime_pct : NaN, (v) => fmt.num(v, 1));
-    gauge("g-up", t.observed_secs ? t.uptime_pct / 100 : 0, "ok");
     spark("online", pts, online, "grey", h.now);
     spark("clusters", pts, clustersV, "grey", h.now);
     spark("mem", pts, memV, "mem", h.now);
-    spark("up", pts, upV, "ok", h.now);
 
     const e = errorSplit(pts);
     const kids = [];
@@ -1400,7 +1415,8 @@ function boot() {
       b.title = b.disabled ? "Not enough history yet" : "";
     }
     moveSeg();
-    renderServed();
+    allTotals = h.totals_all || allTotals;
+    renderTotals();
   }
 
   function sumPoints(pts) {
@@ -1418,6 +1434,59 @@ function boot() {
     t.avg_tps = t.tps_n ? sum / t.tps_n : 0;
     t.uptime_pct = t.observed_secs ? (100 * t.serving_secs) / t.observed_secs : 0;
     return t;
+  }
+
+  /** Availability over the last 24 h, by quarter hour, and the day's sums. */
+  async function loadDay() {
+    let h;
+    try {
+      const r = await fetch("/pool/v1/history?window=24h", { cache: "no-store" });
+      if (!r.ok) throw new Error(String(r.status));
+      h = await r.json();
+    } catch {
+      return;
+    }
+    allTotals = h.totals_all || allTotals;
+    renderTotals();
+    const pts = h.points || [];
+    const t = h.totals || sumPoints(pts);
+    tween("d-up", t.observed_secs ? t.uptime_pct : NaN, (v) => fmt.num(v, 1));
+    gauge("g-day", t.observed_secs ? t.uptime_pct / 100 : 0, "ok");
+    setText("d-req", fmt.compact(t.head_requests));
+    setText("d-out", fmt.compact(t.tokens_out));
+    setText("d-in", fmt.compact(t.tokens_in));
+    setText("d-rate", t.tps_n || t.avg_tps ? fmt.rate(t.avg_tps) : "–");
+    const lend = pts.map((b) => (b.observed_secs > 0 ? b.lending : null)).filter(Number.isFinite);
+    const lo = Math.min(...lend), hi = Math.max(...lend);
+    setText("d-lend", lend.length ? (lo === hi ? String(hi) : `${lo}–${hi}`) : "–");
+    setText("d-lend-u", lend.length ? (lo === hi ? "all day" : "fewest–most") : "");
+    // The chart: share of each quarter hour with a copy serving.
+    const svg = $("day");
+    const W = Math.max(200, svg.clientWidth || 600), H = Math.max(100, svg.clientHeight || 150), top = 16;
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const up = pts.map((b) => (b.observed_secs > 0 ? (100 * b.serving_secs) / b.observed_secs : null));
+    const kids = [];
+    for (const f of [1, 0.5]) {
+      const y = top + (H - top - 1) * (1 - f);
+      kids.push(svgEl("line", { x1: 0, x2: W, y1: y + 0.5, y2: y + 0.5, class: "ref" }));
+      const lab = svgEl("text", { x: 0, y: y - 4, class: "ref-t" });
+      lab.textContent = `${100 * f}%`;
+      kids.push(lab);
+    }
+    kids.push(svgEl("line", { x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, class: "zero" }));
+    if (up.some(Number.isFinite)) {
+      const d = linePath(up, W, H - top - 1, 100).replace(/([ML])([\d.]+),([\d.]+)/g, (_, k, x, y) => `${k}${x},${(Number(y) + top).toFixed(1)}`);
+      kids.push(svgEl("path", { d: areaTo(d, H), class: "a-ok" }), svgEl("path", { d, class: "l-ok" }));
+    } else {
+      const e = svgEl("text", { x: W / 2, y: H / 2, class: "empty", "text-anchor": "middle" });
+      e.textContent = "No history yet.";
+      kids.push(e);
+    }
+    const cursor = svgEl("line", { x1: 0, x2: 0, y1: 0, y2: H, class: "cursor", visibility: "hidden" });
+    kids.push(cursor);
+    svg.replaceChildren(...kids);
+    charts.day.data = { ts: pts.map((b) => b.t), W, bars: false, cursor, rows: (i) => [[Number.isFinite(up[i]) ? `${fmt.num(up[i], 1)}% serving` : "not observed", "t-ok"]] };
+    setText("day-from", pts.length ? fmt.dayTime(pts[0].t) : "");
   }
 
   async function loadHistory() {
@@ -1449,7 +1518,11 @@ function boot() {
   }
   press();
   loadHistory();
-  setInterval(loadHistory, 60000);
+  loadDay();
+  setInterval(() => {
+    loadHistory();
+    loadDay();
+  }, 60000);
 
   let resizeTimer = null;
   window.addEventListener("resize", () => {

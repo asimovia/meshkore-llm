@@ -72,12 +72,12 @@
       <p class="s" id="k-speed-s">&nbsp;</p>
     </div>
     <div class="kpi">
-      <p class="k"><span class="tip" tabindex="0" data-tip="Tokens the network writes per second right now, all clusters together, averaged over the last minute.">Output now</span></p>
-      <p class="v t-out"><span class="num" id="k-out">–</span><span class="unit">tok/s</span></p>
-      <p class="s" id="k-out-s">&nbsp;</p>
+      <p class="k"><span class="tip" tabindex="0" data-tip="The most tokens per second the whole network has written, all clusters together, averaged over a minute, since the hub began recording it.">Peak output</span></p>
+      <p class="v t-out"><span class="num" id="k-peak">–</span><span class="unit">tok/s</span></p>
+      <p class="s" id="k-peak-s">&nbsp;</p>
     </div>
     <div class="kpi">
-      <p class="k"><span class="tip" tabindex="0" data-tip="Memory the models take now, of all the memory the machines lend.">Network memory</span></p>
+      <p class="k"><span class="tip" tabindex="0" data-tip="Memory the machines lend that the network can use, and how much of it holds models now.">Memory available</span></p>
       <p class="v t-mem"><span class="num" id="k-mem">–</span><span class="unit" id="k-mem-u">GiB</span></p>
       <p class="s" id="k-mem-s">&nbsp;</p>
     </div>
@@ -93,36 +93,27 @@
     </div>
   </section>
 
-  <!-- Group: now -->
-  <section class="group grid" aria-label="Now">
-    <article class="card c-now" id="card-now">
-      <header class="card-h"><h2>Right now</h2><span class="window">last 10 minutes</span></header>
-      <div class="now-body">
-        <figure class="live">
-          <svg id="live" class="live-svg" role="img" aria-label="Tokens per second, output above the line and input below, last 10 minutes">
-            <g id="live-ref"></g>
-            <path id="live-out-a" class="area-out"/>
-            <path id="live-out" class="line-out"/>
-            <path id="live-in-a" class="area-in"/>
-            <path id="live-in" class="line-in"/>
-            <line id="live-zero" class="zero"/>
-            <text id="live-out-t" class="lab-out" text-anchor="end"></text>
-            <text id="live-in-t" class="lab-in" text-anchor="end"></text>
-            <text id="live-gap" class="gap"></text>
-          </svg>
-          <div class="axis"><span>−10 min</span><span>−5 min</span><span>now</span></div>
-        </figure>
-        <div class="now-side">
-          <div class="gauge-box tip" tabindex="0" data-tip="Requests being answered now, out of how many the engines can take at once.">
-            <svg class="gauge" id="g-slots" viewBox="0 0 120 120" aria-hidden="true"></svg>
-            <div class="gauge-c"><span class="num" id="n-slots">–</span><span class="gk">slots busy</span></div>
-          </div>
-          <dl class="mini">
-            <div><dt><span class="tip" tabindex="0" data-tip="Requests finished per minute, averaged over the last minute.">Requests</span></dt><dd><span class="num" id="n-rpm">–</span><span class="unit">/min</span></dd></div>
-            <div><dt>Input now</dt><dd><span class="num t-in" id="n-in">–</span><span class="unit">tok/s</span></dd></div>
-          </dl>
+  <!-- Group: the network over a day, and the model -->
+  <section class="group grid" aria-label="Network">
+    <article class="card c-avail" id="card-avail">
+      <header class="card-h"><h2><span class="tip" tabindex="0" data-tip="Share of the time at least one cluster was serving answers.">Availability</span></h2><span class="window">last 24 h</span></header>
+      <div class="avail-top">
+        <div class="gauge-box">
+          <svg class="gauge" id="g-day" viewBox="0 0 120 120" aria-hidden="true"></svg>
+          <div class="gauge-c"><span class="num t-ok" id="d-up">–</span><span class="gk">% serving</span></div>
         </div>
+        <dl class="mini day-facts">
+          <div><dt>Requests served</dt><dd><span class="num" id="d-req">–</span></dd></div>
+          <div><dt>Tokens</dt><dd><span class="num t-out" id="d-out">–</span><span class="unit">out</span> <span class="num t-in" id="d-in">–</span><span class="unit">in</span></dd></div>
+          <div><dt><span class="tip" tabindex="0" data-tip="Tokens per second the whole network wrote while it was serving, averaged over the day.">Average output</span></dt><dd><span class="num t-out" id="d-rate">–</span><span class="unit">tok/s</span></dd></div>
+          <div><dt>Machines lending</dt><dd><span class="num" id="d-lend">–</span><span class="unit" id="d-lend-u"></span></dd></div>
+        </dl>
       </div>
+      <div class="plot-box">
+        <svg id="day" class="chart day-chart" role="img" aria-label="Share of each quarter hour with a cluster serving, last 24 hours"></svg>
+        <div class="ctip" role="presentation"></div>
+      </div>
+      <div class="axis"><span id="day-from"></span><span>now</span></div>
     </article>
 
     <article class="card c-model" id="card-model">
@@ -137,6 +128,36 @@
         <div class="meter big"><i id="load-bar"></i></div>
       </div>
       <ul id="load-rows" class="load-rows"></ul>
+    </article>
+  </section>
+
+  <!-- Right now: secondary, a compact strip -->
+  <section class="group" aria-label="Right now">
+    <article class="card c-now" id="card-now">
+      <header class="card-h"><h2>Right now</h2><span class="window">last 10 minutes · live</span></header>
+      <div class="now-strip">
+        <figure class="live">
+          <svg id="live" class="live-svg" role="img" aria-label="Tokens per second, output above the line and input below, last 10 minutes">
+            <g id="live-ref"></g>
+            <path id="live-out-a" class="area-out"/>
+            <path id="live-out" class="line-out"/>
+            <path id="live-in-a" class="area-in"/>
+            <path id="live-in" class="line-in"/>
+            <line id="live-zero" class="zero"/>
+            <text id="live-out-t" class="lab-out" text-anchor="end"></text>
+            <text id="live-in-t" class="lab-in" text-anchor="end"></text>
+            <text id="live-gap" class="gap"></text>
+          </svg>
+          <div class="axis"><span>−10 min</span><span>−5 min</span><span>now</span></div>
+        </figure>
+        <dl class="now-facts">
+          <div><dt><span class="tip" tabindex="0" data-tip="Tokens the network writes per second right now, all clusters together, averaged over the last minute.">Output now</span></dt><dd><span class="num t-out" id="n-out">–</span><span class="unit">tok/s</span></dd></div>
+          <div><dt>Input now</dt><dd><span class="num t-in" id="n-in">–</span><span class="unit">tok/s</span></dd></div>
+          <div><dt><span class="tip" tabindex="0" data-tip="Requests finished per minute, averaged over the last minute.">Requests</span></dt><dd><span class="num" id="n-rpm">–</span><span class="unit">/min</span></dd></div>
+          <div class="slots-fact"><dt><span class="tip" tabindex="0" data-tip="Requests being answered now, out of how many the engines can take at once.">Slots busy</span></dt>
+            <dd><span class="gauge-box tiny"><svg class="gauge" id="g-slots" viewBox="0 0 120 120" aria-hidden="true"></svg></span><span class="num" id="n-slots">–</span></dd></div>
+        </dl>
+      </div>
     </article>
   </section>
 
@@ -188,16 +209,6 @@
         <header class="card-h"><h2>Shared memory</h2><span class="window" data-wlabel></span></header>
         <p class="sp-v"><span class="num t-mem" id="s-mem">–</span><span class="unit">GiB</span><span class="delta" id="s-mem-d"></span></p>
         <svg class="sp" aria-hidden="true"></svg>
-      </article>
-      <article class="card spark avail" data-key="up">
-        <header class="card-h"><h2>Availability</h2><span class="window" data-wlabel></span></header>
-        <div class="avail-body">
-          <div class="gauge-box small">
-            <svg class="gauge" id="g-up" viewBox="0 0 120 120" aria-hidden="true"></svg>
-            <div class="gauge-c"><span class="num t-ok" id="s-up">–</span><span class="gk">%</span></div>
-          </div>
-          <svg class="sp" aria-hidden="true"></svg>
-        </div>
       </article>
     </div>
     <article class="card c-errors" id="card-errors">

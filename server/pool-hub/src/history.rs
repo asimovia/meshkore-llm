@@ -81,6 +81,10 @@ pub struct Bucket {
     /// Samples behind `tps_avg` (weights the roll-up).
     #[serde(default)]
     pub tps_n: u64,
+    /// The highest sample: the network's peak output rate (1-minute
+    /// average, all clusters) in the bucket. 0 in buckets saved before it.
+    #[serde(default)]
+    pub tps_max: f64,
     #[serde(default)]
     pub ttfb_ms_avg: f64,
     #[serde(default)]
@@ -124,6 +128,7 @@ impl Bucket {
             self.tps_n = s.len() as u64;
             self.tps_avg = s.iter().sum::<f64>() / s.len() as f64;
             self.tps_p50 = s[s.len() / 2];
+            self.tps_max = s[s.len() - 1];
         }
     }
 
@@ -148,6 +153,7 @@ impl Bucket {
             }
         }
         self.tps_n = n;
+        self.tps_max = self.tps_max.max(m.tps_max);
         let n = self.ttfb_n + m.ttfb_n;
         if n > 0 {
             self.ttfb_ms_avg = (self.ttfb_ms_avg * self.ttfb_n as f64 + m.ttfb_ms_avg * m.ttfb_n as f64) / n as f64;
@@ -196,6 +202,13 @@ pub struct Totals {
     pub avg_tps: f64,
     /// Share of observed time with a copy serving, 0 to 100.
     pub uptime_pct: f64,
+    /// The highest output rate sampled (network, 1-minute average), and the
+    /// start of the bucket it was in. Counted from when the hub began
+    /// keeping it; 0 before.
+    #[serde(default)]
+    pub tps_max: f64,
+    #[serde(default)]
+    pub tps_max_at: u64,
     pub observed_secs: u64,
     pub serving_secs: u64,
     #[serde(default)]
@@ -219,6 +232,11 @@ impl Totals {
         };
         self.tps_sum += sum;
         self.tps_n += n;
+        let max = b.samples.iter().copied().fold(b.tps_max, f64::max);
+        if max > self.tps_max {
+            self.tps_max = max;
+            self.tps_max_at = b.t;
+        }
         self.finish();
     }
 
@@ -742,6 +760,25 @@ mod tests {
         again.flush();
         let third = History::open(Some(path), T0 + 120 * 60);
         assert_eq!(third.rings.lock().unwrap().0.hours.len(), hours, "not built twice");
+    }
+
+    /// The peak output rate is the highest sample, kept through the roll-ups
+    /// and in the totals with when it happened. Negative control: a lower
+    /// later sample does not replace it.
+    #[test]
+    fn the_peak_output_rate_is_kept() {
+        let h = History::open(None, T0);
+        for (m, tps) in [(0u64, 3.0), (1, 9.5), (2, 4.0)] {
+            for s in 0..5u64 {
+                h.sample(T0 + m * 60 + s * 2, &gauges(if s == 2 { tps } else { 1.0 }));
+            }
+        }
+        let now = T0 + 3 * 60 + 1;
+        let v = h.view("1h", now).unwrap();
+        assert_eq!(v.points[1].tps_max, 9.5);
+        assert_eq!((v.totals_all.tps_max, v.totals_all.tps_max_at), (9.5, T0 + 60));
+        assert_eq!(h.view("24h", now).unwrap().points[0].tps_max, 9.5, "kept in the quarter");
+        assert_eq!(h.view("all", now).unwrap().totals.tps_max, 9.5);
     }
 
     #[test]
