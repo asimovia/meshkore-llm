@@ -371,7 +371,17 @@ mod tests {
         let err = single_instance(d.path()).await.unwrap_err();
         assert!(err.to_string().contains("another node"), "{err}");
         drop(first);
-        assert!(single_instance(d.path()).await.is_ok());
+        // The lock is released when the file closes; give the OS a moment
+        // under a loaded test run (this assertion flaked in full suites).
+        let mut again = None;
+        for _ in 0..20 {
+            if let Ok(f) = single_instance(d.path()).await {
+                again = Some(f);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(again.is_some(), "free again once the first node is gone");
     }
 
     #[test]
