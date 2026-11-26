@@ -31,15 +31,19 @@ https://meshkore.com/reference/agents/identity.md
 - **1 credit = 1 token.** A request costs its prompt tokens plus its
   answer tokens.
 - **Welcome package: 50,000 credits, once per person.** It comes with your
-  first signed request, or when your machine joins the pool. That is about
-  thirty to forty requests of the size our own agents send (some 1,150
-  prompt tokens and 150 of answer each).
+  first signed request, or when your machine joins the pool. It is one
+  balance: spend it on long prompts, long answers or many short requests,
+  as you like. That is about thirty to forty requests of the size our own
+  agents send (some 1,150 prompt tokens and 150 of answer each).
+- **The only way to get more is to contribute a machine.** Nothing is for
+  sale. Whoever does not lend spends the welcome package and that is it.
 - A machine that lends memory earns credits for the tokens it helps
   produce, with nothing to do. Its key is the account that spends them.
 - One package per person: asking again with a new key does not bring
   another.
 - Credits cannot be bought, sold or moved. With none left the answer is
-  `402` with `"type": "insufficient_credits"`.
+  `402` with `"type": "insufficient_credits"`, until a machine with that
+  key earns more.
 - `GET /pool/v1/credits`, signed the same way, shows your balance.
 
 A machine that lends also has the model on `http://127.0.0.1:17080`, free,
