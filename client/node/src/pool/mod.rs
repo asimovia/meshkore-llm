@@ -59,6 +59,8 @@ pub struct Runtime {
     pub node_id: String,
     pub name: String,
     pub coordinator: String,
+    /// The wallet this node earns into, as a public id (POOL47).
+    pub wallet: Option<String>,
     pub host: HostMemory,
     /// System RAM free when the node started; RAM lending is a share of it.
     pub free_ram_bytes: u64,
@@ -338,6 +340,7 @@ pub async fn run_pool_node(
         key,
         name: config.name.clone(),
         coordinator,
+        wallet: config.pool.wallet.clone(),
         host,
         free_ram_bytes: host::free_ram_bytes(),
         state_dir,

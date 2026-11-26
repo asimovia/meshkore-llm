@@ -112,6 +112,11 @@ pub struct NodePoolConfig {
     /// only). `false` lets a node fall back to the catalog's other sources
     /// when the mirror cannot be reached.
     pub own_sources_only: bool,
+    /// The wallet this node earns credits into (POOL47): `mkw_` and the
+    /// wallet's public key. Unset, the node earns into its own key. Only
+    /// the public id goes here; a wallet's secret never belongs on a
+    /// machine that lends.
+    pub wallet: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -140,6 +145,7 @@ impl Default for NodePoolConfig {
             model_files: Default::default(),
             state_dir: None,
             own_sources_only: true,
+            wallet: None,
         }
     }
 }

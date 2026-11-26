@@ -110,7 +110,9 @@ API key. More in [Use](https://llm.meshkore.com/docs/use.md).
 
 ## 6. Credits and the public path
 
-The node's key is its owner's account on the network. Joining gives it a
+The node's key is its owner's account on the network, unless the owner
+names a wallet shared by several machines (`--wallet mkw_...`, a public
+id; see [Credits](https://llm.meshkore.com/docs/credits.md)). Joining gives it a
 welcome package of 50,000 credits once, and lending adds more by itself
 (1 credit = 1 token, prompt plus answer). Requests to `127.0.0.1:17080`
 above are free and never touch that balance.

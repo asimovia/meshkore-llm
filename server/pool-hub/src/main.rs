@@ -43,6 +43,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let shutdown = CancellationToken::new();
+    // A wallet's secret has no business on a server (POOL47): refuse to
+    // run with one in sight instead of quietly carrying it.
+    let key_file = std::env::var("HYVERK_API_KEYS_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    if let Some(place) = hyverk_pool_hub::credits::secret_in_sight(std::env::vars(), &key_file) {
+        return Err(format!("REFUSING TO START: a wallet secret is in the {place}. Only the wallet's public id (mkw_...) belongs here.").into());
+    }
     let state = hyverk_pool_hub::start(catalog, PoolConfig::from_env(), shutdown.clone());
     let hub = state.hub.clone();
     let app = hyverk_pool_hub::router(state, true).into_make_service_with_connect_info::<SocketAddr>();

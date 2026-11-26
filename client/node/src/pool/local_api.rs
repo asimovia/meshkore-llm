@@ -260,6 +260,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
     let view = rt.view.read().unwrap().clone();
     Json(serde_json::json!({
         "node_id": rt.node_id,
+        "wallet": rt.wallet,
         "name": rt.name,
         "version": crate::VERSION,
         "host": rt.host,

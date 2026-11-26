@@ -92,6 +92,8 @@ pub struct KeyStore {
     path: Option<std::path::PathBuf>,
     keys: std::sync::RwLock<Arc<Keys>>,
     plans: std::sync::RwLock<Arc<HashMap<String, KeyPlan>>>,
+    /// Holders whose spend a wallet pays (`wallet=mkw_...` in the key file).
+    wallets: std::sync::RwLock<Arc<HashMap<String, String>>>,
     seen: Mutex<Option<std::time::SystemTime>>,
 }
 
@@ -101,6 +103,7 @@ impl KeyStore {
             path,
             keys: std::sync::RwLock::new(Arc::new(parse_keys(builtin))),
             plans: std::sync::RwLock::new(Arc::new(parse_plans(builtin))),
+            wallets: std::sync::RwLock::new(Arc::new(parse_wallets(builtin))),
             seen: Mutex::new(None),
         };
         store.refresh();
@@ -123,6 +126,11 @@ impl KeyStore {
             .get(holder)
             .copied()
             .unwrap_or_else(|| KeyPlan::from_fields(holder, std::iter::empty()))
+    }
+
+    /// The wallet each bound holder's spend is charged to (POOL47).
+    pub fn wallets(&self) -> HashMap<String, String> {
+        self.wallets.read().unwrap().as_ref().clone()
     }
 
     /// Holders free of per-key caps.
@@ -150,6 +158,7 @@ impl KeyStore {
         *self.keys.write().unwrap() = Arc::new(keys);
         let text = std::fs::read_to_string(path).unwrap_or_default();
         *self.plans.write().unwrap() = Arc::new(parse_plans(&text));
+        *self.wallets.write().unwrap() = Arc::new(parse_wallets(&text));
     }
 }
 
@@ -196,6 +205,26 @@ pub fn parse_plans(text: &str) -> HashMap<String, KeyPlan> {
             let mut f = l.split_whitespace();
             let (name, hash) = (f.next()?, f.next()?);
             (hex::decode(hash).ok()?.len() == 32).then(|| (name.to_string(), KeyPlan::from_fields(name, f)))
+        })
+        .collect()
+}
+
+/// Each valid line's wallet, from a `wallet=mkw_<hex>` field after the
+/// hash (POOL47): the key says who asks, that wallet pays. Only a public
+/// key is ever written here; a line whose wallet does not parse binds
+/// nothing.
+pub fn parse_wallets(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (name, hash) = (f.next()?, f.next()?);
+            if hex::decode(hash).ok()?.len() != 32 {
+                return None;
+            }
+            let wallet = f.find_map(|x| x.strip_prefix("wallet=")).and_then(crate::credits::parse_wallet)?;
+            Some((name.to_string(), wallet))
         })
         .collect()
 }
@@ -687,7 +716,15 @@ pub(crate) async fn serve(s: AppState, holder: String, plan: KeyPlan, body: Byte
     let label = plan_name(&plan);
     // What a signed caller has left, when it pays with credits.
     let mut left = None;
-    if plan.plan == crate::credits::Plan::Credits {
+    if let Some(wallet) = s.hub.ledger.key_wallet(holder) {
+        // An issued key bound to a wallet (POOL47): no free tier and no
+        // daily quota; the wallet's balance is the limit.
+        let b = s.hub.ledger.balance(&wallet);
+        if b.balance <= 0 {
+            return (crate::agent::out_of_credits(&b), label);
+        }
+        left = Some(b.balance as u64);
+    } else if plan.plan == crate::credits::Plan::Credits {
         let b = s.hub.ledger.balance(holder.strip_prefix(crate::credits::ACCOUNT_PREFIX).unwrap_or(holder));
         if b.balance <= 0 {
             return (crate::agent::out_of_credits(&b), label);
@@ -982,6 +1019,23 @@ pub async fn credits(State(s): State<AppState>, headers: HeaderMap) -> Response 
             "usage": usage,
             "today": { "used_tokens": used_today, "quota_tokens": plan.daily_tokens },
         });
+        // Bound to a wallet (POOL47): what the wallet holds, and what each
+        // machine that earns into it has earned.
+        if let Some(wallet) = s.hub.ledger.key_wallet(holder) {
+            let nodes: Vec<serde_json::Value> = s
+                .hub
+                .ledger
+                .wallet_nodes(&wallet)
+                .into_iter()
+                .map(|(n, c)| serde_json::json!({ "node": &n[..n.len().min(12)], "earned": c.credits.floor() as u64, "tokens_served": c.tokens_served }))
+                .collect();
+            body["wallet"] = serde_json::json!({
+                "id": format!("{}{wallet}", crate::credits::WALLET_PREFIX),
+                "credits": s.hub.ledger.balance(&wallet),
+                "nodes": nodes,
+                "unit": "1 credit = 1 token (prompt tokens plus answer tokens)",
+            });
+        }
         if plan.is_internal() {
             body["ledger"] = serde_json::to_value(s.hub.ledger.snapshot()).unwrap_or_default();
         }
@@ -1037,6 +1091,23 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
         h
+    }
+
+    /// POOL47: `wallet=mkw_<hex>` on a key's line binds it. Negative
+    /// controls: a line without it, one with a secret in its place and one
+    /// with a broken id bind nothing.
+    #[test]
+    fn key_file_binds_a_key_to_a_wallet_by_public_id_only() {
+        let hash = hex::encode(Sha256::digest(b"k"));
+        let w = "cd".repeat(32);
+        let text = format!(
+            "ours {hash} internal wallet=mkw_{w}\nfree {hash} internal\nleak {hash} wallet=mkwsec_{w}\nbroken {hash} wallet=mkw_12\n"
+        );
+        let wallets = parse_wallets(&text);
+        assert_eq!(wallets.get("ours"), Some(&w));
+        assert_eq!(wallets.len(), 1, "{wallets:?}");
+        // The plan on the line still parses beside the wallet.
+        assert!(parse_plans(&text)["ours"].is_internal());
     }
 
     #[test]

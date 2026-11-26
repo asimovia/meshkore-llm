@@ -81,6 +81,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/v1/models", get(crate::front::models))
         .route("/pool/v1/credits", get(crate::front::credits))
+        .route("/pool/v1/credits/merge", post(crate::agent::merge))
         .route("/pool/v1/status", get(status))
         .route("/metrics", get(metrics))
         .route("/pool/v1/stats", get(stats))
@@ -370,6 +371,7 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
 
     let (tx, mut rx) = unbounded_channel::<ToNode>();
     let node_id = hello.node_id.clone();
+    let wallet = hello.wallet.clone();
     let session_id = match hub.admit(&nonce, hello, ip, tx) {
         Ok(s) => s,
         Err(reason) => {
@@ -379,7 +381,7 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
         }
     };
     // The daemon's key is its owner's identity: welcome it now (POOL46).
-    crate::agent::welcome_node(&hub, &node_id, ip);
+    crate::agent::welcome_node(&hub, &node_id, wallet.as_deref(), ip);
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {

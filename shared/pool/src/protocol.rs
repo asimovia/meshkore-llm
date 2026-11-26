@@ -164,6 +164,11 @@ pub struct Hello {
     /// Present only while the engine is loaded or ready (a head: ready).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<Running>,
+    /// The wallet this node earns into (POOL47): `mkw_` and the wallet's
+    /// public key in hex. Left out, the node earns into its own key. Only
+    /// ever a public key: a node needs no wallet secret to earn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<String>,
     /// What the machine is, for the public monitor (POOL42): chip or GPU
     /// model, CPU, cores, operating system version, free disk. Never a
     /// host name, a user name or a path. Older nodes leave it out.
@@ -582,6 +587,7 @@ mod tests {
     fn messages_round_trip_with_stable_tags() {
         let hello = ToCoordinator::Hello(Hello {
             caps: None,
+            wallet: None,
             protocol: PROTOCOL_VERSION,
             node_id: "ab".into(),
             sig: "cd".into(),

@@ -153,9 +153,61 @@ static CALLS: LazyLock<CallGate> = LazyLock::new(CallGate::default);
 /// A node joined: its key is the stable identity of a person who installed
 /// the daemon, so it gets the welcome package now and can ask the network
 /// from anywhere without having called first. Same rules as any caller.
-pub fn welcome_node(hub: &crate::hub::PoolHub, node_id: &str, ip: Option<IpAddr>) {
-    if hub.ledger.welcome(node_id, &network_of(ip), &POLICY, crate::hub::unix_now()) == Welcome::Granted {
+///
+/// `wallet` is what the node named in its hello (POOL47): the package goes
+/// to the wallet the node earns into, once per wallet, so ten machines on
+/// one wallet bring one package.
+pub fn welcome_node(hub: &crate::hub::PoolHub, node_id: &str, wallet: Option<&str>, ip: Option<IpAddr>) {
+    let now = crate::hub::unix_now();
+    let named = wallet.and_then(crate::credits::parse_wallet);
+    if wallet.is_some() && named.is_none() {
+        warn!(node = &node_id[..node_id.len().min(12)], "Node named a wallet that is not a public wallet id; ignored");
+    } else if !hub.ledger.bind(node_id, named.as_deref(), now) {
+        info!(node = &node_id[..node_id.len().min(12)], "Node changed wallet too recently; it keeps the one it had");
+    }
+    let account = hub.ledger.wallet_of(node_id);
+    if hub.ledger.welcome(&account, &network_of(ip), &POLICY, now) == Welcome::Granted {
         info!(node = &node_id[..node_id.len().min(12)], "Node joined: welcome credits granted");
+    }
+}
+
+/// Balance under which a wallet that pays for issued keys is reported.
+fn low_balance() -> i64 {
+    std::env::var("HYVERK_WALLET_LOW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250_000)
+}
+
+static LOW_WALLETS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Is this wallet under `low`, and is that news? One warning when it goes
+/// under, one line when it is back: an alert, not a log every tick.
+pub fn low_changed(seen: &mut std::collections::HashSet<String>, wallet: &str, balance: i64, low: i64) -> Option<bool> {
+    let is_low = balance < low;
+    match (is_low, seen.contains(wallet)) {
+        (true, false) => {
+            seen.insert(wallet.to_string());
+            Some(true)
+        }
+        (false, true) => {
+            seen.remove(wallet);
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Called on the hub's tick: say so when a wallet that pays for issued
+/// keys runs low, before it is empty and its holders are turned away.
+pub fn watch_wallets(hub: &crate::hub::PoolHub) {
+    let wallets: std::collections::HashSet<String> = KEYS.wallets().into_values().collect();
+    let low = low_balance();
+    let mut seen = LOW_WALLETS.lock().unwrap();
+    for w in wallets {
+        let b = hub.ledger.balance(&w);
+        match low_changed(&mut seen, &w, b.balance, low) {
+            Some(true) => warn!(wallet = &w[..12], balance = b.balance, earned = b.earned, spent = b.spent, low, "WALLET LOW: the keys it pays for will be refused at zero"),
+            Some(false) => info!(wallet = &w[..12], balance = b.balance, "Wallet back above its low mark"),
+            None => {}
+        }
     }
 }
 
@@ -460,6 +512,41 @@ pub fn credits_view(s: &AppState, headers: &HeaderMap) -> Option<Result<Value, R
     })
 }
 
+/// `POST /pool/v1/credits/merge` with `{"to": "mkw_..."}`, signed by the
+/// source wallet (POOL47): move everything it earned into `to` and retire
+/// it, so the machines that named it earn into `to` from now on. This is
+/// how a wallet is changed or rotated. Welcome credits do not move.
+pub async fn merge(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    const PATH: &str = "/pool/v1/credits/merge";
+    let now = crate::hub::unix_now();
+    let signer = headers
+        .get(SIG_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|sig| verify_sig(sig, "POST", PATH, &body, now).ok())
+        .filter(|(pubkey, nonce)| NONCES.remember(pubkey, nonce, now));
+    let Some((from, _)) = signer else {
+        return openai_error(StatusCode::UNAUTHORIZED, "invalid_signature", "a merge is signed by the source wallet (MeshKore-Sig v1) and is good once", None);
+    };
+    let to = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("to").and_then(Value::as_str).and_then(crate::credits::parse_wallet));
+    let Some(to) = to else {
+        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "\"to\" must be a wallet id: mkw_ and 64 hex characters", None);
+    };
+    match s.hub.ledger.merge(&from, &to) {
+        Ok(moved) => {
+            info!(from = &from[..12], to = &to[..12], moved, "Wallet merged");
+            Json(json!({ "moved": moved, "from": s.hub.ledger.balance(&from), "to_wallet": format!("{}{to}", crate::credits::WALLET_PREFIX) })).into_response()
+        }
+        Err(e) => {
+            let why = match e {
+                crate::credits::MergeError::SameWallet => "a wallet cannot merge into itself",
+                crate::credits::MergeError::Retired => "the destination wallet has itself merged away",
+                crate::credits::MergeError::NothingToMove => "this wallet already merged and has nothing left to move",
+            };
+            openai_error(StatusCode::CONFLICT, "merge_refused", why, None)
+        }
+    }
+}
+
 // ── Registry heartbeat ────────────────────────────────────────────────────
 
 /// What the heartbeat needs. `None` (no id or no key in the environment)
@@ -609,6 +696,75 @@ mod tests {
         assert!(n.remember("c", "1", 1001));
     }
 
+    /// POOL47: an issued key bound to a wallet has no free tier. With the
+    /// wallet empty it is refused with 402 before anything else, whatever
+    /// its plan says. Negative control: the same key unbound is not asked
+    /// for credits (it goes on to the pool, which here is not serving).
+    #[tokio::test]
+    async fn a_bound_key_is_refused_when_its_wallet_is_empty() {
+        let s = app();
+        let wallet = "5e".repeat(32);
+        let body = || Bytes::from_static(b"{\"messages\":[]}");
+        s.hub.ledger.set_key_wallets([("meshkore-agents".to_string(), wallet.clone())].into());
+        let (r, _) = crate::front::serve(s.clone(), "meshkore-agents".into(), KeyPlan::internal(), body()).await;
+        assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+        // Its machines earn: now it passes the wallet and reaches the pool.
+        s.hub.ledger.bind("m1", Some(&wallet), 0);
+        s.hub.ledger.credit(&[("m1".into(), 1)], 5000);
+        let (r, _) = crate::front::serve(s.clone(), "meshkore-agents".into(), KeyPlan::internal(), body()).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "paid for; only the empty pool stops it");
+        // Unbound: the old free tier, never asked for credits.
+        s.hub.ledger.set_key_wallets(HashMap::new());
+        let (r, _) = crate::front::serve(s.clone(), "reddit-classifier".into(), KeyPlan::internal(), body()).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The low-balance alert fires once when a wallet goes under and once
+    /// when it is back. Negative control: staying under, or staying above,
+    /// says nothing.
+    #[test]
+    fn low_balance_is_reported_on_the_change_not_every_tick() {
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(low_changed(&mut seen, "w", 900, 500), None, "above: quiet");
+        assert_eq!(low_changed(&mut seen, "w", 400, 500), Some(true), "went under");
+        assert_eq!(low_changed(&mut seen, "w", 100, 500), None, "still under: quiet");
+        assert_eq!(low_changed(&mut seen, "w", -5, 500), None);
+        assert_eq!(low_changed(&mut seen, "w", 600, 500), Some(false), "back");
+        assert_eq!(low_changed(&mut seen, "other", 10, 500), Some(true), "each wallet on its own");
+    }
+
+    /// A merge is signed by the source wallet and good once. Negative
+    /// controls: no signature, someone else's signature for another body,
+    /// and the same signed request sent twice.
+    #[tokio::test]
+    async fn a_merge_needs_the_source_wallets_signature_once() {
+        let s = app();
+        let (from, to) = (NodeKey::generate(), NodeKey::generate());
+        s.hub.ledger.credit(&[(from.node_id(), 1)], 700);
+        let body = serde_json::to_vec(&json!({ "to": format!("mkw_{}", to.node_id()) })).unwrap();
+        let path = "/pool/v1/credits/merge";
+        let call = |h: HeaderMap, b: Vec<u8>| merge(State(s.clone()), h, Bytes::from(b));
+        let sig = |k: &NodeKey, b: &[u8]| {
+            let mut h = HeaderMap::new();
+            h.insert(SIG_HEADER, k.meshkore_sig("POST", path, b, crate::hub::unix_now()).parse().unwrap());
+            h
+        };
+        assert_eq!(call(HeaderMap::new(), body.clone()).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(sig(&from, b"{}"), body.clone()).await.status(), StatusCode::UNAUTHORIZED, "signed for another body");
+        assert_eq!(s.hub.ledger.balance(&to.node_id()).balance, 0, "nothing moved yet");
+
+        let once = sig(&from, &body);
+        assert_eq!(call(once.clone(), body.clone()).await.status(), StatusCode::OK);
+        assert_eq!(s.hub.ledger.balance(&to.node_id()).balance, 700);
+        assert_eq!(s.hub.ledger.balance(&from.node_id()).balance, 0);
+        assert_eq!(call(once, body.clone()).await.status(), StatusCode::UNAUTHORIZED, "replay");
+        // The destination cannot pull: only the source's key moves credits.
+        let pull = serde_json::to_vec(&json!({ "to": format!("mkw_{}", to.node_id()) })).unwrap();
+        s.hub.ledger.credit(&[("someone".into(), 1)], 50);
+        assert_eq!(call(sig(&to, &pull), pull.clone()).await.status(), StatusCode::CONFLICT, "into itself");
+        assert_eq!(call(sig(&from, b"x"), b"x".to_vec()).await.status(), StatusCode::BAD_REQUEST, "no destination");
+    }
+
     /// What one network can send in an hour is bounded whatever keys it
     /// uses. Negative control: the request past the limit is refused, while
     /// another network and the next hour are not.
@@ -686,10 +842,10 @@ mod tests {
         let s = app();
         let (a, b) = (NodeKey::generate(), NodeKey::generate());
         let ip: Option<IpAddr> = Some("192.0.9.5".parse().unwrap());
-        welcome_node(&s.hub, &a.node_id(), ip);
-        welcome_node(&s.hub, &a.node_id(), ip);
+        welcome_node(&s.hub, &a.node_id(), None, ip);
+        welcome_node(&s.hub, &a.node_id(), None, ip);
         assert_eq!(s.hub.ledger.balance(&a.node_id()).granted, POLICY.credits);
-        welcome_node(&s.hub, &b.node_id(), Some("192.0.9.77".parse().unwrap()));
+        welcome_node(&s.hub, &b.node_id(), None, Some("192.0.9.77".parse().unwrap()));
         assert_eq!(s.hub.ledger.balance(&b.node_id()).granted, 0, "same network, second key");
     }
 
@@ -728,7 +884,7 @@ mod tests {
         assert!(ask_to_chat(&json!([1])).is_err());
 
         let answer = json!({ "model": "m1", "choices": [{ "message": { "content": "hello" } }], "usage": { "prompt_tokens": 3, "completion_tokens": 1 } });
-        let b = Balance { granted: 10, earned: 0, spent: 4, balance: 6 };
+        let b = Balance { granted: 10, earned: 0, spent: 4, merged_in: 0, merged_out: 0, balance: 6 };
         let out = chat_to_ask(&answer, Some(&b)).unwrap();
         assert_eq!(out, json!({ "output": "hello", "model": "m1", "usage": { "prompt_tokens": 3, "completion_tokens": 1 }, "credits": { "balance": 6 } }));
         // Every path the card promises in `returns` is in the reply.

@@ -15,6 +15,12 @@
 //!   is what it was granted the first time it was seen, plus what the node
 //!   with the same key earned, minus the tokens it spent (prompt and
 //!   answer). Nothing here is money.
+//! - A wallet is a key pair named by its public key (POOL47). A node earns
+//!   into the wallet it names; with none named, into its own key, which is
+//!   what a signed caller's account already was. Several nodes may name one
+//!   wallet. An issued key can be bound to a wallet too: the key says who
+//!   asks, the wallet pays. A wallet can merge what it earned into another,
+//!   signed by its own key; welcome credits never move.
 //! - The ledger is a JSON file (`HYVERK_CREDITS_FILE`), flushed by the
 //!   hub's tick when it changed, so a restart or a deploy loses at most a
 //!   few seconds of counts.
@@ -118,6 +124,57 @@ pub enum Welcome {
 /// never collides with the name of an issued key.
 pub const ACCOUNT_PREFIX: &str = "mk:";
 
+/// How a wallet's public key is written in settings and key files:
+/// `mkw_` and 64 hex characters. Inside the ledger it is the bare hex, the
+/// same form a node id has.
+pub const WALLET_PREFIX: &str = "mkw_";
+/// How a wallet's SECRET is written by the tool that makes one. It belongs
+/// in the cluster's credentials folder and nowhere a service can read: the
+/// hub refuses to start if it sees this prefix in its environment or its
+/// key file ([`secret_in_sight`]).
+pub const WALLET_SECRET_PREFIX: &str = "mkwsec_";
+/// Seconds a node waits before it may name a different wallet again.
+pub const REBIND_EVERY_SECS: u64 = 24 * 3600;
+
+/// The public key (hex) in `mkw_<hex>`, a `did:key:<hex>` or bare hex.
+/// `None` for anything else, a secret included.
+pub fn parse_wallet(s: &str) -> Option<String> {
+    let s = s.trim();
+    let hex_part = s.strip_prefix(WALLET_PREFIX).or_else(|| s.strip_prefix("did:key:")).unwrap_or(s);
+    (hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex_part.to_ascii_lowercase())
+}
+
+/// Where a wallet secret is visible to this process, if anywhere: the name
+/// of the environment variable, or "key file". A wallet secret has no
+/// business on a server; this is the check that says so out loud.
+pub fn secret_in_sight(env: impl Iterator<Item = (String, String)>, key_file: &str) -> Option<String> {
+    for (name, value) in env {
+        if value.contains(WALLET_SECRET_PREFIX) {
+            return Some(format!("environment variable {name}"));
+        }
+    }
+    key_file.contains(WALLET_SECRET_PREFIX).then(|| "key file".to_string())
+}
+
+/// The tokens a cluster's machines are credited for one report of its
+/// head: what it generated, and, when `with_prompt`, also the prompt tokens
+/// it processed.
+///
+/// A request is charged prompt plus answer. With only the answer credited,
+/// a wallet whose machines serve its own requests gets back about a ninth
+/// of what it pays (our requests are some 1,150 prompt and 150 answer
+/// tokens): it drains however many machines it has. Crediting the prompt
+/// too closes the loop: what is spent on a request is what its machines
+/// earn for serving it. It is a switch because it changes what "earned"
+/// means on the monitor; the operator decides.
+pub fn earned_tokens(generated: u64, prompt: u64, with_prompt: bool) -> u64 {
+    if with_prompt {
+        generated + prompt
+    } else {
+        generated
+    }
+}
+
 /// The holder name under which a signed caller's usage is kept.
 pub fn account_holder(pubkey_hex: &str) -> String {
     format!("{ACCOUNT_PREFIX}{pubkey_hex}")
@@ -209,6 +266,41 @@ pub struct NodeCredit {
     pub tokens_served: u64,
     /// Of those, as head.
     pub tokens_as_head: u64,
+    /// Of `credits`, what was earned while the node named another wallet:
+    /// it counts for that wallet, not for the node's own key.
+    #[serde(default)]
+    pub to_wallet: f64,
+}
+
+/// What a wallet holds beyond its own key's entries (POOL47).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WalletBook {
+    /// Credits earned for it by nodes that name it.
+    pub earned: f64,
+    /// Tokens spent through issued keys bound to it.
+    pub charged: u64,
+    pub merged_in: u64,
+    pub merged_out: u64,
+    /// Set once it merged into another wallet: what its nodes earn from
+    /// then on goes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_into: Option<String>,
+}
+
+/// The wallet a node named, and since when.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Binding {
+    pub wallet: String,
+    pub since: u64,
+}
+
+/// Why a merge was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeError {
+    SameWallet,
+    /// The destination has itself merged away.
+    Retired,
+    NothingToMove,
 }
 
 /// A signed caller, named by its public key (hex).
@@ -223,12 +315,19 @@ pub struct Account {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Balance {
     pub granted: u64,
-    /// Whole credits the node with the same key earned by serving.
+    /// Whole credits earned by serving: by the node with the same key, and
+    /// by every node that names this wallet.
     pub earned: u64,
-    /// Prompt plus answer tokens of its answered requests.
+    /// Prompt plus answer tokens of its answered requests: signed with its
+    /// key, or through an issued key bound to it.
     pub spent: u64,
-    /// `granted + earned - spent`; below zero after a last answer that
-    /// cost more than was left.
+    /// Earned credits merged in from other wallets, and merged out.
+    #[serde(default)]
+    pub merged_in: u64,
+    #[serde(default)]
+    pub merged_out: u64,
+    /// `granted + earned + merged_in - merged_out - spent`; below zero
+    /// after a last answer that cost more than was left.
     pub balance: i64,
 }
 
@@ -247,6 +346,12 @@ pub struct LedgerData {
     pub networks: HashMap<String, Vec<u64>>,
     #[serde(default)]
     pub network_salt: String,
+    /// The wallet each node named (POOL47). A node not listed earns into
+    /// its own key.
+    #[serde(default)]
+    pub bindings: HashMap<String, Binding>,
+    #[serde(default)]
+    pub wallets: HashMap<String, WalletBook>,
 }
 
 /// Why a request is refused before it queues.
@@ -259,6 +364,9 @@ pub struct OverQuota {
 pub struct Ledger {
     path: Option<PathBuf>,
     state: Mutex<(LedgerData, bool)>,
+    /// Issued keys bound to a wallet (from the key file, not saved here):
+    /// what such a key spends is charged to the wallet.
+    key_wallets: Mutex<HashMap<String, String>>,
 }
 
 pub fn utc_day(unix_secs: u64) -> u64 {
@@ -287,7 +395,7 @@ impl Ledger {
                 Err(_) => None,
             })
             .unwrap_or_default();
-        Self { path, state: Mutex::new((data, false)) }
+        Self { path, state: Mutex::new((data, false)), key_wallets: Mutex::new(HashMap::new()) }
     }
 
     pub fn from_env() -> Self {
@@ -318,7 +426,107 @@ impl Ledger {
         u.prompt_tokens += prompt;
         u.completion_tokens += completion;
         u.day_tokens += prompt + completion;
+        // An issued key bound to a wallet: the key keeps its own count
+        // above, and the wallet pays.
+        if let Some(wallet) = self.key_wallets.lock().unwrap().get(holder) {
+            st.0.wallets.entry(wallet.clone()).or_default().charged += prompt + completion;
+        }
         st.1 = true;
+    }
+
+    /// Which issued keys are bound to which wallet, as the key file says
+    /// now. Replaces what was set before.
+    pub fn set_key_wallets(&self, map: HashMap<String, String>) {
+        *self.key_wallets.lock().unwrap() = map;
+    }
+
+    /// The wallet an issued key is bound to.
+    pub fn key_wallet(&self, holder: &str) -> Option<String> {
+        self.key_wallets.lock().unwrap().get(holder).cloned()
+    }
+
+    /// The wallet `node` earns into: the one it named (following a merge),
+    /// or its own key.
+    pub fn wallet_of(&self, node: &str) -> String {
+        Self::wallet_in(&self.state.lock().unwrap().0, node)
+    }
+
+    fn wallet_in(data: &LedgerData, node: &str) -> String {
+        let mut w = data.bindings.get(node).map_or(node, |b| b.wallet.as_str());
+        // A retired wallet hands its nodes' earnings on. Chains are short;
+        // the bound is against a loop written by hand into the file.
+        for _ in 0..8 {
+            match data.wallets.get(w).and_then(|b| b.retired_into.as_deref()) {
+                Some(next) => w = next,
+                None => break,
+            }
+        }
+        w.to_string()
+    }
+
+    /// A node names the wallet it earns into (`None`: its own key). True
+    /// when the binding is now as asked; false when the node changed
+    /// wallet too recently and keeps the one it had.
+    pub fn bind(&self, node: &str, wallet: Option<&str>, unix_secs: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let wanted = wallet.filter(|w| *w != node);
+        let current = st.0.bindings.get(node);
+        if current.map(|b| b.wallet.as_str()) == wanted {
+            return true;
+        }
+        if current.is_some_and(|b| unix_secs < b.since.saturating_add(REBIND_EVERY_SECS)) {
+            return false;
+        }
+        match wanted {
+            Some(w) => {
+                st.0.bindings.insert(node.to_string(), Binding { wallet: w.to_string(), since: unix_secs });
+            }
+            None => {
+                st.0.bindings.remove(node);
+            }
+        }
+        st.1 = true;
+        true
+    }
+
+    /// Move everything `from` earned and has not spent into `to`, and
+    /// retire `from`: its nodes earn into `to` from now on. Welcome credits
+    /// stay where they were given. The caller has checked that `from`'s
+    /// key signed this. Returns the credits moved.
+    pub fn merge(&self, from: &str, to: &str) -> Result<u64, MergeError> {
+        if from == to {
+            return Err(MergeError::SameWallet);
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.0.wallets.get(to).is_some_and(|w| w.retired_into.is_some()) {
+            return Err(MergeError::Retired);
+        }
+        let b = Self::balance_in(&st.0, from);
+        // Welcome credits are spent first, so what is left of the earned
+        // side is the balance, capped by what was earned or merged in.
+        let movable = b.balance.max(0).min((b.earned + b.merged_in).saturating_sub(b.merged_out) as i64) as u64;
+        let already = st.0.wallets.get(from).is_some_and(|w| w.retired_into.is_some());
+        if movable == 0 && already {
+            return Err(MergeError::NothingToMove);
+        }
+        let src = st.0.wallets.entry(from.to_string()).or_default();
+        src.merged_out += movable;
+        src.retired_into = Some(to.to_string());
+        st.0.wallets.entry(to.to_string()).or_default().merged_in += movable;
+        st.1 = true;
+        Ok(movable)
+    }
+
+    fn balance_in(data: &LedgerData, pubkey: &str) -> Balance {
+        let granted = data.accounts.get(pubkey).map_or(0, |a| a.granted);
+        let own = data.nodes.get(pubkey).map_or(0.0, |n| (n.credits - n.to_wallet).max(0.0));
+        let book = data.wallets.get(pubkey);
+        let earned = (own + book.map_or(0.0, |w| w.earned)).floor() as u64;
+        let signed = data.keys.get(&account_holder(pubkey)).map_or(0, |u| u.prompt_tokens + u.completion_tokens);
+        let spent = signed + book.map_or(0, |w| w.charged);
+        let (merged_in, merged_out) = book.map_or((0, 0), |w| (w.merged_in, w.merged_out));
+        let balance = (granted + earned + merged_in) as i64 - (merged_out + spent) as i64;
+        Balance { granted, earned, spent, merged_in, merged_out, balance }
     }
 
     /// `tokens` produced by a cluster whose members held `shares` bytes
@@ -330,11 +538,19 @@ impl Ledger {
         }
         let mut st = self.state.lock().unwrap();
         for (i, (node, bytes)) in shares.iter().enumerate() {
+            let share = tokens as f64 * *bytes as f64 / total as f64;
+            let wallet = Self::wallet_in(&st.0, node);
             let c = st.0.nodes.entry(node.clone()).or_default();
-            c.credits += tokens as f64 * *bytes as f64 / total as f64;
+            c.credits += share;
             c.tokens_served += tokens;
             if i == 0 {
                 c.tokens_as_head += tokens;
+            }
+            // The machine's own figure stays whole; a node that names a
+            // wallet earns for that wallet.
+            if wallet != *node {
+                c.to_wallet += share;
+                st.0.wallets.entry(wallet).or_default().earned += share;
             }
         }
         st.1 = true;
@@ -382,14 +598,20 @@ impl Ledger {
         Welcome::Granted
     }
 
-    /// What the signed caller `pubkey` has: its grant, plus what the node
-    /// with that key earned, minus what it spent.
+    /// What the wallet `pubkey` has: its welcome grant, plus what was
+    /// earned for it (by the node with that key and by every node naming
+    /// it), plus merges in, minus merges out and what it spent.
     pub fn balance(&self, pubkey: &str) -> Balance {
+        Self::balance_in(&self.state.lock().unwrap().0, pubkey)
+    }
+
+    /// The nodes that earn into `wallet` now, with what each earned in all.
+    pub fn wallet_nodes(&self, wallet: &str) -> Vec<(String, NodeCredit)> {
         let st = self.state.lock().unwrap();
-        let granted = st.0.accounts.get(pubkey).map_or(0, |a| a.granted);
-        let earned = st.0.nodes.get(pubkey).map_or(0, |n| n.credits.max(0.0).floor() as u64);
-        let spent = st.0.keys.get(&account_holder(pubkey)).map_or(0, |u| u.prompt_tokens + u.completion_tokens);
-        Balance { granted, earned, spent, balance: (granted + earned) as i64 - spent as i64 }
+        let mut out: Vec<(String, NodeCredit)> =
+            st.0.nodes.iter().filter(|(n, _)| Self::wallet_in(&st.0, n) == wallet).map(|(n, c)| (n.clone(), c.clone())).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     pub fn key(&self, holder: &str) -> KeyUsage {
@@ -544,6 +766,148 @@ mod tests {
         assert_eq!(l.welcome("b", "10.0.2.0/24", &day, 86_401), Welcome::Granted);
         assert_eq!(l.welcome("c", "10.0.3.0/24", &day, 86_402), Welcome::Refused);
         assert_eq!(l.welcome("c", "10.0.3.0/24", &day, 2 * 86_400), Welcome::Granted, "next day");
+    }
+
+    /// POOL47: an issued key bound to a wallet charges the wallet, and what
+    /// machines naming that wallet earn pays for it. Negative controls: a
+    /// key that is not bound charges no wallet, and a machine that names no
+    /// wallet earns only for itself.
+    #[test]
+    fn a_bound_key_spends_what_the_wallets_machines_earn() {
+        let l = Ledger::open(None);
+        let (w, other) = ("11".repeat(32), "22".repeat(32));
+        l.set_key_wallets([("reddit-classifier".to_string(), w.clone())].into());
+        assert_eq!(l.key_wallet("reddit-classifier"), Some(w.clone()));
+        assert_eq!(l.key_wallet("someone-else"), None);
+
+        // Three machines name the wallet, a fourth names nothing.
+        for n in ["m1", "m2", "m3"] {
+            assert!(l.bind(n, Some(&w), 0));
+        }
+        l.credit(&[("m1".into(), 2), ("m2".into(), 1), ("m3".into(), 1), ("solo".into(), 4)], 8000);
+        assert_eq!(l.balance(&w).earned, 4000, "m1 2000 + m2 1000 + m3 1000");
+        assert_eq!(l.node("m1").credits, 2000.0, "the machine's own figure stays whole");
+        assert_eq!(l.balance("m1").earned, 0, "but it is the wallet's to spend, not the node key's");
+        assert_eq!(l.balance("solo").earned, 4000, "a machine with no wallet earns for its own key");
+        assert_eq!(l.balance(&other), Balance::default(), "a wallet nobody names has nothing");
+
+        // The bound key spends: its own count moves, and the wallet pays.
+        l.spend("reddit-classifier", 1150, 150, 10);
+        assert_eq!(l.key("reddit-classifier").prompt_tokens, 1150);
+        let b = l.balance(&w);
+        assert_eq!((b.earned, b.spent, b.balance), (4000, 1300, 2700));
+        // The unbound key spends: no wallet is touched.
+        l.spend("someone-else", 500, 500, 10);
+        assert_eq!(l.balance(&w).spent, 1300);
+        assert_eq!(l.balance(&other).spent, 0);
+        // Unbinding the key stops the charging.
+        l.set_key_wallets(HashMap::new());
+        l.spend("reddit-classifier", 10, 10, 11);
+        assert_eq!(l.balance(&w).spent, 1300);
+        // Who earns into the wallet, for the owner's view.
+        let names: Vec<String> = l.wallet_nodes(&w).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["m1", "m2", "m3"]);
+    }
+
+    /// One wallet, many machines, one welcome package; and a node may not
+    /// hop between wallets. Negative controls: the second machine on the
+    /// wallet brings no second package, and a rebinding inside the wait is
+    /// refused and changes nothing.
+    #[test]
+    fn a_shared_wallet_gets_one_package_and_nodes_do_not_hop() {
+        let l = Ledger::open(None);
+        let p = WelcomePolicy { credits: 100, cooldown_secs: 0, per_network: 10, window_secs: 1000, per_day: 50, calls_per_hour: 1 };
+        let (w, w2) = ("aa".repeat(32), "bb".repeat(32));
+        assert!(l.bind("m1", Some(&w), 0) && l.bind("m2", Some(&w), 0));
+        assert_eq!(l.welcome(&l.wallet_of("m1"), "10.0.0.0/24", &p, 1), Welcome::Granted);
+        assert_eq!(l.welcome(&l.wallet_of("m2"), "10.0.9.0/24", &p, 2), Welcome::Already);
+        assert_eq!(l.balance(&w).granted, 100);
+
+        assert!(l.bind("m1", Some(&w), 5), "naming the same wallet again is nothing");
+        assert!(!l.bind("m1", Some(&w2), REBIND_EVERY_SECS - 1), "too soon");
+        assert_eq!(l.wallet_of("m1"), w);
+        assert!(l.bind("m1", Some(&w2), REBIND_EVERY_SECS));
+        assert_eq!(l.wallet_of("m1"), w2);
+        assert!(!l.bind("m1", None, REBIND_EVERY_SECS + 1), "nor back to its own key right away");
+        assert!(l.bind("m3", Some("m3"), 0) && l.wallet_of("m3") == "m3", "naming yourself is naming nothing");
+    }
+
+    /// Merge is how a wallet is changed: everything earned moves, welcome
+    /// credits stay, and the old wallet's machines earn into the new one.
+    /// Negative controls: into itself, into a retired wallet, and a second
+    /// merge with nothing left are all refused.
+    #[test]
+    fn merge_moves_what_was_earned_and_retires_the_wallet() {
+        let l = Ledger::open(None);
+        let p = WelcomePolicy { credits: 1000, cooldown_secs: 0, per_network: 10, window_secs: 1000, per_day: 50, calls_per_hour: 1 };
+        let (old, new, third) = ("0a".repeat(32), "0b".repeat(32), "0c".repeat(32));
+        assert!(l.bind("m1", Some(&old), 0));
+        assert_eq!(l.welcome(&old, "10.1.0.0/24", &p, 1), Welcome::Granted);
+        l.credit(&[("m1".into(), 1)], 5000);
+        // 1,400 spent: the welcome 1,000 goes first, then 400 of the earned.
+        l.spend(&account_holder(&old), 1400, 0, 2);
+        assert_eq!(l.merge(&old, &old), Err(MergeError::SameWallet));
+        assert_eq!(l.merge(&old, &new), Ok(4600));
+        let (o, n) = (l.balance(&old), l.balance(&new));
+        assert_eq!((o.merged_out, o.balance), (4600, 0), "nothing left: the welcome part was already spent");
+        assert_eq!((n.merged_in, n.balance, n.granted), (4600, 4600, 0), "no welcome credits travelled");
+        // The old wallet's machine now earns for the new one.
+        l.credit(&[("m1".into(), 1)], 300);
+        assert_eq!(l.balance(&new).balance, 4900);
+        assert_eq!(l.balance(&old).balance, 0);
+        assert_eq!(l.wallet_of("m1"), new);
+        assert_eq!(l.merge(&old, &third), Err(MergeError::NothingToMove));
+        assert_eq!(l.merge(&third, &old), Err(MergeError::Retired));
+
+        // Unspent welcome credits stay behind.
+        let l = Ledger::open(None);
+        assert_eq!(l.welcome(&old, "10.2.0.0/24", &p, 1), Welcome::Granted);
+        l.credit(&[(old.clone(), 1)], 200);
+        assert_eq!(l.merge(&old, &new), Ok(200));
+        assert_eq!(l.balance(&old).balance, 1000, "the package stays where it was given");
+    }
+
+    /// The loop a wallet lives on. With only answers credited, three
+    /// machines serving their own wallet's requests lose most of what they
+    /// pay; with prompts credited too, they break even. Negative control:
+    /// the switch off is exactly today's rule.
+    #[test]
+    fn crediting_the_prompt_is_what_makes_a_closed_loop_break_even() {
+        let w = "77".repeat(32);
+        let run = |with_prompt: bool| {
+            let l = Ledger::open(None);
+            l.set_key_wallets([("ours".to_string(), w.clone())].into());
+            for n in ["m1", "m2", "m3"] {
+                l.bind(n, Some(&w), 0);
+            }
+            // 100 requests of 1,150 prompt and 150 answer tokens, served by
+            // the wallet's own three machines.
+            for _ in 0..100 {
+                l.credit(&[("m1".into(), 2), ("m2".into(), 1), ("m3".into(), 1)], earned_tokens(150, 1150, with_prompt));
+                l.spend("ours", 1150, 150, 1);
+            }
+            l.balance(&w)
+        };
+        let today = run(false);
+        assert_eq!((today.earned, today.spent, today.balance), (15_000, 130_000, -115_000));
+        let closed = run(true);
+        assert_eq!((closed.earned, closed.spent, closed.balance), (130_000, 130_000, 0));
+        assert_eq!(earned_tokens(150, 1150, false), 150, "off is today's rule");
+    }
+
+    /// Only a public wallet id is a wallet; a secret in sight is named.
+    /// Negative control: a clean environment and key file find nothing.
+    #[test]
+    fn wallet_ids_parse_and_a_secret_in_sight_is_found() {
+        let h = "Ab".repeat(32);
+        assert_eq!(parse_wallet(&format!("mkw_{h}")), Some(h.to_lowercase()));
+        assert_eq!(parse_wallet(&format!("did:key:{h}")), Some(h.to_lowercase()));
+        assert_eq!(parse_wallet(&format!("mkwsec_{h}")), None, "a secret is not a wallet id");
+        assert_eq!(parse_wallet("mkw_abc"), None);
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>().into_iter();
+        assert_eq!(secret_in_sight(env(&[("PATH", "/bin"), ("HYVERK_WALLET", &format!("mkw_{h}"))]), "reddit abc wallet=mkw_x"), None);
+        assert_eq!(secret_in_sight(env(&[("OUR_WALLET", &format!("mkwsec_{h}"))]), ""), Some("environment variable OUR_WALLET".into()));
+        assert_eq!(secret_in_sight(env(&[]), &format!("reddit abc wallet=mkwsec_{h}")), Some("key file".into()));
     }
 
     /// A person is their /24 or their /64, not one address.
