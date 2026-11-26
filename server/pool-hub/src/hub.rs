@@ -1182,7 +1182,10 @@ impl PoolHub {
                 queue: queue as u64,
                 lending: inner.nodes.values().filter(|n| n.lending && n.away_since.is_none()).count() as u64,
                 online: inner.nodes.len() as u64,
-                lent_bytes: inner.nodes.values().filter(|n| n.lending && n.away_since.is_none()).map(|n| n.lent_bytes()).sum(),
+                lent_bytes: {
+                    let ram = self.ram_counts(&inner);
+                    inner.nodes.values().filter(|n| n.lending && n.away_since.is_none()).map(|n| Self::counted_bytes(n, ram)).sum()
+                },
                 clusters_serving: serving.len() as u64,
                 members_serving: serving.iter().map(|g| g.plan.members.len() as u64).sum(),
                 model: primary(&inner.clusters).map(|g| g.model.id.clone()),
@@ -1614,7 +1617,7 @@ impl PoolHub {
             machines: g.plan.members.len(),
             weights_bytes: g.model.weights_bytes(),
             footprint_bytes: g.model.footprint_bytes(),
-            lent_bytes: members.iter().map(|n| n.lent_bytes()).sum(),
+            lent_bytes: { let ram = self.ram_counts_in(nodes); members.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
             ram_bytes: members.iter().map(|n| n.hello.host.total_ram_bytes).sum(),
             accelerators,
         };
@@ -1691,7 +1694,7 @@ impl PoolHub {
             members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes_online: inner.nodes.len(),
             nodes_lending: lending.len(),
-            lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
+            lent_bytes: { let ram = self.ram_counts(&*inner); lending.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
             clusters: inner.clusters.len(),
             waiting: self.waiting(&inner),
         }
@@ -1714,7 +1717,7 @@ impl PoolHub {
             model_name: model.name.clone(),
             footprint_bytes: model.footprint_bytes(),
             min_members: p.floor(),
-            lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
+            lent_bytes: { let ram = self.ram_counts(&*inner); lending.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
             nodes_lending: lending.len(),
         })
     }
@@ -1821,7 +1824,7 @@ impl PoolHub {
                     ram_bytes: n.hello.host.total_ram_bytes,
                     budget_bytes: n.budget_bytes,
                     // What placement counts: no RAM when layers stay off it.
-                    ram_budget_bytes: if self.cfg.use_ram { n.ram_budget_bytes.unwrap_or(0) } else { 0 },
+                    ram_budget_bytes: if self.ram_counts(&*inner) { n.ram_budget_bytes.unwrap_or(0) } else { 0 },
                     lending: n.lending,
                     paused: n.paused,
                     cluster: member.map(|(g, _)| g.id),
@@ -1900,7 +1903,7 @@ impl PoolHub {
                     model_name: g.model.name.clone(),
                     head: short(g.plan.head()).to_string(),
                     machines: g.plan.members.len(),
-                    lent_bytes: members.iter().map(|n| n.lent_bytes()).sum(),
+                    lent_bytes: { let ram = self.ram_counts(&*inner); members.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
                     footprint_bytes: g.model.footprint_bytes(),
                     requests_active: g.stats.as_ref().map_or(0, |s| s.requests_active),
                     slots: g.model.parallel,
@@ -1928,7 +1931,7 @@ impl PoolHub {
             }),
             nodes_online: inner.nodes.len(),
             nodes_lending: lending.len(),
-            lent_bytes: lending.iter().map(|n| n.lent_bytes()).sum(),
+            lent_bytes: { let ram = self.ram_counts(&*inner); lending.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
             members: inner.clusters.iter().map(|g| g.plan.members.len()).sum(),
             nodes,
             nodes_total,
@@ -2088,6 +2091,29 @@ impl PoolHub {
                 link: None,
             })
             .collect()
+    }
+
+    /// Whether placement counts the RAM nodes lend next to their GPU: the
+    /// hub allows it and every lending node with an accelerator reports it
+    /// (the rule in [`Self::reconcile`], POOL28). What the public feed and
+    /// the history call "lent" follows it, so they never show memory
+    /// placement leaves out.
+    fn ram_counts(&self, inner: &Inner) -> bool {
+        self.ram_counts_in(&inner.nodes)
+    }
+
+    fn ram_counts_in(&self, nodes: &HashMap<String, NodeEntry>) -> bool {
+        self.cfg.use_ram
+            && nodes
+                .values()
+                .filter(|n| n.lending && n.hello.host.accelerator != Accelerator::None)
+                .all(|n| n.ram_budget_bytes.is_some())
+    }
+
+    /// Memory of `n` that placement can use: its GPU budget, plus its RAM
+    /// when RAM counts.
+    fn counted_bytes(n: &NodeEntry, ram: bool) -> u64 {
+        n.budget_bytes + if ram { n.ram_budget_bytes.unwrap_or(0) } else { 0 }
     }
 
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
@@ -4797,6 +4823,34 @@ mod tests {
         drop(slot);
         hub.inner.lock().unwrap().leases.clear();
         assert_eq!(ask(&mut head), Some(true), "nothing in flight: goes at once");
+    }
+
+    /// "Lent" in the public feed, /status and the history is what
+    /// placement counts: RAM only when the hub uses it and every lending
+    /// node reports it. Negative control: with RAM on and every node
+    /// reporting it, the RAM is counted.
+    #[test]
+    fn lent_memory_is_what_placement_counts() {
+        let lend = |use_ram: bool, ram: [Option<u64>; 2]| {
+            let mut cfg = pair_cfg();
+            cfg.use_ram = use_ram;
+            let hub = hub_with(cfg);
+            let a = join(&hub, "a", 7);
+            let b = join(&hub, "b", 7);
+            for (n, r) in [(&a, ram[0]), (&b, ram[1])] {
+                hub.on_message(&n.id(), ToCoordinator::Lending { lending: true, budget_bytes: 7 * GIB, paused: None, ram_budget_bytes: r });
+            }
+            hub.sample_history(0);
+            let st = hub.stats();
+            let node_ram: u64 = st.nodes.iter().map(|n| n.ram_budget_bytes).sum();
+            let hist = hub.history.view("1h", unix_now()).unwrap().points.last().unwrap().lent_bytes;
+            (st.lent_bytes, hub.status().lent_bytes, node_ram, hist)
+        };
+        let gpu = 14 * GIB;
+        assert_eq!(lend(false, [Some(10 * GIB), Some(10 * GIB)]), (gpu, gpu, 0, gpu), "RAM off at the hub");
+        assert_eq!(lend(true, [Some(10 * GIB), None]), (gpu, gpu, 0, gpu), "one node does not report RAM: placement leaves all RAM out");
+        let all = gpu + 20 * GIB;
+        assert_eq!(lend(true, [Some(10 * GIB), Some(10 * GIB)]), (all, all, 20 * GIB, all), "RAM counted");
     }
 
     /// A member that lends less than its share (its owner lowered the
