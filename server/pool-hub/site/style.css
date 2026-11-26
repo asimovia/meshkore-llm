@@ -278,6 +278,8 @@ button:focus-visible, a:focus-visible, .tip:focus-visible, summary:focus-visible
 .incidents b { font-weight: 400; font-family: var(--mono); color: var(--ink); }
 .incidents .err b { color: var(--coral); }
 .incidents .exp { color: var(--dim); }
+.sess { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+.sess h3 { margin: 0 0 14px; font-size: 13px; font-weight: 500; color: var(--mut); display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
 .incidents .none::before { content: "✓ "; color: var(--emerald); }
 
 /* --- machines -------------------------------------------------------------------- */

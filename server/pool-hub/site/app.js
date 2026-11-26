@@ -614,6 +614,28 @@ function errorSplit(points) {
   return out;
 }
 
+/** Why machines' sessions with the hub ended, from /stats (hub 0.86+).
+ *  Counted since the hub last started, so it begins empty after a restart;
+ *  null when the hub does not publish it. A node closing its own session is
+ *  a normal leave; the other causes are drops. */
+const SESSION_END_TEXT = {
+  silent: "went silent",
+  "socket closed": "connection lost",
+  "read error": "read error",
+  "send failed": "send failed",
+  "closed by node": "left normally",
+};
+function sessionEnds(s) {
+  const m = s && s.session_ends;
+  if (!m || typeof m !== "object") return null;
+  const rows = Object.entries(m)
+    .filter(([, n]) => Number.isFinite(n) && n > 0)
+    .map(([cause, n]) => ({ cause, n, label: SESSION_END_TEXT[cause] || cause, drop: cause !== "closed by node" }))
+    .sort((a, b) => b.drop - a.drop || b.n - a.n);
+  const drops = rows.filter((r) => r.drop).reduce((a, r) => a + r.n, 0);
+  return { rows, drops, total: rows.reduce((a, r) => a + r.n, 0) };
+}
+
 /** A machine's hardware in words: the reported chip or GPU model when the
  *  node sends it (0.1.29+), else the kind of accelerator. */
 function hardwareText(n) {
@@ -790,6 +812,7 @@ function boot() {
     if (state === "loading") renderLoading(s);
     else renderModels(clusters, s.nodes || [], s);
     renderNodes();
+    renderSessionEnds(s);
     if (s.hub) setText("hub", `hub ${s.hub.version} · protocol ${s.hub.protocol} · up ${fmt.duration(s.hub.uptime_secs)}`);
   }
 
@@ -902,6 +925,25 @@ function boot() {
     gap.setAttribute("x", 8);
     gap.setAttribute("y", mid - 10);
     setText(gap, text);
+  }
+
+  function renderSessionEnds(s) {
+    const e = sessionEnds(s);
+    $("session-ends").parentElement.classList.toggle("hidden", !e);
+    if (!e) return;
+    const up = s.hub && Number.isFinite(s.hub.uptime_secs) ? s.hub.uptime_secs : null;
+    setText("sess-since", up === null ? "since the hub started" : `since the hub restarted ${fmt.duration(up)} ago · starts empty on each restart`);
+    const kids = [el("span", `big ${e.drops ? "err" : ""}`, fmt.num(e.drops))];
+    if (!e.total) kids.push(el("span", "none", "No machine has dropped its connection."));
+    else {
+      kids.push(el("span", "", e.drops === 1 ? "drop" : "drops"));
+      for (const r of e.rows) {
+        const sp = el("span", r.drop ? "err" : "exp");
+        sp.append(el("b", "", fmt.num(r.n)), document.createTextNode(` ${r.label}`));
+        kids.push(sp);
+      }
+    }
+    $("session-ends").replaceChildren(...kids);
   }
 
   function renderSide(s, clusters) {
@@ -1582,7 +1624,7 @@ if (typeof module === "object" && module.exports) {
   module.exports = {
     mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending, updateLine, downloadText, diskText, SETTLE_SECS,
     publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,
-    heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta, pageState, loadProgress, errorSplit, hardwareText, systemText,
+    heroSentence, heroParts, quantNote, qualityFor, contribution, windowDelta, pageState, loadProgress, errorSplit, sessionEnds, hardwareText, systemText,
   };
 } else {
   boot();

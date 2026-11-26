@@ -365,3 +365,16 @@ test("disk text over the link is information, not a fault", () => {
   // Negative control: a node that cannot serve without the disk is a fault.
   assert.equal(nodeStatus({ cluster: 1, engine: "ready", disk_short: { ...d, over_link: false } }, clusters).group, "error");
 });
+
+test("session ends: drops apart from normal leaves, none invented", () => {
+  const { sessionEnds } = require("../app.js");
+  // An older hub publishes nothing: the block hides rather than show zeros.
+  assert.equal(sessionEnds({}), null);
+  assert.deepEqual(sessionEnds({ session_ends: {} }), { rows: [], drops: 0, total: 0 });
+  const e = sessionEnds({ session_ends: { "closed by node": 5, silent: 2, "socket closed": 1, "read error": 0 } });
+  assert.equal(e.drops, 3);
+  assert.equal(e.total, 8);
+  assert.deepEqual(e.rows.map((r) => r.cause), ["silent", "socket closed", "closed by node"]);
+  // Negative control: a normal leave is never counted as a drop.
+  assert.equal(sessionEnds({ session_ends: { "closed by node": 4 } }).drops, 0);
+});
