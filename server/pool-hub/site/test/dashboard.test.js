@@ -339,3 +339,18 @@ test("download text: percent and bytes while a node fetches the model", () => {
   assert.equal(downloadText({ done_bytes: 30e9, total_bytes: 83.6e9 }), "downloading model 35% (30.0 of 83.6 GB)");
   assert.equal(downloadText({ done_bytes: 0, total_bytes: 0 }), "downloading model");
 });
+
+test("disk text: what the owner has to free", () => {
+  const { diskText } = require("../app.js");
+  assert.equal(diskText(undefined), null);
+  assert.equal(diskText({ needs_free_bytes: 86e9, free_bytes: 7.2e9, volume: "C:" }), "needs 86.0 GB free on C:, 7.2 GB free now");
+  assert.equal(diskText({ needs_free_bytes: 86e9, volume: "/" }), "needs 86.0 GB free on /");
+});
+
+test("hardware and system read what the node reports, else the kind", () => {
+  const { hardwareText, systemText } = require("../app.js");
+  assert.strictEqual(hardwareText({ accelerator: "cuda", caps: { gpu: "NVIDIA GeForce RTX 4060" } }), "NVIDIA GeForce RTX 4060");
+  assert.strictEqual(hardwareText({ accelerator: "apple" }), "Apple silicon", "an older node: the kind only");
+  assert.strictEqual(systemText({ os: "windows", caps: { os_version: "Windows 11 (26100)" } }), "Windows 11 (26100)");
+  assert.strictEqual(systemText({ os: "macos" }), "macOS");
+});

@@ -1,5 +1,5 @@
-// Try-it page: one POST to /pool/v1/try, then the answer and a summary of
-// the cluster that served it. Text only: everything is set with textContent.
+// Try-it page: one POST to /pool/v1/try; the answer streams in as the model
+// writes it, then a summary of the cluster that served it. Text only: everything is set with textContent.
 (() => {
   const $ = (id) => document.getElementById(id);
   const form = $("try-form"), prompt = $("prompt"), send = $("send");
@@ -26,10 +26,38 @@
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ prompt: text }),
       });
-      const v = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(v.error || `HTTP ${r.status}`);
-      $("answer").textContent = v.answer;
-      const s = v.summary, c = s.cluster, dl = $("summary");
+      // Refusals (limits, nothing serving) come back as JSON; an answer
+      // streams as server-sent events: "delta" pieces, then "done".
+      if (!r.ok || !(r.headers.get("content-type") || "").includes("text/event-stream")) {
+        const v = await r.json().catch(() => ({}));
+        throw new Error(v.error || `HTTP ${r.status}`);
+      }
+      const answer = $("answer");
+      answer.textContent = "";
+      $("summary").replaceChildren();
+      $("results").classList.remove("hidden");
+      send.textContent = "Writing…";
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "", summary = null;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let at;
+        while ((at = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, at); buf = buf.slice(at + 2);
+          const ev = (block.match(/^event: ?(.*)$/m) || [])[1] || "message";
+          const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+          if (!data) continue;
+          const v = JSON.parse(data);
+          if (ev === "delta") answer.textContent += v.text;
+          else if (ev === "done") summary = v.summary;
+          else if (ev === "error") throw new Error(v.error);
+        }
+      }
+      if (!summary) throw new Error("the answer stopped before the end");
+      const s = summary, c = s.cluster, dl = $("summary");
       dl.replaceChildren();
       row(dl, "Model", c.model_name);
       row(dl, "Quantization", quant(c.model_name) || "–");
@@ -44,7 +72,6 @@
       row(dl, "Time", `${(s.elapsed_ms / 1000).toFixed(1)} s`);
       if (s.tokens_per_sec) row(dl, "Speed", `${s.tokens_per_sec.toFixed(1)} tok/s`);
       if (s.finish_reason === "length") row(dl, "Note", "answer cut at the demo limit");
-      $("results").classList.remove("hidden");
     } catch (err) {
       $("try-error").textContent = err.message;
       $("try-error").classList.remove("hidden");

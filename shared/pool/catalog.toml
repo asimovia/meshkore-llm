@@ -79,21 +79,19 @@ urls = [
 # mirror URLs for it point at one object, the IQ3_XXS one, and the local
 # name keeps the quant's prefix for llama.cpp's split loader.
 #
-# head_bytes: llama.cpp loads the input layer on the head's CPU, outside
-# the layer split: that n-gram table plus token_embd. With weights in
-# engine buffers (no mmap) it is resident on the head, so placement
-# reserves it there before splitting the layers.
+# head_bytes / head_mapped_bytes: llama.cpp keeps the input layer on the
+# head's CPU, outside the layer split. The n-gram table (28.8 GB) stays
+# mapped from the file: only the rows each token touches are read (2026-11-26:
+# under 600 MB resident), so it is head_mapped_bytes, not reserved in
+# memory. head_bytes is token_embd plus 2 GiB for that table's page cache.
 #
 # overhead_pct (on the layers only) at 32768 x 2: KV of the 12 attention
 # layers (2 KV heads x 256+256, q8_0) ~0.9 GB, indexer keys <=0.8 GB,
 # DeltaNet state ~0.25 GB, compute buffers ~1 GB per device incl. a
 # 248K-vocab logits buffer: ~5-6 GB over ~54 GB of layers, 10%.
 #
-# Only the IQ3_XXS ships for now (0.1.23): the UD-Q3_K_XL (rank 45, 89.5 GB,
-# does not fit the 92.5 GB lent today) and UD-Q2_K_XL (rank 35) come back
-# once their parts are on the mirror; packaging refuses a catalog file the
-# mirror does not serve. Their sizes and hashes: HF API, unsloth/Qwen3.8-
-# Flash-Next-GGUF, fields size and lfs.oid.
+# The UD-Q2_K_XL (rank 35) comes back once its parts are on the mirror;
+# packaging refuses a catalog file the mirror does not serve.
 
 [[model]]
 id = "qwen3.8-flash-next-iq3xxs"
@@ -105,7 +103,8 @@ params_active_b = 6.0
 context = 32768
 parallel = 2
 overhead_pct = 10
-head_bytes = 29321610240
+head_bytes = 2668955648
+head_mapped_bytes = 28800138240
 
 [[model.files]]
 name = "qwen3.8-flash-next-ud-iq3_xxs-00001-of-00004.gguf"

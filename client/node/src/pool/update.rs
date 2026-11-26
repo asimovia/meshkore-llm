@@ -408,7 +408,9 @@ pub async fn fetch_manifest(http: &reqwest::Client) -> Result<Manifest, String> 
 fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30 * 60))
+        // No limit on the package download (operator, 2026-11-26); a
+        // connection that stays silent for five minutes is dead.
+        .read_timeout(Duration::from_secs(300))
         .user_agent(concat!("hyverk-node-update/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())

@@ -112,8 +112,12 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const WRITE_BUFFER: usize = 8 * 1024 * 1024;
 /// Free space kept on top of a download: 2 GiB plus 2% of the file.
 const SPACE_MARGIN: u64 = 2 * GIB;
-/// Attempts per URL while a download keeps breaking mid-stream.
-const ATTEMPTS_PER_URL: u32 = 6;
+/// Attempts per URL while a download keeps breaking mid-stream: no limit
+/// (operator, 2026-11-26). It resumes from its `.part` each time, after
+/// a pause that grows to a minute. A source that refuses (404, a blocked
+/// network, a hash that does not match) is left at once, as before.
+const ATTEMPTS_PER_URL: u32 = u32::MAX;
+const MAX_RETRY_PAUSE_SECS: u64 = 60;
 
 /// One failed attempt at a URL. `Retry` resumes the same URL; `Next` moves
 /// on to the next source.
@@ -129,6 +133,9 @@ enum Failure {
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskReport {
     pub models_dir: String,
+    /// The assigned model does not fit: free this much on `volume`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short: Option<hyverk_pool::protocol::DiskShort>,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     /// Bytes under each model folder, partial downloads included.
@@ -253,11 +260,14 @@ impl ModelStore {
     /// enough: a worker then keeps its model and takes its share over the
     /// link, and a head reports the shortage. `true`: the model fits now.
     pub fn make_room(&self, model: &ModelSpec) -> bool {
-        if self.room_for(model).1 {
-            return true;
+        let fits = self.room_for(model).1 || {
+            let free = disk_space(&self.dir).map_or(0, |(available, _)| available);
+            self.make_room_with(model, free)
+        };
+        if fits {
+            set_short(None);
         }
-        let free = disk_space(&self.dir).map_or(0, |(available, _)| available);
-        self.make_room_with(model, free)
+        fits
     }
 
     /// [`Self::make_room`] against `free` bytes on the disk.
@@ -274,6 +284,11 @@ impl ModelStore {
         }
         let others: u64 = stored_models(&self.dir).iter().filter(|m| m.id != model.id).map(|m| m.bytes).sum();
         if free + others < need {
+            set_short(Some(hyverk_pool::protocol::DiskShort {
+                needs_free_bytes: need,
+                free_bytes: disk_space(&self.dir).map(|(f, _)| f),
+                volume: volume_of(&self.dir),
+            }));
             warn!(
                 model = %model.id,
                 need_gib = need / GIB,
@@ -387,7 +402,7 @@ impl ModelStore {
                 match self.fetch(url, file, &part, &mut progress).await {
                     Ok(()) => break,
                     Err(Failure::Retry(e)) if attempt < ATTEMPTS_PER_URL => {
-                        let wait = Duration::from_secs(2u64.pow(attempt));
+                        let wait = Duration::from_secs(2u64.pow(attempt.min(6)).min(MAX_RETRY_PAUSE_SECS));
                         warn!(%url, attempt, error = %e, retry_in_secs = wait.as_secs(), "Download broke; resuming");
                         tokio::time::sleep(wait).await;
                     }
@@ -648,9 +663,54 @@ fn source_label(url: &str) -> &'static str {
 }
 
 /// (available, total) bytes of the disk that holds `dir`.
+/// `\\?\C:\x` as `C:\x`: Windows' canonical form does not start with the
+/// mount point sysinfo reports, so free space read as unknown on the PC.
+fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// The disk `dir` is on, as its owner names it: `C:` or a mount point.
+/// Never a full path (it would name the owner's account).
+pub fn volume_of(dir: &Path) -> String {
+    let dir = plain_path(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let mount = disks
+        .list()
+        .iter()
+        .map(|d| d.mount_point().to_string_lossy().to_string())
+        .filter(|m| dir.starts_with(m))
+        .max_by_key(|m| m.len())
+        .unwrap_or_default();
+    let v = mount.trim_end_matches(['\\', '/']);
+    if v.is_empty() { "/".into() } else { v.chars().take(64).collect() }
+}
+
+/// The model the hub assigned does not fit this disk (POOL41): what
+/// `/status` and the hub show the owner. One store per process.
+static SHORT: Mutex<Option<hyverk_pool::protocol::DiskShort>> = Mutex::new(None);
+
+pub fn disk_short() -> Option<hyverk_pool::protocol::DiskShort> {
+    SHORT.lock().unwrap().clone()
+}
+
+fn set_short(v: Option<hyverk_pool::protocol::DiskShort>) {
+    *SHORT.lock().unwrap() = v;
+}
+
+impl ModelStore {
+    /// Free space on the disk that holds the models.
+    pub fn disk_free_bytes(&self) -> Option<u64> {
+        disk_space(&self.dir).map(|(free, _)| free)
+    }
+}
+
 fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = plain_path(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
     disks
         .list()
         .iter()
@@ -698,6 +758,7 @@ pub fn disk_report(dir: &Path) -> DiskReport {
     let space = disk_space(dir);
     DiskReport {
         models_dir: dir.display().to_string(),
+        short: disk_short(),
         free_bytes: space.map(|s| s.0),
         total_bytes: space.map(|s| s.1),
         models: stored_models(dir),
@@ -724,6 +785,7 @@ mod tests {
             parallel: 1,
             overhead_pct: 0,
             head_bytes: 0,
+            head_mapped_bytes: 0,
             files: vec![ModelFile {
                 name: "tiny.gguf".into(),
                 bytes: bytes.len() as u64,
@@ -1173,5 +1235,30 @@ mod tests {
         .unwrap();
         let model = spec(&body, vec![]);
         assert!(matches!(store.ensure(&model, |_, _| {}).await, Err(ModelError::Unavailable { .. })));
+    }
+
+    #[test]
+    fn windows_verbatim_paths_compare_as_plain() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\Users\x\.hyverk")), PathBuf::from(r"C:\Users\x\.hyverk"));
+        assert_eq!(plain_path(PathBuf::from("/Users/x/.hyverk")), PathBuf::from("/Users/x/.hyverk"));
+        // Negative control: a network share keeps its form.
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\srv\s")), PathBuf::from(r"\\?\UNC\srv\s"));
+    }
+
+    /// A model that does not fit even without the old ones is reported to
+    /// the owner (and cleared once it fits).
+    #[test]
+    fn a_model_that_cannot_fit_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let mut huge = spec(b"x", vec![]);
+        huge.id = "huge".into();
+        huge.files[0].bytes = 1 << 60;
+        assert!(!store.make_room(&huge));
+        let s = disk_short().expect("reported");
+        assert!(s.needs_free_bytes >= 1 << 60 && !s.volume.is_empty() && !s.volume.contains(".hyverk"));
+        let small = spec(b"x", vec![]);
+        assert!(store.make_room(&small));
+        assert_eq!(disk_short(), None);
     }
 }

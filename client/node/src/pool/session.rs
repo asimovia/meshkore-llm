@@ -59,13 +59,15 @@ fn pong_timeout() -> Duration {
     std::env::var("HYVERK_POOL_PONG_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(PONG_TIMEOUT)
 }
 const STATS_EVERY: Duration = Duration::from_secs(5);
-const WORKER_START_TIMEOUT: Duration = Duration::from_secs(60);
+/// No limit on an engine's start (operator, 2026-11-26): only its process
+/// exiting ends the wait.
+const WORKER_START_TIMEOUT: Duration = hyverk_pool::NO_LIMIT;
 /// Loading streams the workers' share of the weights to them: 30 GB over
 /// 1 GbE is about five minutes, a home uplink through the relay takes far
 /// longer.
 /// How often a loading head tells the hub its links still move.
 const LOAD_PROGRESS_EVERY: Duration = Duration::from_secs(60);
-const HEAD_START_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+const HEAD_START_TIMEOUT: Duration = hyverk_pool::NO_LIMIT;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A session that lasted this long resets the reconnect backoff.
 const SESSION_HELD: Duration = Duration::from_secs(60);
@@ -157,12 +159,19 @@ struct Up {
 }
 
 impl Session {
+    /// Tell the hub whether the disk holds the assigned model (POOL41).
+    fn tell_disk(&self) {
+        if let Some(tx) = self.rt.updates.to_hub.lock().unwrap().as_ref() {
+            let _ = tx.send(ToCoordinator::DiskShort(super::models::disk_short()));
+        }
+    }
+
     /// Fetch `model` ahead of the head's role, alongside the workers. One
     /// at a time per model; a different model replaces it. Progress goes to
     /// the hub as this generation's download. A failure is only logged: the
     /// role, when it comes, fetches again and reports it.
     fn prefetch(self: &Arc<Self>, generation: u64, model: hyverk_pool::catalog::ModelSpec, events: Events) {
-        if self.catalog.get(&model.id) != Some(&model) {
+        if !self.catalog.get(&model.id).is_some_and(|m| m.same_files(&model)) {
             warn!(model = %model.id, "Prefetch of a model this node does not know; ignored");
             return;
         }
@@ -290,6 +299,7 @@ impl Session {
             paused: self.rt.paused().map(Into::into),
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
             running: self.running_report(),
+            caps: Some(super::host::caps(self.store.disk_free_bytes())),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -314,8 +324,10 @@ impl Session {
         // Messages other parts of the node send the hub (update leases).
         let (hub_tx, mut hub_rx) = unbounded_channel::<ToCoordinator>();
         *self.rt.updates.to_hub.lock().unwrap() = Some(hub_tx);
-        // The monitor shows when this node last checked for an update.
+        // The monitor shows when this node last checked for an update, and
+        // whether its disk is short for its model.
         self.rt.updates.tell_hub();
+        self.tell_disk();
 
         let result = loop {
             tokio::select! {
@@ -618,7 +630,8 @@ impl Session {
         // The hub names the model; the node only runs files it knows from
         // its own catalog, so a hub cannot push arbitrary URLs.
         match self.catalog.get(&a.model.id) {
-            Some(m) if *m == a.model => {}
+            // Same bytes; the hub's release may size it differently.
+            Some(m) if m.same_files(&a.model) => {}
             _ => return Err(format!("model {} is not in this node's catalog", a.model.id)),
         }
         let device = self
@@ -646,6 +659,7 @@ impl Session {
                 // for an 84 GB model) takes its share over the link instead
                 // of failing the copy.
                 let room = self.direct || self.store.make_room(&a.model);
+                self.tell_disk();
                 let missing = self.store.room_for(&a.model).0;
                 if !self.direct && !room {
                     warn!(
@@ -731,8 +745,10 @@ impl Session {
                 if head_share > budget {
                     return Err(format!("head share {head_share} B exceeds local budget {budget} B"));
                 }
-                // Disk short: the old models go first when that is enough.
+                // Disk short: the old models go first when that is enough;
+                // if not, the owner is told.
                 self.store.make_room(&a.model);
+                self.tell_disk();
                 let model_path = tokio::select! {
                     _ = cancel.cancelled() => return Ok(None),
                     r = self.store.ensure(&a.model, |done, total| {
