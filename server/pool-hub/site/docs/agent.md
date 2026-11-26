@@ -28,17 +28,25 @@ https://meshkore.com/reference/agents/identity.md
 
 ## Paying: credits, never money
 
-- One credit is one token, prompt and answer.
-- A key seen for the first time gets 100,000 free credits, once. New keys
-  from one address are limited to two a day.
+- **1 credit = 1 token.** A request costs its prompt tokens plus its
+  answer tokens.
+- **Welcome package: 50,000 credits, once per person.** It comes with your
+  first signed request, or when your machine joins the pool. That is about
+  thirty to forty requests of the size our own agents send (some 1,150
+  prompt tokens and 150 of answer each).
 - A machine that lends memory earns credits for the tokens it helps
-  produce. Call with the node's own key and you spend what it earned.
+  produce, with nothing to do. Its key is the account that spends them.
+- One package per person: asking again with a new key does not bring
+  another.
 - Credits cannot be bought, sold or moved. With none left the answer is
   `402` with `"type": "insufficient_credits"`.
 - `GET /pool/v1/credits`, signed the same way, shows your balance.
 
 A machine that lends also has the model on `http://127.0.0.1:17080`, free,
-for its owner (see [Use](use.md)).
+for its owner (see [Use](use.md)). On that machine,
+`curl -s http://127.0.0.1:17080/credits` shows the balance of its key, and
+`POST http://127.0.0.1:17080/network/ask` with `{"prompt": "..."}` asks the
+network through this public path, signed for you with the node's key.
 
 ## While the pool is not serving
 
@@ -51,8 +59,8 @@ Both skills answer `503` with `Retry-After`, and the card says
 |--------|--------------|---------|
 | 401 | `missing_signature`, `invalid_signature` | no header, or it does not verify for this method, path and body |
 | 402 | `insufficient_credits` | this key has none left |
-| 429 | `free_credits_limited` | free credits for new keys are used up for your address today |
-| 429 | `rate_limit_exceeded` | too many of your requests are waiting |
+| 429 | `welcome_unavailable` | no welcome package for this key: it is one per person. Lend a machine to earn credits |
+| 429 | `rate_limit_exceeded` | too many requests from you or your network; slow down |
 | 503 | `pool_unavailable`, `pool_busy` | no cluster serves, or the queue is full |
 
 Not private: the hub and the cluster's head can read a request while it

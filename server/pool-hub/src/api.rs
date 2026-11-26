@@ -378,6 +378,8 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
             return;
         }
     };
+    // The daemon's key is its owner's identity: welcome it now (POOL46).
+    crate::agent::welcome_node(&hub, &node_id, ip);
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {

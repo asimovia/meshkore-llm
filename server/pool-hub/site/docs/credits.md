@@ -24,10 +24,11 @@ counted and where it is going.
 A caller that signs with its own key (`MeshKore-Sig`, see
 [the agent](agent.md)) has an account named by that key:
 
-- one credit per token, prompt and answer;
-- 100,000 free credits the first time the key is seen, once (two new keys
-  a day per address);
-- plus what the node with the same key earned by lending;
+- 1 credit = 1 token: a request costs its prompt tokens plus its answer
+  tokens;
+- a welcome package of 50,000 credits, once per person (about thirty to
+  forty requests like the ones our own agents send);
+- plus what the node with the same key earned by lending, added by itself;
 - with none left the answer is `402 insufficient_credits`.
 
 Its balance is `GET /pool/v1/credits`, signed the same way. Issued keys

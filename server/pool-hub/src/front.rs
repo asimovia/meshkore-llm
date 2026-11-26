@@ -988,7 +988,14 @@ pub async fn credits(State(s): State<AppState>, headers: HeaderMap) -> Response 
         return Json(body).into_response();
     }
     match crate::api::authenticate_node(&s, &headers, "GET", "/pool/v1/credits") {
-        Ok(node) => Json(serde_json::json!({ "node": node, "earned": s.hub.ledger.node(&node) })).into_response(),
+        Ok(node) => Json(serde_json::json!({
+            "node": node,
+            "earned": s.hub.ledger.node(&node),
+            // What this node's key can spend asking the network (POOL46).
+            "credits": s.hub.ledger.balance(&node),
+            "unit": "1 credit = 1 token (prompt tokens plus answer tokens)",
+        }))
+        .into_response(),
         Err(_) => openai_error(StatusCode::UNAUTHORIZED, "invalid_api_key", "a front-door key or a node signature is required", None),
     }
 }

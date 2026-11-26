@@ -108,6 +108,23 @@ curl -s http://127.0.0.1:17080/v1/chat/completions -H 'content-type: application
 Any OpenAI client works with base URL `http://127.0.0.1:17080/v1` and any
 API key. More in [Use](https://llm.meshkore.com/docs/use.md).
 
+## 6. Credits and the public path
+
+The node's key is its owner's account on the network. Joining gives it a
+welcome package of 50,000 credits once, and lending adds more by itself
+(1 credit = 1 token, prompt plus answer). Requests to `127.0.0.1:17080`
+above are free and never touch that balance.
+
+```bash
+curl -s http://127.0.0.1:17080/credits                # granted, earned, spent, balance
+curl -s http://127.0.0.1:17080/network/ask -H 'content-type: application/json' \
+  -d '{"prompt": "Say hello in five words."}'       # the public agent, paid in credits
+```
+
+The second call goes out to `POST https://llm.meshkore.com/v1/ask`, signed
+with the node's key: the same call any agent anywhere makes with its own
+key. See [The network as an agent](https://llm.meshkore.com/docs/agent.md).
+
 ## What the installer guarantees
 
 - Downloads come only from `https://data.meshkore.com/downloads/node/`.

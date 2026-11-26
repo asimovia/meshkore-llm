@@ -11,14 +11,14 @@
 //!   no cluster serves they answer 503 before anything else, so a prober
 //!   (§27) sees the agent as not operational exactly when it is not.
 //! - Callers sign with their own key (`MeshKore-Sig`, the network's
-//!   identity header) and pay in credits, one per token. A key seen for the
-//!   first time gets [`FREE_CREDITS`]; the node with the same key adds what
-//!   it earned by lending. No money, no token, no account to create.
+//!   identity header) and pay in credits, one per token. A person gets one
+//!   welcome package ([`WelcomePolicy`]); the node with the same key adds
+//!   what it earned by lending. No money, no token, no account to create.
 //! - A heartbeat keeps the registry entry current when the operator has set
 //!   the agent's id and key in the environment; without them it does not
 //!   run.
 
-use crate::credits::{account_holder, Balance, KeyPlan, FREE_CREDITS};
+use crate::credits::{account_holder, network_of, Balance, KeyPlan, Welcome, WelcomePolicy};
 use crate::front::{authorise, openai_error, KEYS};
 use crate::AppState;
 use axum::body::{Body, Bytes};
@@ -29,7 +29,6 @@ use axum::Json;
 use base64::Engine;
 use hyverk_pool::identity;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
@@ -45,11 +44,6 @@ pub const CHAT_PATH: &str = "/v1/chat-completions";
 
 /// The identity header every MeshKore agent signs with.
 pub const SIG_HEADER: &str = "meshkore-sig";
-/// New keys that may get free credits from one address in a UTC day. Keys
-/// are free to make, so this is what bounds the giveaway.
-pub const GRANTS_PER_IP_DAY: u32 = 2;
-/// New keys that may get free credits in a UTC day, from everywhere.
-pub const GRANTS_PER_DAY: u32 = 300;
 /// Signed requests remembered against replay. Kept apart from the nodes'
 /// replay cache, so strangers cannot fill the one the pool itself needs.
 const MAX_NONCES: usize = 50_000;
@@ -81,7 +75,7 @@ pub enum SigError {
 
 /// The string a caller signs: `MK1`, method, path, body hash, time, nonce.
 pub fn canonical(method: &str, path: &str, body: &[u8], ts: u64, nonce: &str) -> String {
-    format!("MK1\n{method}\n{path}\n{}\n{ts}\n{nonce}", hex::encode(Sha256::digest(body)))
+    identity::meshkore_canonical(method, path, body, ts, nonce)
 }
 
 /// Check `MeshKore-Sig: v1 <pubkey_b64> <ts> <nonce> <sig_b64>` against this
@@ -127,39 +121,53 @@ impl Nonces {
 
 static NONCES: LazyLock<Nonces> = LazyLock::new(Nonces::default);
 
-/// How many new keys got free credits today, by address and in all.
-#[derive(Default)]
-pub struct GrantGate(Mutex<(u64, u32, HashMap<Option<IpAddr>, u32>)>);
+/// The welcome rules this hub runs with, read once from the environment.
+pub static POLICY: LazyLock<WelcomePolicy> = LazyLock::new(WelcomePolicy::from_env);
 
-impl GrantGate {
-    /// May one more new key from `ip` get free credits today? Counts it
-    /// when the answer is yes. An unknown address shares one bucket.
-    pub fn admit(&self, ip: Option<IpAddr>, now: u64) -> bool {
+/// Requests paid in credits, per network, in the running hour. Keys are
+/// free to make, so what one network can spend is bounded here and not per
+/// key.
+#[derive(Default)]
+pub struct CallGate(Mutex<(u64, HashMap<String, u32>)>);
+
+impl CallGate {
+    /// May this network send one more request this hour? Counts it when
+    /// the answer is yes.
+    pub fn admit(&self, network: &str, per_hour: u32, now: u64) -> bool {
         let mut g = self.0.lock().unwrap();
-        let today = crate::credits::utc_day(now);
-        if g.0 != today {
-            *g = (today, 0, HashMap::new());
+        let hour = now / 3600;
+        if g.0 != hour {
+            *g = (hour, HashMap::new());
         }
-        if g.1 >= GRANTS_PER_DAY || g.2.get(&ip).copied().unwrap_or(0) >= GRANTS_PER_IP_DAY {
+        let n = g.1.entry(network.to_string()).or_default();
+        if *n >= per_hour {
             return false;
         }
-        g.1 += 1;
-        *g.2.entry(ip).or_default() += 1;
+        *n += 1;
         true
     }
 }
 
-static GRANTS: LazyLock<GrantGate> = LazyLock::new(GrantGate::default);
+static CALLS: LazyLock<CallGate> = LazyLock::new(CallGate::default);
+
+/// A node joined: its key is the stable identity of a person who installed
+/// the daemon, so it gets the welcome package now and can ask the network
+/// from anywhere without having called first. Same rules as any caller.
+pub fn welcome_node(hub: &crate::hub::PoolHub, node_id: &str, ip: Option<IpAddr>) {
+    if hub.ledger.welcome(node_id, &network_of(ip), &POLICY, crate::hub::unix_now()) == Welcome::Granted {
+        info!(node = &node_id[..node_id.len().min(12)], "Node joined: welcome credits granted");
+    }
+}
 
 // ── Card ──────────────────────────────────────────────────────────────────
 
 /// The A2A card. `serving` and `model` come from the pool as it is now.
-pub fn public_card(url: &str, serving: bool, model: Option<(&str, &str)>) -> Value {
+pub fn public_card(url: &str, serving: bool, model: Option<(&str, &str)>, welcome_credits: u64) -> Value {
     let mut card = json!({
         "name": "MeshKore LLM",
         "url": url,
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "A network of computers that lend memory and together run one open-weight language model. The whole network is one agent: send a prompt, get the answer. Paid in credits, never money. A new caller gets free credits to try it.",
+        "description": "A network of computers that lend memory and together run one open-weight language model. The whole network is one agent: send a prompt, get the answer. Paid in credits, never money: 1 credit is 1 token, prompt and answer. A new caller gets a welcome package of free credits.",
         "defaultInputModes": ["application/json"],
         "defaultOutputModes": ["application/json", "text/event-stream"],
         "protocols": ["http", "a2a"],
@@ -167,8 +175,9 @@ pub fn public_card(url: &str, serving: bool, model: Option<(&str, &str)>) -> Val
             "unit": "token",
             "amount": 1,
             "currency": "credits",
-            "free_credits": FREE_CREDITS,
-            "note": "One credit per token, prompt and answer. Credits are not money and cannot be bought: a new key gets free ones, and a machine that lends memory to the network earns more.",
+            "credit": "1 credit = 1 token (prompt tokens plus answer tokens)",
+            "welcome_credits": welcome_credits,
+            "note": "Credits are not money and cannot be bought, sold or moved. A new caller gets the welcome package once; a machine that lends memory to the network earns more, automatically.",
         },
         "availability": { "now": serving },
         "auth": {
@@ -249,7 +258,7 @@ pub async fn card(State(s): State<AppState>) -> Response {
         (Some(id), Some(name)) if serving => Some((id.as_str(), name.as_str())),
         _ => None,
     };
-    let mut r = Json(public_card(&public_url(), serving, model)).into_response();
+    let mut r = Json(public_card(&public_url(), serving, model, POLICY.credits)).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
     open_cors(r)
 }
@@ -299,19 +308,25 @@ fn caller(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, bod
     if !NONCES.remember(&pubkey, &nonce, now) {
         return Err(openai_error(StatusCode::UNAUTHORIZED, "invalid_signature", "nonce already used", None));
     }
-    // First time this key is seen: free credits, within today's limits.
-    if !s.hub.ledger.has_account(&pubkey) && GRANTS.admit(ip, now) && s.hub.ledger.grant(&pubkey, FREE_CREDITS, now) {
-        info!(account = &pubkey[..12], credits = FREE_CREDITS, "New caller: free credits granted");
+    let network = network_of(ip);
+    if !CALLS.admit(&network, POLICY.calls_per_hour, now) {
+        return Err(openai_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "too many requests from your network; slow down and try again later", Some(600)));
+    }
+    // The welcome package: once per key, and per person as far as a network
+    // tells people apart.
+    let welcome = s.hub.ledger.welcome(&pubkey, &network, &POLICY, now);
+    if welcome == Welcome::Granted {
+        info!(account = &pubkey[..12], "New caller: welcome credits granted");
     }
     let b = s.hub.ledger.balance(&pubkey);
     if b.balance <= 0 {
-        // No account means the giveaway is closed for this address today,
-        // and this key has earned nothing by lending either.
-        if !s.hub.ledger.has_account(&pubkey) {
+        // No package for this key, and it has earned nothing by lending.
+        // The answer does not say which rule applied or when it lifts.
+        if welcome == Welcome::Refused {
             return Err(openai_error(
                 StatusCode::TOO_MANY_REQUESTS,
-                "free_credits_limited",
-                "free credits for new keys are used up for your address today; try tomorrow, or lend a machine to earn credits",
+                "welcome_unavailable",
+                "no welcome credits are available for this key right now; the package is one per person. Lend a machine to earn credits: https://meshkore.com/llm#join",
                 Some(3600),
             ));
         }
@@ -438,8 +453,8 @@ pub fn credits_view(s: &AppState, headers: &HeaderMap) -> Option<Result<Value, R
         Some((pubkey, _)) => Ok(json!({
             "account": format!("did:key:{pubkey}"),
             "credits": s.hub.ledger.balance(&pubkey),
-            "unit": "1 credit = 1 token (prompt and answer)",
-            "free_credits_for_a_new_key": FREE_CREDITS,
+            "unit": "1 credit = 1 token (prompt tokens plus answer tokens)",
+            "welcome_credits": POLICY.credits,
         })),
         None => Err(openai_error(StatusCode::UNAUTHORIZED, "invalid_signature", "MeshKore-Sig does not verify for GET /pool/v1/credits", None)),
     })
@@ -561,6 +576,16 @@ mod tests {
         assert_eq!(verify_sig(&forged, "POST", ASK_PATH, b"{}", 1000), Err(SigError::Mismatch));
     }
 
+    /// The header a node builds with its pool key is one the hub accepts,
+    /// and it names the node's own id: what it earned is what it spends.
+    #[test]
+    fn a_nodes_own_header_verifies_as_that_node() {
+        let key = NodeKey::generate();
+        let h = key.meshkore_sig("GET", "/pool/v1/credits", b"", 500);
+        assert_eq!(verify_sig(&h, "GET", "/pool/v1/credits", b"", 500).map(|v| v.0), Ok(key.node_id()));
+        assert_eq!(verify_sig(&h, "GET", "/pool/v1/other", b"", 500), Err(SigError::Mismatch));
+    }
+
     /// The canonical string is the one api.meshkore.com signs and checks.
     #[test]
     fn canonical_string_matches_the_network() {
@@ -584,26 +609,18 @@ mod tests {
         assert!(n.remember("c", "1", 1001));
     }
 
-    /// Free credits are bounded per address and per day. Negative control:
-    /// the third key from one address gets none, and the day turning opens
-    /// the gate again.
+    /// What one network can send in an hour is bounded whatever keys it
+    /// uses. Negative control: the request past the limit is refused, while
+    /// another network and the next hour are not.
     #[test]
-    fn free_credits_are_limited_per_address_and_day() {
-        let g = GrantGate::default();
-        let ip: Option<IpAddr> = Some("203.0.113.7".parse().unwrap());
-        let day = 86_400;
-        for _ in 0..GRANTS_PER_IP_DAY {
-            assert!(g.admit(ip, day));
+    fn calls_are_limited_per_network_and_hour() {
+        let g = CallGate::default();
+        for _ in 0..3 {
+            assert!(g.admit("198.51.100.0/24", 3, 7200));
         }
-        assert!(!g.admit(ip, day + 5), "this address had its share today");
-        assert!(g.admit(Some("203.0.113.8".parse().unwrap()), day + 5), "another address still may");
-        assert!(g.admit(ip, 2 * day), "next day");
-        // The whole network's daily share.
-        let g = GrantGate::default();
-        for i in 0..GRANTS_PER_DAY {
-            assert!(g.admit(Some(IpAddr::from([10, 0, (i >> 8) as u8, i as u8])), day));
-        }
-        assert!(!g.admit(Some("198.51.100.1".parse().unwrap()), day));
+        assert!(!g.admit("198.51.100.0/24", 3, 7300), "this network is over its hour");
+        assert!(g.admit("203.0.113.0/24", 3, 7300), "another network is not");
+        assert!(g.admit("198.51.100.0/24", 3, 10_800), "next hour");
     }
 
     fn app() -> AppState {
@@ -638,32 +655,49 @@ mod tests {
         let (holder, plan) = caller(&s, &signed(&key, b"{}", "a"), ip, ASK_PATH, b"{}").expect("admitted");
         assert_eq!(holder, account_holder(&key.node_id()));
         assert_eq!(plan, KeyPlan::credits());
-        assert_eq!(s.hub.ledger.balance(&key.node_id()).balance, FREE_CREDITS as i64);
+        assert_eq!(s.hub.ledger.balance(&key.node_id()).balance, POLICY.credits as i64);
 
         assert_eq!(refusal(caller(&s, &signed(&key, b"{}", "a"), ip, ASK_PATH, b"{}")), (StatusCode::UNAUTHORIZED, "invalid_signature".into()));
         // A signature for another body does not pass for this one.
         assert_eq!(refusal(caller(&s, &signed(&key, b"{}", "b"), ip, ASK_PATH, b"{\"x\":1}")).0, StatusCode::UNAUTHORIZED);
 
-        s.hub.ledger.spend(&holder, FREE_CREDITS, 0, crate::hub::unix_now());
+        s.hub.ledger.spend(&holder, POLICY.credits, 0, crate::hub::unix_now());
         assert_eq!(refusal(caller(&s, &signed(&key, b"{}", "c"), ip, ASK_PATH, b"{}")), (StatusCode::PAYMENT_REQUIRED, "insufficient_credits".into()));
-        // No second grant for the same key, ever.
-        assert_eq!(s.hub.ledger.balance(&key.node_id()).granted, FREE_CREDITS);
+        // No second package for the same key, ever.
+        assert_eq!(s.hub.ledger.balance(&key.node_id()).granted, POLICY.credits);
 
-        // Same address: one more new key is welcome, the one after is not.
-        assert!(caller(&s, &signed(&NodeKey::generate(), b"{}", "a"), ip, ASK_PATH, b"{}").is_ok());
+        // Same network, a new key right away: no package (one per person),
+        // and nothing about it is kept.
         let late = NodeKey::generate();
-        assert_eq!(refusal(caller(&s, &signed(&late, b"{}", "a"), ip, ASK_PATH, b"{}")), (StatusCode::TOO_MANY_REQUESTS, "free_credits_limited".into()));
+        let same_net: Option<IpAddr> = Some("192.0.2.200".parse().unwrap());
+        assert_eq!(refusal(caller(&s, &signed(&late, b"{}", "a"), same_net, ASK_PATH, b"{}")), (StatusCode::TOO_MANY_REQUESTS, "welcome_unavailable".into()));
         assert!(!s.hub.ledger.has_account(&late.node_id()), "a refused key leaves nothing in the ledger");
-        // But a key whose node earned credits by lending pays with them.
+        // Another network is another person.
+        assert!(caller(&s, &signed(&NodeKey::generate(), b"{}", "a"), Some("192.0.3.1".parse().unwrap()), ASK_PATH, b"{}").is_ok());
+        // And a key whose node earned credits by lending pays with them.
         s.hub.ledger.credit(&[(late.node_id(), 1)], 500);
-        assert!(caller(&s, &signed(&late, b"{}", "b"), ip, ASK_PATH, b"{}").is_ok());
+        assert!(caller(&s, &signed(&late, b"{}", "b"), same_net, ASK_PATH, b"{}").is_ok());
+    }
+
+    /// A node that joins gets its package then, once. Negative control: a
+    /// second node from the same network joining right after gets none.
+    #[test]
+    fn a_node_is_welcomed_when_it_joins() {
+        let s = app();
+        let (a, b) = (NodeKey::generate(), NodeKey::generate());
+        let ip: Option<IpAddr> = Some("192.0.9.5".parse().unwrap());
+        welcome_node(&s.hub, &a.node_id(), ip);
+        welcome_node(&s.hub, &a.node_id(), ip);
+        assert_eq!(s.hub.ledger.balance(&a.node_id()).granted, POLICY.credits);
+        welcome_node(&s.hub, &b.node_id(), Some("192.0.9.77".parse().unwrap()));
+        assert_eq!(s.hub.ledger.balance(&b.node_id()).granted, 0, "same network, second key");
     }
 
     /// §26: every skill in the card is served at /v1/<id>, and the card's
     /// availability is the pool's state, not a constant.
     #[test]
     fn card_advertises_what_is_served_and_the_real_state() {
-        let up = public_card("https://x.test", true, Some(("m1", "Model One")));
+        let up = public_card("https://x.test", true, Some(("m1", "Model One")), 123);
         let ids: Vec<&str> = up["skills"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
         assert_eq!(ids, [SKILL_ASK, SKILL_CHAT]);
         assert_eq!(format!("/v1/{}", ids[0]), ASK_PATH);
@@ -672,7 +706,9 @@ mod tests {
         assert_eq!(up["availability"]["now"], true);
         assert_eq!(up["model"]["id"], "m1");
         assert_eq!(up["pricing"]["currency"], "credits");
-        let down = public_card("https://x.test", false, None);
+        assert_eq!(up["pricing"]["welcome_credits"], 123);
+        assert!(up["pricing"]["credit"].as_str().unwrap().contains("1 credit = 1 token"));
+        let down = public_card("https://x.test", false, None, 123);
         assert_eq!(down["availability"]["now"], false);
         assert!(down.get("model").is_none(), "no model named while none serves");
         assert_eq!(discovery_card("https://x.test", false)["availability"]["now"], false);
@@ -696,7 +732,7 @@ mod tests {
         let out = chat_to_ask(&answer, Some(&b)).unwrap();
         assert_eq!(out, json!({ "output": "hello", "model": "m1", "usage": { "prompt_tokens": 3, "completion_tokens": 1 }, "credits": { "balance": 6 } }));
         // Every path the card promises in `returns` is in the reply.
-        let card = public_card("u", true, None);
+        let card = public_card("u", true, None, 1);
         for path in card["skills"][0]["returns"].as_array().unwrap() {
             let pointer = format!("/{}", path.as_str().unwrap().replace('.', "/"));
             assert!(out.pointer(&pointer).is_some_and(|v| !v.is_null()), "{pointer} missing");
