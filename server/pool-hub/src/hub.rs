@@ -1820,7 +1820,8 @@ impl PoolHub {
                     accelerator: accelerator_label(&n.hello.host.accelerator),
                     ram_bytes: n.hello.host.total_ram_bytes,
                     budget_bytes: n.budget_bytes,
-                    ram_budget_bytes: n.ram_budget_bytes.unwrap_or(0),
+                    // What placement counts: no RAM when layers stay off it.
+                    ram_budget_bytes: if self.cfg.use_ram { n.ram_budget_bytes.unwrap_or(0) } else { 0 },
                     lending: n.lending,
                     paused: n.paused,
                     cluster: member.map(|(g, _)| g.id),
@@ -4910,7 +4911,7 @@ mod tests {
     fn a_short_disk_shows_per_node() {
         let hub = hub_with(pair_cfg());
         let (head, _worker, _gen) = serving_pair(&hub);
-        let d = hyverk_pool::protocol::DiskShort { needs_free_bytes: 86 * GIB, free_bytes: Some(7 * GIB), volume: "C:".into() };
+        let d = hyverk_pool::protocol::DiskShort { needs_free_bytes: 86 * GIB, free_bytes: Some(7 * GIB), volume: "C:".into(), over_link: false };
         hub.on_message(&head.id(), ToCoordinator::DiskShort { short: Some(d.clone()) });
         assert_eq!(hub.stats().nodes.iter().find_map(|n| n.disk_short.clone()), Some(d));
         hub.on_message(&head.id(), ToCoordinator::DiskShort { short: None });

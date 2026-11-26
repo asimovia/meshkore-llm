@@ -279,11 +279,14 @@ function splitModel(name) {
 /** What a node is doing, in four groups: `active` (in a cluster that
  *  serves, engine ready), `standby` (lending, waiting for a place, or its
  *  engine loading), `unavailable` (not lending, paused) and `error`. */
-/** "needs 86.0 GB free on C:" when a node's disk cannot hold its model. */
+/** "needs 86.0 GB free on C:" when a node's disk cannot hold its model;
+ *  for a node that serves anyway (its share over the link), what free
+ *  space would let it keep the whole model, as information. */
 function diskText(d) {
   if (!d || !(d.needs_free_bytes > 0)) return null;
   const gb = (b) => (b / 1e9).toFixed(1);
   const free = typeof d.free_bytes === "number" ? `, ${gb(d.free_bytes)} GB free now` : "";
+  if (d.over_link) return `serving its share over the link; ${gb(d.needs_free_bytes)} GB free on ${d.volume || "its disk"} would let it keep the full model${free}`;
   return `needs ${gb(d.needs_free_bytes)} GB free on ${d.volume || "its disk"}${free}`;
 }
 
@@ -291,7 +294,7 @@ function nodeStatus(n, clusters) {
   const c = n.cluster ? (clusters || []).find((x) => x.generation === n.cluster) : null;
   if (n.engine === "failed") return { group: "error", text: "engine failed" };
   const disk = diskText(n.disk_short);
-  if (disk) return { group: "error", text: disk };
+  if (disk && !n.disk_short.over_link) return { group: "error", text: disk };
   if (c) {
     if (n.engine === "downloading") return { group: "standby", text: downloadText(n.download) };
     if (n.engine === "starting") return { group: "standby", text: "starting engine" };
