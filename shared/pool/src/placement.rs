@@ -91,6 +91,9 @@ pub struct Candidate {
     pub away: bool,
     /// Its link as a worker, when a head has measured it.
     pub link: Option<LinkQuality>,
+    /// System memory its owner's work left free when it started: the head,
+    /// which carries more than its share, goes where most is free.
+    pub free_ram_bytes: Option<u64>,
 }
 
 impl Candidate {
@@ -294,7 +297,13 @@ fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
 
     // Head order: members with the model on disk first, then plan order.
     let mut heads: Vec<usize> = (0..chosen.len()).collect();
-    heads.sort_by_key(|&i| !chosen[i].cached_models.iter().any(|m| m == &model.id));
+    // Then the most free memory first (the head carries the engine's CPU
+    // part and compute buffers on top of its share); unknown last; then
+    // plan order (stable sort).
+    heads.sort_by_key(|&i| {
+        let cached = chosen[i].cached_models.iter().any(|m| m == &model.id);
+        (!cached, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
+    });
 
     let (head, shares, ram) = heads.iter().find_map(|&head| {
         if accel_of(head) < reserve {
@@ -1187,6 +1196,28 @@ mod qwen38_slack {
         assert_eq!(p.members.len(), 2);
         assert!(!p.contains("pc"));
         assert!(p.members.iter().all(|m| m.share_bytes * 100 <= 37_580_963_840 * 85));
+    }
+
+    /// The head goes to the Mac whose owner's work leaves the most memory
+    /// free, not the one that lends the most (2026-11-26: the work Mac lent
+    /// as much but ran at 14 % free and its head crashed). Negative control:
+    /// with no free-memory figure the order is the plan's.
+    #[test]
+    fn the_head_goes_where_most_memory_is_free() {
+        let c = Catalog::builtin();
+        let id = "qwen3.8-flash-next-iq3xxs";
+        let mut pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        pol.spread = true;
+        let mut nodes = pool(85, false, id);
+        nodes[0].cached_models.clear();
+        nodes[0].free_ram_bytes = Some(9 * crate::GIB);
+        nodes[1].free_ram_bytes = Some(20 * crate::GIB);
+        let p = decide_clusters(&c, &nodes, &[], true, &pol).start.remove(0);
+        assert_eq!(p.head(), "work-mac");
+        nodes[0].free_ram_bytes = None;
+        nodes[1].free_ram_bytes = None;
+        let p = decide_clusters(&c, &nodes, &[], true, &pol).start.remove(0);
+        assert_eq!(p.head(), "head-mac", "plan order without figures");
     }
 
     /// Spread (operator, 2026-11-26): IQ3_XXS on all three machines, the

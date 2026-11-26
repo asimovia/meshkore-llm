@@ -205,6 +205,11 @@ pub struct HostCaps {
     /// Free space on the disk that holds the models, when the node joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_free_bytes: Option<u64>,
+    /// System memory free when the node started, before any engine: what
+    /// the owner's own work leaves. Placement puts the head where most is
+    /// free (2026-11-26). Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_ram_bytes: Option<u64>,
 }
 
 impl HostCaps {
@@ -541,7 +546,7 @@ mod tests {
         old["host"] = serde_json::to_value(crate::budget::HostMemory { total_ram_bytes: 1, accelerator: crate::budget::Accelerator::AppleUnified }).unwrap();
         let h: Hello = serde_json::from_value(old).unwrap();
         assert!(h.caps.is_none());
-        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5) }.sanitized();
+        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5), free_ram_bytes: None }.sanitized();
         assert_eq!(c.gpu, Some("[31m".into()), "control characters dropped");
         assert_eq!(c.cpu.as_deref(), Some("Apple M5 Pro"));
         assert_eq!(c.cpu_cores, None);

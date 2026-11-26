@@ -299,7 +299,7 @@ impl Session {
             paused: self.rt.paused().map(Into::into),
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
             running: self.running_report(),
-            caps: Some(super::host::caps(self.store.disk_free_bytes())),
+            caps: Some(super::host::caps(self.store.disk_free_bytes(), Some(self.rt.free_ram_bytes))),
             wallet: self.rt.wallet.read().unwrap().clone(),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;

@@ -2089,6 +2089,7 @@ impl PoolHub {
                 cached_models: n.hello.cached_models.clone(),
                 away: false,
                 link: None,
+                free_ram_bytes: None,
             })
             .collect()
     }
@@ -2133,13 +2134,23 @@ impl PoolHub {
         // of them understands it (POOL28).
         let two_devices = eligible.iter().all(|n| n.ram_budget_bytes.is_some());
         let two_devices = two_devices && self.cfg.use_ram;
-        let fill = |b: u64| (b as u128 * self.cfg.fill_pct as u128 / 100) as u64;
+        // Slack (FILL_PCT) is for memory the owner's own work shares: an
+        // Apple machine's unified memory. A discrete GPU's VRAM is lent
+        // whole (2026-11-26: the PC up to its real VRAM).
+        let fill = |n: &NodeEntry, b: u64| {
+            if n.hello.host.accelerator == Accelerator::AppleUnified {
+                (b as u128 * self.cfg.fill_pct as u128 / 100) as u64
+            } else {
+                b
+            }
+        };
         let candidates: Vec<Candidate> = eligible
             .iter()
             .map(|n| Candidate {
                 node_id: n.hello.node_id.clone(),
-                budget_bytes: fill(n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 }),
-                accel_bytes: fill(n.budget_bytes),
+                budget_bytes: fill(n, n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 }),
+                accel_bytes: fill(n, n.budget_bytes),
+                free_ram_bytes: n.hello.caps.as_ref().and_then(|c| c.free_ram_bytes),
                 cached_models: n.hello.cached_models.clone(),
                 away: n.away_since.is_some(),
                 link: inner
@@ -4893,6 +4904,35 @@ mod tests {
         assert!(head_share * 100 <= lower * 85, "the new share fits what it lends now");
     }
 
+    /// Slack (FILL_PCT) holds back Apple unified memory, not a discrete
+    /// GPU's VRAM: the PC's share follows what it lends in full. Negative
+    /// control: with no fill both kinds are used in full.
+    #[test]
+    fn fill_holds_back_unified_memory_only() {
+        let share_of_pc = |fill: u8| {
+            let mut cfg = pair_cfg();
+            cfg.fill_pct = fill;
+            cfg.use_ram = false;
+            cfg.policy = cfg.policy.clone().with_spread(true);
+            let hub = hub_with(cfg);
+            // The PC first, so the copy that forms has all three.
+            let key = NodeKey::generate();
+            let (tx, rx) = unbounded_channel();
+            let mut h = hello(&key, "nonce-1", "pc", 8);
+            h.host = HostMemory { total_ram_bytes: 32 * GIB, accelerator: Accelerator::Cuda { vram_bytes: 9 * GIB } };
+            let session = hub.admit("nonce-1", h, None, tx).unwrap();
+            let mut nodes = vec![FakeNode { key, rx, session }, join(&hub, "a", 23), join(&hub, "b", 23)];
+            bring_up_all(&hub, &mut nodes);
+            let pc = nodes[0].id();
+            let inner = hub.inner.lock().unwrap();
+            inner.clusters[0].plan.members.iter().find(|m| m.node_id == pc).map(|m| m.share_bytes).unwrap()
+        };
+        let full = share_of_pc(100);
+        let slack = share_of_pc(85);
+        assert!(slack > full, "with Macs held back, the PC carries more ({slack} vs {full})");
+        assert!(slack <= 8 * GIB, "never past what the PC lends");
+    }
+
     /// A downloading member shows its bytes in the monitor; a ready one
     /// shows none (negative control).
     #[test]
@@ -4927,6 +4967,7 @@ mod tests {
             cpu_cores: Some(8),
             os_version: Some("Windows 11 (26100)".into()),
             disk_free_bytes: Some(120 * GIB),
+            free_ram_bytes: None,
         });
         hub.admit("nonce-1", h, None, tx).unwrap();
         let old = join(&hub, "old", 23);

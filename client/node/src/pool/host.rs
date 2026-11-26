@@ -14,7 +14,7 @@ pub fn detect() -> HostMemory {
 
 /// What the machine is, for the public monitor: chip or GPU model, CPU,
 /// cores and OS version. No host name, user name or path is read.
-pub fn caps(disk_free_bytes: Option<u64>) -> hyverk_pool::protocol::HostCaps {
+pub fn caps(disk_free_bytes: Option<u64>, free_ram_bytes: Option<u64>) -> hyverk_pool::protocol::HostCaps {
     let mut sys = sysinfo::System::new();
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
     let cpu = sys.cpus().first().map(|c| c.brand().trim().to_string()).filter(|b| !b.is_empty());
@@ -30,6 +30,7 @@ pub fn caps(disk_free_bytes: Option<u64>) -> hyverk_pool::protocol::HostCaps {
         cpu_cores: sys.physical_core_count().map(|c| c as u32),
         os_version: sysinfo::System::long_os_version(),
         disk_free_bytes,
+        free_ram_bytes,
     }
     .sanitized()
 }
@@ -153,7 +154,7 @@ mod tests {
     /// path. Negative control: the free disk passed in comes back as is.
     #[test]
     fn caps_are_short_and_carry_no_path() {
-        let c = caps(Some(42));
+        let c = caps(Some(42), Some(7));
         assert_eq!(c.disk_free_bytes, Some(42));
         for v in [&c.gpu, &c.cpu, &c.os_version].into_iter().flatten() {
             assert!(v.chars().count() <= 64, "{v}");
