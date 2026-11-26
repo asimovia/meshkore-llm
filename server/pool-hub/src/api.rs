@@ -38,7 +38,10 @@ use tracing::{debug, warn};
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Nodes ping every 10 s; three missed pings means the node is gone even if
 /// TCP has not noticed yet, and only that node's cluster is replanned.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 120 s since 2026-11-26: a silent session costs nothing now that the
+/// cluster waits for its member (reconnect grace) and the node keeps its
+/// engine through the drop.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// `HYVERK_POOL_IDLE_SECS` overrides [`IDLE_TIMEOUT`]: some company proxies
 /// hold a busy machine's small frames for longer than three pings.
@@ -400,20 +403,21 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
 
     let mut writer = writer;
     let mut how = Departure::Closed;
-    loop {
+    // Why the session ended, logged and counted for the monitor.
+    let cause: &'static str = loop {
         let next = tokio::select! {
             // The writer gave up (socket gone, or the node fell too far
             // behind): the session is over.
-            _ = &mut writer => break,
+            _ = &mut writer => break "send failed",
             n = tokio::time::timeout(idle_timeout(), stream.next()) => n,
         };
         let msg = match next {
             Ok(Some(Ok(m))) => m,
-            Ok(_) => break,
+            Ok(Some(Err(_))) => break "read error",
+            Ok(None) => break "socket closed",
             Err(_) => {
-                warn!(node = %crate::hub::short(&node_id), "Pool session silent; dropping it");
                 how = Departure::Silent;
-                break;
+                break "silent";
             }
         };
         match msg {
@@ -421,11 +425,12 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
                 Ok(m) => hub.on_session_message(&node_id, session_id, m),
                 Err(e) => debug!(error = %e, "Unparseable pool message"),
             },
-            Message::Close(_) => break,
+            Message::Close(_) => break "closed by node",
             _ => {}
         }
-    }
-
+    };
+    warn!(node = %crate::hub::short(&node_id), session = session_id, cause, "Pool session ended");
+    hub.session_ended(cause);
     hub.disconnect_as(&node_id, session_id, how);
     writer.abort();
 }

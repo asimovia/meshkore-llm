@@ -199,8 +199,12 @@ impl PoolConfig {
             // restarts at 1 s after a session that held); 30 s covers a slow
             // TLS handshake through a company proxy. It was 90 s, from
             // before nodes noticed a dead session themselves (POOL30).
-            reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(30)),
-            silent_grace: secs("HYVERK_POOL_SILENT_GRACE_SECS", Duration::from_secs(10)),
+            // A dropped session never re-forms a copy while its member can
+            // still come back (operator, 2026-11-26): ten minutes, whatever
+            // the way the session ended. The node keeps its engine through
+            // it and gets the same role back.
+            reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(600)),
+            silent_grace: secs("HYVERK_POOL_SILENT_GRACE_SECS", Duration::from_secs(600)),
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
             trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", base.adopt_window),
@@ -447,6 +451,8 @@ struct Inner {
     leases: HashMap<String, Instant>,
     /// When each node waiting for an update turn first asked.
     lease_asks: HashMap<String, Instant>,
+    /// Control sessions ended since the hub started, by cause.
+    session_ends: std::collections::BTreeMap<&'static str, u64>,
     /// Each node's RPC link as its last head measured it (ESC-2).
     links: HashMap<String, (Instant, placement::LinkQuality)>,
     /// When each node was last tried in place of a slow worker.
@@ -590,6 +596,9 @@ pub struct DemoCluster {
 /// the hub.
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolStats {
+    /// Control sessions ended since the hub started, by cause (`silent`,
+    /// `socket closed`, `closed by node`, `read error`, `send failed`).
+    pub session_ends: std::collections::BTreeMap<&'static str, u64>,
     pub state: PoolState,
     pub generation: Option<u64>,
     pub model: Option<ModelInfo>,
@@ -787,6 +796,7 @@ impl PoolHub {
                 frozen: false,
                 leases: HashMap::new(),
                 lease_asks: HashMap::new(),
+                session_ends: Default::default(),
                 links,
                 tried,
                 trial: None,
@@ -921,6 +931,11 @@ impl PoolHub {
 
     pub fn disconnect(&self, node_id: &str, session: u64) {
         self.disconnect_as(node_id, session, Departure::Closed);
+    }
+
+    /// Count a session end by cause, for /stats and the monitor.
+    pub fn session_ended(&self, cause: &'static str) {
+        *self.inner.lock().unwrap().session_ends.entry(cause).or_insert(0) += 1;
     }
 
     pub fn disconnect_as(&self, node_id: &str, session: u64, how: Departure) {
@@ -1917,6 +1932,7 @@ impl PoolHub {
         let lending: Vec<&NodeEntry> = inner.nodes.values().filter(|n| n.lending).collect();
         let single = g.and_then(|g| g.stats.as_ref()).map_or(0.0, |s| s.predicted_tps);
         PoolStats {
+            session_ends: inner.session_ends.clone(),
             state: pool_state(&inner.clusters),
             generation: g.map(|g| g.id),
             model: g.map(|g| ModelInfo {
@@ -3482,6 +3498,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         hub.on_message(&head.id(), ToCoordinator::Lending { lending: true, budget_bytes: 30 * GIB, paused: None, ram_budget_bytes: None });
         assert!(at() > t1, "so does a lender that lends more");
+    }
+
+    /// Operator, 2026-11-26: a dropped session never re-forms the copy while
+    /// the member can come back. With the shipped defaults a member silent
+    /// for five minutes still holds its place (the same generation when it
+    /// returns); only past ten minutes does the copy re-form without it
+    /// (negative control).
+    #[test]
+    fn the_shipped_grace_keeps_a_copy_through_a_long_silence() {
+        let shipped = PoolConfig::from_env();
+        assert!(shipped.silent_grace >= Duration::from_secs(600) && shipped.reconnect_grace >= Duration::from_secs(600));
+        for (away, replaced) in [(300u64, false), (660, true)] {
+            let hub = hub_with(PoolConfig {
+                reconnect_grace: shipped.reconnect_grace,
+                silent_grace: shipped.silent_grace,
+                ..pair_cfg()
+            });
+            let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23), join(&hub, "c", 23)];
+            let g1 = bring_up(&hub, &mut nodes).expect("serving");
+            let worker = hub.inner.lock().unwrap().clusters[0].plan.members[1].node_id.clone();
+            let w = nodes.iter().position(|n| n.id() == worker).unwrap();
+            hub.disconnect_as(&worker, nodes[w].session, Departure::Silent);
+            hub.inner.lock().unwrap().nodes.get_mut(&worker).unwrap().away_since = Some(Instant::now() - Duration::from_secs(away));
+            hub.tick();
+            assert_eq!(hub.status().generation != Some(g1), replaced, "away {away} s");
+        }
     }
 
     /// POOL30: a member whose session went silent is gone for good once its

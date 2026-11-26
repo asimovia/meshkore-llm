@@ -50,7 +50,9 @@ const PING_EVERY: Duration = Duration::from_secs(10);
 /// the session and reconnects (INT-6). A silent cut (wifi, sleep, a NAT
 /// that forgot the flow) otherwise looks connected until TCP gives up,
 /// minutes after the hub gave the node up and its grace ran out.
-const PONG_TIMEOUT: Duration = Duration::from_secs(25);
+/// 60 s: long enough for a busy uplink or a proxy holding small frames; a
+/// reconnect costs nothing since the engine stays up through it.
+const PONG_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `HYVERK_POOL_PONG_SECS` overrides [`PONG_TIMEOUT`], for a proxy that
 /// holds small frames longer (the hub has the same knob for its side,
@@ -132,9 +134,10 @@ impl Keep {
     }
 }
 
-/// How long an engine keeps running without a hub session. The hub waits
-/// 90 s by default; this is a little longer so the hub decides.
-const KEEP_ENGINE_FOR: Duration = Duration::from_secs(120);
+/// How long an engine keeps running without a hub session: until a hub
+/// says otherwise (operator, 2026-11-26: a dropped session never takes the
+/// engine down). The next session hands the same role back, or releases it.
+const KEEP_ENGINE_FOR: Duration = hyverk_pool::NO_LIMIT;
 
 struct Running {
     generation: u64,
