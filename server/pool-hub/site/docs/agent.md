@@ -41,7 +41,8 @@ https://meshkore.com/reference/agents/identity.md
   produce, with nothing to do. Its key is the account that spends them.
 - One package per person: asking again with a new key does not bring
   another.
-- Credits cannot be bought, sold or moved. With none left the answer is
+- Credits cannot be bought or sold. The only move there is: a wallet can
+  merge what it earned into another wallet of its owner. With none left the answer is
   `402` with `"type": "insufficient_credits"`, until a machine with that
   key earns more.
 - `GET /pool/v1/credits`, signed the same way, shows your balance.

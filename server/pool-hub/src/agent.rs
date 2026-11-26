@@ -189,7 +189,7 @@ pub fn public_card(url: &str, serving: bool, model: Option<(&str, &str)>, welcom
             "currency": "credits",
             "credit": "1 credit = 1 token (prompt tokens plus answer tokens)",
             "welcome_credits": welcome_credits,
-            "note": "Credits are not money and cannot be bought, sold or moved. A new caller gets the welcome package once, as one balance for prompt and answer tokens alike. The only way to get more is to lend a machine to the network; it earns automatically.",
+            "note": "Credits are not money and cannot be bought or sold; a wallet can only be merged into another wallet of its owner. A new caller gets the welcome package once, as one balance for prompt and answer tokens alike. The only way to get more is to lend a machine to the network; it earns automatically.",
         },
         "availability": { "now": serving },
         "auth": {

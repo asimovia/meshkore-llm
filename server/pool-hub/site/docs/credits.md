@@ -1,7 +1,8 @@
 # Credits
 
 Credits are counted, and signed callers now spend them. Nothing here is
-money: credits cannot be bought, sold or moved. This page says what is
+money: credits cannot be bought or sold, and the only move is merging a
+wallet into another of your own. This page says what is
 counted and where it is going.
 
 ## What the hub counts now
