@@ -171,46 +171,6 @@ pub fn welcome_node(hub: &crate::hub::PoolHub, node_id: &str, wallet: Option<&st
     }
 }
 
-/// Balance under which a wallet that pays for issued keys is reported.
-fn low_balance() -> i64 {
-    std::env::var("HYVERK_WALLET_LOW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250_000)
-}
-
-static LOW_WALLETS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
-
-/// Is this wallet under `low`, and is that news? One warning when it goes
-/// under, one line when it is back: an alert, not a log every tick.
-pub fn low_changed(seen: &mut std::collections::HashSet<String>, wallet: &str, balance: i64, low: i64) -> Option<bool> {
-    let is_low = balance < low;
-    match (is_low, seen.contains(wallet)) {
-        (true, false) => {
-            seen.insert(wallet.to_string());
-            Some(true)
-        }
-        (false, true) => {
-            seen.remove(wallet);
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-/// Called on the hub's tick: say so when a wallet that pays for issued
-/// keys runs low, before it is empty and its holders are turned away.
-pub fn watch_wallets(hub: &crate::hub::PoolHub) {
-    let wallets: std::collections::HashSet<String> = KEYS.wallets().into_values().collect();
-    let low = low_balance();
-    let mut seen = LOW_WALLETS.lock().unwrap();
-    for w in wallets {
-        let b = hub.ledger.balance(&w);
-        match low_changed(&mut seen, &w, b.balance, low) {
-            Some(true) => warn!(wallet = &w[..12], balance = b.balance, earned = b.earned, spent = b.spent, low, "WALLET LOW: the keys it pays for will be refused at zero"),
-            Some(false) => info!(wallet = &w[..12], balance = b.balance, "Wallet back above its low mark"),
-            None => {}
-        }
-    }
-}
-
 // ── Card ──────────────────────────────────────────────────────────────────
 
 /// The A2A card. `serving` and `model` come from the pool as it is now.
@@ -717,20 +677,6 @@ mod tests {
         s.hub.ledger.set_key_wallets(HashMap::new());
         let (r, _) = crate::front::serve(s.clone(), "reddit-classifier".into(), KeyPlan::internal(), body()).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// The low-balance alert fires once when a wallet goes under and once
-    /// when it is back. Negative control: staying under, or staying above,
-    /// says nothing.
-    #[test]
-    fn low_balance_is_reported_on_the_change_not_every_tick() {
-        let mut seen = std::collections::HashSet::new();
-        assert_eq!(low_changed(&mut seen, "w", 900, 500), None, "above: quiet");
-        assert_eq!(low_changed(&mut seen, "w", 400, 500), Some(true), "went under");
-        assert_eq!(low_changed(&mut seen, "w", 100, 500), None, "still under: quiet");
-        assert_eq!(low_changed(&mut seen, "w", -5, 500), None);
-        assert_eq!(low_changed(&mut seen, "w", 600, 500), Some(false), "back");
-        assert_eq!(low_changed(&mut seen, "other", 10, 500), Some(true), "each wallet on its own");
     }
 
     /// A merge is signed by the source wallet and good once. Negative

@@ -165,8 +165,9 @@ pub fn secret_in_sight(env: impl Iterator<Item = (String, String)>, key_file: &s
 /// of what it pays (our requests are some 1,150 prompt and 150 answer
 /// tokens): it drains however many machines it has. Crediting the prompt
 /// too closes the loop: what is spent on a request is what its machines
-/// earn for serving it. It is a switch because it changes what "earned"
-/// means on the monitor; the operator decides.
+/// earn for serving it. The operator chose that (2026-11-26: "so nothing
+/// stops while we start to build up a balance"); `with_prompt` false is
+/// the earlier rule.
 pub fn earned_tokens(generated: u64, prompt: u64, with_prompt: bool) -> u64 {
     if with_prompt {
         generated + prompt
