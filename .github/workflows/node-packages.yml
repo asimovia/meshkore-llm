@@ -1,0 +1,53 @@
+name: node-packages
+
+# Headless node packages for Linux and Windows (W1 2b): the same files
+# scripts/package-node.sh and scripts/package-node-windows.ps1 write, built on
+# clean runners. By hand only; a release copies them into dist/node/ before
+# scripts/release-node.sh signs the manifest. Nothing here publishes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04   # glibc 2.35, like llama.cpp's Ubuntu builds
+    strategy:
+      matrix:
+        variant: [vulkan, cpu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: scripts/package-node.sh ${{ matrix.variant }}
+      - name: Check
+        run: |
+          for f in dist/node/hyverk-node-*-linux-*.tar.gz; do
+            d=$(mktemp -d); tar -xzf "$f" -C "$d"
+            echo "$f $("$d/hyverk-node" version) $(sha256sum "$f" | cut -d' ' -f1)"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-linux-x86_64-${{ matrix.variant }}
+          path: dist/node/hyverk-node-*-linux-*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        variant: [vulkan, cpu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\package-node-windows.ps1 -Variant ${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-windows-x86_64-${{ matrix.variant }}
+          path: dist/node/hyverk-node-*-windows-*.tar.gz
