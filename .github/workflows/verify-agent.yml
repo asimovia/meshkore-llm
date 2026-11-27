@@ -1,0 +1,24 @@
+name: verify-agent
+
+# Checks the network's MeshKore agent from outside our networks (W1, POOL46):
+# card, skills at POST /v1/<skill-id>, registry entry, the Oracle returning it,
+# and a stranger's signed call that is answered and paid. A runner is a
+# stranger: our own networks have had their one welcome package already.
+# By hand only; each run uses one welcome package of the runner's network.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: cargo build -q -p hyverk-pool-hub --example call_agent
+      - run: scripts/verify-meshkore-agent.sh --call
