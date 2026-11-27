@@ -226,4 +226,9 @@ model = "llama-3.3-70b-versatile"
 
 ## License
 
-MIT
+Source-available under the Sustainable Use License 1.0: see [LICENSE.md](LICENSE.md).
+Free for personal use, for research and teaching, and inside your own company. Commercial
+exploitation needs an agreement with MeshKore.
+
+llama.cpp, shipped inside the node packages, is MIT. Each model carries its publisher's
+license, named in `shared/pool/catalog.toml`.
