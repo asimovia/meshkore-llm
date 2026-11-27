@@ -52,7 +52,11 @@ Get-ChildItem $Bin -File | Where-Object {
   $_.Name -like "LICENSE*"
 } | Copy-Item -Destination $Engines
 Set-Content (Join-Path $Engines "VERSION") $LlamaBuild
+# llama-server prints its version on stderr; under "Stop" Windows PowerShell 5
+# turns any native stderr line into a terminating error, so relax it here.
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 & (Join-Path $Engines "llama-server.exe") --version 2>&1 | Out-Null
+$ErrorActionPreference = $prev
 if ($LASTEXITCODE -ne 0) { throw "bundled llama-server.exe does not start" }
 
 if ($env:TAURI_WINDOWS_SIGN_COMMAND) {
