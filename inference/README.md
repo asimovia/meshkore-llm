@@ -10,7 +10,7 @@ This directory is all CPU / MPS / CUDA Python. The coordinator (Rust, in
 directly — it speaks to the Rust worker over WebSocket, which then POSTs
 to `http://127.0.0.1:{port}` here.
 
-Context: `.meshkore/docs/architecture/distributed-inference.md`.
+Legacy (frozen, not used by the pool). Context: `.meshkore/docs/archive/distributed-inference.md`.
 
 ## Modes
 

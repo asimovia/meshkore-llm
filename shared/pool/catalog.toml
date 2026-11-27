@@ -1,7 +1,7 @@
 # Models the pool can serve, in GGUF form for llama.cpp.
 #
 # The coordinator serves the highest `rank` that fits the lending nodes; see
-# .meshkore/docs/architecture/model-tiers.md for the ladder and the criteria.
+# .meshkore/roadmap/initiatives/model-ladder.md for the ladder and the criteria.
 #
 # Every file carries its byte size and sha256. A node refuses a download that
 # does not match both, and a local file is only used when its size matches.
