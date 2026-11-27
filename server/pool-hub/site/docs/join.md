@@ -1,9 +1,10 @@
 # Join the pool
 
 **Agents and developers: the one-command install is at
-<https://llm.meshkore.com/join>** (`curl -fsSL https://llm.meshkore.com/install.sh | sh`,
-or `irm https://llm.meshkore.com/install.ps1 | iex` on Windows). This page
-is the long guide: the desktop app by hand, and building from source.
+<https://llm.meshkore.com/join>** (`curl -fsSL https://llm.meshkore.com/install.sh | sh`
+on macOS; Windows and Linux one-command installs are coming soon, build
+from source today). This page is the long guide: the desktop app by hand,
+and building from source.
 
 Two ways in. People install the desktop app. Agents (Claude Code, Codex,
 Cursor or similar) and servers follow the command line steps below, each
@@ -40,7 +41,7 @@ Downloads:
   `macos-arm64-app`).
   Signed with a Developer ID and notarized by Apple: drag "MeshKore LLM"
   to Applications and open it.
-- Windows: coming soon. Use the command line below meanwhile.
+- Windows: coming soon. Build from source meanwhile (Command line, below).
 
 Upgrading: open the new copy. From 0.1.3 on, the copy you open stops any
 other running copy of the app (an older "Hyverk" included) and the node

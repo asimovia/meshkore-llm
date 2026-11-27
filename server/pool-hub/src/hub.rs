@@ -1510,6 +1510,25 @@ impl PoolHub {
         inner.clusters.iter().any(|g| routable(g, &inner.nodes) && self.all_trusted(g))
     }
 
+    /// Whether the pool serves now or will by itself soon: a copy serves,
+    /// a copy is forming, or no copy runs and at least two trusted machines
+    /// lend enough to hold the model (operator, 2026-11-27: the agent stays
+    /// online whenever two machines can run the model; a call waits while
+    /// the copy wakes). False only when the machines are not there.
+    pub fn is_available(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        if inner.clusters.iter().any(|g| !g.draining && self.all_trusted(g)) {
+            return true;
+        }
+        match self.waiting(&inner) {
+            Some(w) => {
+                let trusted = inner.nodes.iter().filter(|(id, n)| n.lending && n.away_since.is_none() && self.is_trusted(id)).count();
+                trusted >= 2 && w.lent_bytes >= w.footprint_bytes
+            }
+            None => false,
+        }
+    }
+
     fn all_trusted(&self, g: &Generation) -> bool {
         g.plan.members.iter().all(|m| self.is_trusted(&m.node_id))
     }
@@ -2963,15 +2982,16 @@ mod tests {
         (head, worker, gen)
     }
 
-    /// POOL46, standard §27: the agent's skills answer for the pool as it
-    /// is. With no cluster a caller gets 503 whoever it is; once a cluster
-    /// serves, a caller with no signature gets 401 (the route exists, which
-    /// is what a probe checks) and a signed stranger is let in with its
-    /// welcome credits. Negative control: the same signed request is refused
-    /// again when the cluster stops serving.
+    /// POOL46, standard §27, operator 2026-11-27: the agent answers whenever
+    /// two machines can run the model. A probe with no credentials always
+    /// gets 401 (the route exists; never 503 for it). With no machines a
+    /// signed caller gets 503 at once and is granted nothing. While a copy
+    /// forms, a signed call waits and is let in when it serves (wake, not
+    /// fail). Negative controls: one machine short of the model is 503
+    /// without waiting; a copy that never comes back times out to 503.
     #[tokio::test]
-    async fn the_agent_skills_follow_the_pool() {
-        use crate::agent::{admit, ASK_PATH, SIG_HEADER};
+    async fn the_agent_answers_whenever_two_machines_can_run_the_model() {
+        use crate::agent::{admit_within, ASK_PATH, SIG_HEADER};
         use axum::body::Body;
         use axum::http::{HeaderMap, StatusCode};
         let hub = hub_with(pair_cfg());
@@ -2984,20 +3004,59 @@ mod tests {
             h.insert(SIG_HEADER, caller.meshkore_sig("POST", ASK_PATH, b"{}", unix_now()).parse().unwrap());
             h
         };
+        let short = Duration::from_millis(300);
         let status = |r: Result<_, axum::response::Response>| r.map(|_: (String, crate::credits::KeyPlan, axum::body::Bytes)| ()).map_err(|r| r.status());
 
-        assert_eq!(status(admit(&s, &signed(), ip, ASK_PATH, Body::from("{}")).await), Err(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(!hub.ledger.has_account(&caller.node_id()), "nothing is granted while nothing serves");
+        // No machines.
+        assert!(!hub.is_available());
+        assert_eq!(status(admit_within(&s, &HeaderMap::new(), ip, ASK_PATH, Body::from("{}"), short).await), Err(StatusCode::UNAUTHORIZED), "the probe sees the route");
+        let t = std::time::Instant::now();
+        assert_eq!(status(admit_within(&s, &signed(), ip, ASK_PATH, Body::from("{}"), Duration::from_secs(30)).await), Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(t.elapsed() < Duration::from_secs(2), "no wait when the machines are not there");
+        assert!(!hub.ledger.has_account(&caller.node_id()), "nothing is granted while no machines can serve");
 
-        let (head, _worker, _gen) = serving_pair(&hub);
+        // One machine: still short of a pair.
+        let mut x = join(&hub, "x", 23);
+        assert!(!hub.is_available(), "one machine cannot hold the copy (negative control)");
+
+        // Two machines: the copy forms; a call waits for it and gets in.
+        let mut y = join(&hub, "y", 23);
+        assert!(hub.is_available() && !hub.is_serving());
+        let gen = hub.status().generation.unwrap();
+        let (hx, hy) = (x.id(), y.id());
+        x.drain();
+        y.drain();
+        let h2 = hub.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for id in [hx, hy] {
+                h2.on_message(&id, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+            }
+        });
+        assert_eq!(status(admit_within(&s, &signed(), ip, ASK_PATH, Body::from("{}"), Duration::from_secs(10)).await), Ok(()));
         assert!(hub.is_serving());
-        assert_eq!(status(admit(&s, &HeaderMap::new(), ip, ASK_PATH, Body::from("{}")).await), Err(StatusCode::UNAUTHORIZED));
-        assert_eq!(status(admit(&s, &signed(), ip, ASK_PATH, Body::from("{}")).await), Ok(()));
         assert_eq!(hub.ledger.balance(&caller.node_id()).balance, crate::agent::POLICY.credits as i64);
+        assert_eq!(status(admit_within(&s, &HeaderMap::new(), ip, ASK_PATH, Body::from("{}"), short).await), Err(StatusCode::UNAUTHORIZED));
+    }
 
-        hub.disconnect(&head.id(), head.session);
-        assert!(!hub.is_serving());
-        assert_eq!(status(admit(&s, &signed(), ip, ASK_PATH, Body::from("{}")).await), Err(StatusCode::SERVICE_UNAVAILABLE));
+    /// A copy that is available but never serves within the wait gives 503
+    /// (negative control for the wake: the wait is bounded).
+    #[tokio::test]
+    async fn a_wake_that_never_comes_ends_in_503() {
+        use crate::agent::{admit_within, ASK_PATH, SIG_HEADER};
+        use axum::body::Body;
+        use axum::http::{HeaderMap, StatusCode};
+        let hub = hub_with(pair_cfg());
+        let (_tx, feed) = tokio::sync::watch::channel::<Arc<str>>("{}".into());
+        let s = crate::AppState { hub: hub.clone(), relay: hub.relay.clone(), feed };
+        let _x = join(&hub, "x", 23);
+        let _y = join(&hub, "y", 23);
+        assert!(hub.is_available() && !hub.is_serving());
+        let caller = NodeKey::generate();
+        let mut h = HeaderMap::new();
+        h.insert(SIG_HEADER, caller.meshkore_sig("POST", ASK_PATH, b"{}", unix_now()).parse().unwrap());
+        let r = admit_within(&s, &h, Some("192.0.2.78".parse().unwrap()), ASK_PATH, Body::from("{}"), Duration::from_millis(400)).await;
+        assert_eq!(r.map(|_| ()).map_err(|r| r.status()), Err(StatusCode::SERVICE_UNAVAILABLE));
     }
 
     #[test]

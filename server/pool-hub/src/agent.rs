@@ -7,9 +7,11 @@
 //! - `GET /.well-known/agent.json`: the A2A card. Its availability is the
 //!   pool's real state, read when the card is asked for.
 //! - `POST /v1/ask` and `POST /v1/chat-completions`: the two skills, at the
-//!   path the standard fixes (`POST <card.url>/v1/<skill-id>`, §26). While
-//!   no cluster serves they answer 503 before anything else, so a prober
-//!   (§27) sees the agent as not operational exactly when it is not.
+//!   path the standard fixes (`POST <card.url>/v1/<skill-id>`, §26). A call
+//!   with no credentials gets 401 (the §27 probe sees the route served).
+//!   While two machines can run the model the agent is available: a call
+//!   made while the copy forms waits for it ([`admit`]); 503 only when the
+//!   machines are not there.
 //! - Callers sign with their own key (`MeshKore-Sig`, the network's
 //!   identity header) and pay in credits, one per token. A person gets one
 //!   welcome package ([`WelcomePolicy`]); the node with the same key adds
@@ -265,12 +267,14 @@ pub async fn preflight() -> Response {
 /// `GET /.well-known/agent.json`.
 pub async fn card(State(s): State<AppState>) -> Response {
     let st = s.hub.status();
-    let serving = s.hub.is_serving();
+    // Available, not only serving: a call made while the copy forms waits
+    // for it (see [`admit`]), so the agent is there to be called.
+    let available = s.hub.is_available();
     let model = match (&st.model_id, &st.model_name) {
-        (Some(id), Some(name)) if serving => Some((id.as_str(), name.as_str())),
+        (Some(id), Some(name)) if available => Some((id.as_str(), name.as_str())),
         _ => None,
     };
-    let mut r = Json(public_card(&public_url(), serving, model, POLICY.credits)).into_response();
+    let mut r = Json(public_card(&public_url(), available, model, POLICY.credits)).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
     open_cors(r)
 }
@@ -301,12 +305,7 @@ fn caller(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, bod
         return Ok((holder.to_string(), KEYS.plan(holder)));
     }
     let Some(sig) = headers.get(SIG_HEADER).and_then(|v| v.to_str().ok()) else {
-        return Err(openai_error(
-            StatusCode::UNAUTHORIZED,
-            "missing_signature",
-            "sign the request with your agent key (MeshKore-Sig v1): https://meshkore.com/reference/agents/identity.md",
-            None,
-        ));
+        return Err(unsigned());
     };
     let now = crate::hub::unix_now();
     let (pubkey, nonce) = verify_sig(sig, "POST", path, body, now).map_err(|e| {
@@ -347,15 +346,71 @@ fn caller(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, bod
     Ok((account_holder(&pubkey), KeyPlan::credits()))
 }
 
-/// What both skills do first. 503 while no cluster serves comes before the
-/// caller is even looked at: a prober with no key learns the pool's state.
+/// The answer to a call with no signature and no key.
+fn unsigned() -> Response {
+    openai_error(
+        StatusCode::UNAUTHORIZED,
+        "missing_signature",
+        "sign the request with your agent key (MeshKore-Sig v1): https://meshkore.com/reference/agents/identity.md",
+        None,
+    )
+}
+
+/// How long a call waits for a copy that is forming or about to form. A
+/// copy of the pinned model loads in about 15 minutes from cold; most waits
+/// are a few seconds (a hub restart, a re-form already under way).
+pub const WAKE_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// What both skills do first: who calls (an unsigned or unpaid caller is
+/// refused before anything else, so the mesh's probe, an empty unsigned
+/// POST, gets 401 and sees the route served), then the pool. While the pool
+/// is available ([`crate::hub::PoolHub::is_available`]: serving, forming, or
+/// two machines that can hold the model) the call waits for the copy
+/// instead of failing; 503 only when the machines are not there or the
+/// hub is stopping.
 pub(crate) async fn admit(s: &AppState, headers: &HeaderMap, ip: Option<IpAddr>, path: &str, body: Body) -> Result<(String, KeyPlan, Bytes), Response> {
-    if s.hub.is_draining() || !s.hub.is_serving() {
+    admit_within(s, headers, ip, path, body, WAKE_WAIT).await
+}
+
+/// [`admit`] with the wait as a parameter (tests).
+pub(crate) async fn admit_within(
+    s: &AppState,
+    headers: &HeaderMap,
+    ip: Option<IpAddr>,
+    path: &str,
+    body: Body,
+    wait: Duration,
+) -> Result<(String, KeyPlan, Bytes), Response> {
+    if s.hub.is_draining() {
         return Err(crate::front::not_serving());
+    }
+    if !s.hub.is_available() {
+        // The machines are not there. A probe with no credentials still
+        // learns the route exists; nobody is granted anything meanwhile.
+        let anonymous = !headers.contains_key(SIG_HEADER) && !headers.contains_key(header::AUTHORIZATION);
+        return Err(if anonymous { unsigned() } else { crate::front::not_serving() });
     }
     let body = crate::front::read_body(body).await?;
     let (holder, plan) = caller(s, headers, ip, path, &body)?;
+    if !wait_for_serving(&s.hub, wait).await {
+        return Err(crate::front::not_serving());
+    }
     Ok((holder, plan, body))
+}
+
+/// Wait until a copy serves, as long as the pool stays available and the
+/// hub does not stop, for at most `limit`. True when it serves.
+pub async fn wait_for_serving(hub: &crate::hub::PoolHub, limit: Duration) -> bool {
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        if hub.is_serving() {
+            return true;
+        }
+        if hub.is_draining() || !hub.is_available() || tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// `POST /v1/chat-completions`: the front door's chat, for signed callers.
@@ -531,9 +586,12 @@ impl Registry {
         Self { api: api.trim_end_matches('/').to_string(), agent_id: agent_id.into(), api_key: api_key.into() }
     }
 
-    /// One beat: a fresh token (which marks the agent online), then the
-    /// discovery card with the pool's state as it is now.
-    pub async fn beat(&self, http: &reqwest::Client, url: &str, serving: bool) -> Result<(), String> {
+    /// One beat, the registry's presence contract (as the greeter does it):
+    /// a token from the id and key, the discovery card with the `endpoint`
+    /// it is reached at, then `POST /v1/agents/me/heartbeat`, which is what
+    /// the registry counts as live. All three every time: a beat after a
+    /// hub or registry restart re-registers everything at once.
+    pub async fn beat(&self, http: &reqwest::Client, url: &str, available: bool) -> Result<(), String> {
         let token: Value = http
             .post(format!("{}/v1/agents/token", self.api))
             .json(&json!({ "agent_id": self.agent_id, "api_key": self.api_key }))
@@ -545,10 +603,11 @@ impl Registry {
             .await
             .map_err(|e| format!("token: {}", e.without_url()))?;
         let token = token.get("token").and_then(Value::as_str).ok_or("token: no token in the answer")?;
-        let card = discovery_card(url, serving);
+        let card = discovery_card(url, available);
         http.patch(format!("{}/v1/agents/me", self.api))
             .bearer_auth(token)
             .json(&json!({
+                "endpoint": url,
                 "description": card["description"],
                 "capabilities": card["tags"],
                 "agent_card": card,
@@ -557,12 +616,47 @@ impl Registry {
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("card: {}", e.without_url()))?;
+        http.post(format!("{}/v1/agents/me/heartbeat", self.api))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("heartbeat: {}", e.without_url()))?;
         Ok(())
+    }
+
+    /// What the registry shows: `Some(true)` when it lists the agent live.
+    /// `None` when it cannot be read (then nothing is concluded).
+    pub async fn is_live(&self, http: &reqwest::Client) -> Option<bool> {
+        let v: Value = http.get(format!("{}/v1/agents/{}", self.api, self.agent_id)).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+        let a = v.get("agent").unwrap_or(&v);
+        let live = a.get("live").and_then(|l| l.as_u64().map(|n| n > 0).or_else(|| l.as_bool()));
+        let online = a.get("online").and_then(Value::as_bool);
+        live.or(online)
     }
 }
 
-/// Keep the registry entry current until `shutdown`. Does nothing when the
-/// environment names no agent.
+/// How often the registry's own view is checked (watchdog).
+const WATCH_EVERY: Duration = Duration::from_secs(15 * 60);
+/// First retry after a failed beat; doubles up to [`HEARTBEAT_EVERY`].
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// The wait before the next beat: the steady period after a good one,
+/// otherwise a backoff that doubles and never stops trying.
+pub fn next_wait(failures: u32) -> Duration {
+    if failures == 0 {
+        return HEARTBEAT_EVERY;
+    }
+    RETRY_FIRST.saturating_mul(1 << failures.min(10).saturating_sub(1)).min(HEARTBEAT_EVERY)
+}
+
+/// Keep the agent live on the registry until `shutdown`, without ever
+/// giving up (operator, 2026-11-27: no alerts; it heals itself). Beats at
+/// start (so a restarted hub or host re-registers at once), every 4 min,
+/// and with a doubling backoff after a failure. Every 15 min it reads the
+/// registry's own view and beats at once if it does not show the agent
+/// live. Does nothing when the environment names no agent.
 pub fn spawn_heartbeat(hub: std::sync::Arc<crate::hub::PoolHub>, shutdown: CancellationToken) {
     let Some(reg) = Registry::from_env() else {
         info!("MeshKore registry heartbeat off: MESHKORE_AGENT_ID and MESHKORE_AGENT_API_KEY are not both set");
@@ -571,21 +665,35 @@ pub fn spawn_heartbeat(hub: std::sync::Arc<crate::hub::PoolHub>, shutdown: Cance
     let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(20)).build() else { return };
     info!(agent = %reg.agent_id, "MeshKore registry heartbeat on");
     tokio::spawn(async move {
-        let mut every = tokio::time::interval(HEARTBEAT_EVERY);
-        let mut failing = false;
+        let mut failures: u32 = 0;
+        let mut watched = tokio::time::Instant::now();
         loop {
+            match reg.beat(&http, &public_url(), hub.is_available()).await {
+                Ok(()) => {
+                    if failures > 0 {
+                        info!(after = failures, "MeshKore registry heartbeat back");
+                    }
+                    failures = 0;
+                }
+                Err(e) => {
+                    // Logged on the first failure and then every tenth, not each retry.
+                    if failures % 10 == 0 {
+                        warn!(error = %e, failures, "MeshKore registry heartbeat failed; retrying");
+                    }
+                    failures = failures.saturating_add(1);
+                }
+            }
+            let mut wait = next_wait(failures);
+            if failures == 0 && watched.elapsed() >= WATCH_EVERY {
+                watched = tokio::time::Instant::now();
+                if reg.is_live(&http).await == Some(false) {
+                    warn!("MeshKore registry shows the agent not live after a good beat; beating again");
+                    wait = RETRY_FIRST;
+                }
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = every.tick() => {}
-            }
-            match reg.beat(&http, &public_url(), hub.is_serving()).await {
-                Ok(()) => failing = false,
-                // Say it once per outage, not every four minutes.
-                Err(e) if !failing => {
-                    failing = true;
-                    warn!(error = %e, "MeshKore registry heartbeat failed");
-                }
-                Err(_) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         }
     });

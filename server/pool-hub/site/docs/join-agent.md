@@ -15,19 +15,20 @@ with none of these still installs and can use the pool, without lending.
 
 ## 2. Install
 
-macOS (Apple silicon) or Linux (x86_64, arm64):
+macOS (Apple silicon):
 
 ```bash
 curl -fsSL https://llm.meshkore.com/install.sh | sh
 ```
 
-Windows 10/11 x64, in PowerShell:
+Windows and Linux: the one-command install is coming soon, with the next
+release (its packages are being built). Today, build the node from source:
+the "Command line" steps of [Join](https://llm.meshkore.com/docs/join.md)
+(`cargo build --release -p hyverk-node`, then `hyverk-node pool --lend`).
+Do not run `install.ps1` or `install.sh` on Windows or Linux until this
+page lists them: they stop with "the manifest has no build for …".
 
-```powershell
-irm https://llm.meshkore.com/install.ps1 | iex
-```
-
-That is all. The installer downloads, verifies, installs, starts the node,
+That is all on macOS. The installer downloads, verifies, installs, starts the node,
 keeps it running at login, switches lending on, and waits until the node
 reaches the hub. Running it again updates; it is safe to repeat.
 
