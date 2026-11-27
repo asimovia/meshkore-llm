@@ -649,6 +649,35 @@ pub fn registry_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(USER_AGENT).build()
 }
 
+/// What the heartbeat loop last did, for `GET /pool/v1/agent`.
+#[derive(Default, Clone, serde::Serialize)]
+pub struct BeatState {
+    /// Unix seconds of the last beat the registry accepted (0: none yet).
+    pub last_ok: u64,
+    /// Failed beats in a row now.
+    pub failures: u32,
+    /// The last failure, without secrets (empty: none since start).
+    pub last_error: String,
+    /// Whether the heartbeat runs at all (the two secrets are set).
+    pub enabled: bool,
+}
+
+static BEAT: Mutex<BeatState> = Mutex::new(BeatState { last_ok: 0, failures: 0, last_error: String::new(), enabled: false });
+
+/// `GET /pool/v1/agent`: the agent's presence as the hub keeps it.
+pub async fn presence(State(s): State<AppState>) -> Response {
+    let b = BEAT.lock().unwrap().clone();
+    let mut r = Json(json!({
+        "agent_id": std::env::var("MESHKORE_AGENT_ID").unwrap_or_default(),
+        "available": s.hub.is_available(),
+        "serving": s.hub.is_serving(),
+        "heartbeat": b,
+    }))
+    .into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    open_cors(r)
+}
+
 /// How often the registry's own view is checked (watchdog).
 const WATCH_EVERY: Duration = Duration::from_secs(15 * 60);
 /// First retry after a failed beat; doubles up to [`HEARTBEAT_EVERY`].
@@ -678,19 +707,23 @@ pub fn spawn_heartbeat(hub: std::sync::Arc<crate::hub::PoolHub>, shutdown: Cance
     // no User-Agent (error 1010); reqwest sends none by default. Without
     // this every beat failed with 403 and the agent never showed live.
     let Ok(http) = registry_client() else { return };
+    BEAT.lock().unwrap().enabled = true;
     info!(agent = %reg.agent_id, "MeshKore registry heartbeat on");
     tokio::spawn(async move {
         let mut failures: u32 = 0;
         let mut watched = tokio::time::Instant::now();
         loop {
-            match reg.beat(&http, &public_url(), hub.is_available()).await {
+            let available = hub.is_available();
+            match reg.beat(&http, &public_url(), available).await {
                 Ok(()) => {
-                    if failures > 0 {
-                        info!(after = failures, "MeshKore registry heartbeat back");
-                    }
+                    // One line per beat (every 4 min): the log is the proof
+                    // the hub itself keeps the agent live.
+                    info!(available, after_failures = failures, "MeshKore registry beat ok");
                     failures = 0;
+                    BEAT.lock().unwrap().last_ok = crate::hub::unix_now();
                 }
                 Err(e) => {
+                    BEAT.lock().unwrap().last_error = e.clone();
                     // Logged on the first failure and then every tenth, not each retry.
                     if failures % 10 == 0 {
                         warn!(error = %e, failures, "MeshKore registry heartbeat failed; retrying");
@@ -698,6 +731,7 @@ pub fn spawn_heartbeat(hub: std::sync::Arc<crate::hub::PoolHub>, shutdown: Cance
                     failures = failures.saturating_add(1);
                 }
             }
+            BEAT.lock().unwrap().failures = failures;
             let mut wait = next_wait(failures);
             if failures == 0 && watched.elapsed() >= WATCH_EVERY {
                 watched = tokio::time::Instant::now();
