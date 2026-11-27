@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use hyverk_pool::catalog::Catalog;
-use hyverk_pool_hub::agent::{next_wait, Registry, ASK_PATH, CARD_PATH, CHAT_PATH};
+use hyverk_pool_hub::agent::{next_wait, registry_client, Registry, ASK_PATH, CARD_PATH, CHAT_PATH};
 use hyverk_pool_hub::hub::PoolConfig;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -169,4 +169,23 @@ fn a_failed_beat_retries_with_backoff_forever() {
     assert_eq!(next_wait(4), Duration::from_secs(40));
     assert_eq!(next_wait(7), Duration::from_secs(240));
     assert_eq!(next_wait(u32::MAX), Duration::from_secs(240));
+}
+
+/// The registry's front (Cloudflare) refuses a request with no User-Agent
+/// (403, error 1010). The hub's client sends one, so its beat goes through.
+/// Negative control: reqwest's default client, which sends none, fails.
+#[tokio::test]
+async fn the_registry_client_names_itself() {
+    let gate = |h: HeaderMap| async move {
+        if h.contains_key("user-agent") { Ok(Json(json!({ "token": "t", "ok": true }))) } else { Err(axum::http::StatusCode::FORBIDDEN) }
+    };
+    let registry = Router::new()
+        .route("/v1/agents/token", post(move |h: HeaderMap| gate(h)))
+        .route("/v1/agents/me", patch(move |h: HeaderMap| gate(h)))
+        .route("/v1/agents/me/heartbeat", post(move |h: HeaderMap| gate(h)));
+    let api = serve(registry).await;
+    let reg = Registry::new(&api, "meshkore-llm", "k");
+    reg.beat(&registry_client().unwrap(), "https://x.test", true).await.unwrap();
+    let err = reg.beat(&reqwest::Client::new(), "https://x.test", true).await.unwrap_err();
+    assert!(err.starts_with("token:"), "{err}");
 }

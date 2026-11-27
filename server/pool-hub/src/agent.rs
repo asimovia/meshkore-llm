@@ -56,6 +56,9 @@ const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 /// The registry marks an agent offline after five quiet minutes.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(240);
 
+/// What the hub calls itself to the registry and the mirror.
+pub const USER_AGENT: &str = concat!("meshkore-llm-hub/", env!("CARGO_PKG_VERSION"));
+
 /// Where the agent is reached. One place decides it for the card, the
 /// registry entry and the contact links.
 pub fn public_url() -> String {
@@ -629,12 +632,21 @@ impl Registry {
     /// What the registry shows: `Some(true)` when it lists the agent live.
     /// `None` when it cannot be read (then nothing is concluded).
     pub async fn is_live(&self, http: &reqwest::Client) -> Option<bool> {
-        let v: Value = http.get(format!("{}/v1/agents/{}", self.api, self.agent_id)).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+        // The registry caches this page at the edge for 5 min per URL; a
+        // fresh query string reads the row itself.
+        let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let v: Value = http.get(format!("{}/v1/agents/{}?fresh={fresh}", self.api, self.agent_id)).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
         let a = v.get("agent").unwrap_or(&v);
         let live = a.get("live").and_then(|l| l.as_u64().map(|n| n > 0).or_else(|| l.as_bool()));
         let online = a.get("online").and_then(Value::as_bool);
         live.or(online)
     }
+}
+
+/// The client for the registry: with a User-Agent, which Cloudflare in front
+/// of api.meshkore.com requires (it answers 403, error 1010, without one).
+pub fn registry_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(USER_AGENT).build()
 }
 
 /// How often the registry's own view is checked (watchdog).
@@ -662,7 +674,10 @@ pub fn spawn_heartbeat(hub: std::sync::Arc<crate::hub::PoolHub>, shutdown: Cance
         info!("MeshKore registry heartbeat off: MESHKORE_AGENT_ID and MESHKORE_AGENT_API_KEY are not both set");
         return;
     };
-    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(20)).build() else { return };
+    // api.meshkore.com sits behind Cloudflare, which refuses a request with
+    // no User-Agent (error 1010); reqwest sends none by default. Without
+    // this every beat failed with 403 and the agent never showed live.
+    let Ok(http) = registry_client() else { return };
     info!(agent = %reg.agent_id, "MeshKore registry heartbeat on");
     tokio::spawn(async move {
         let mut failures: u32 = 0;

@@ -49,7 +49,7 @@ async fn manifest() -> Option<Manifest> {
             return Some(m.clone());
         }
     }
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().ok()?;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent(crate::agent::USER_AGENT).build().ok()?;
     let get = |url: &'static str| {
         let http = http.clone();
         async move { http.get(url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok() }
