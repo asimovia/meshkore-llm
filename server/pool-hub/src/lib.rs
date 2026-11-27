@@ -12,6 +12,7 @@ pub mod agent;
 pub mod api;
 pub mod credits;
 pub mod demo;
+pub mod download;
 pub mod front;
 pub mod history;
 pub mod hub;
