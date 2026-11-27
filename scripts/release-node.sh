@@ -31,6 +31,16 @@ NODE="$TARGET_DIR/release/hyverk-node"
 DMG="$ROOT/dist/MeshKore-LLM_${VERSION}_aarch64.dmg"
 [ -f "$DMG" ] && cp "$DMG" "$OUT/"
 ls "$OUT"/hyverk-node-"$VERSION"-*.tar.gz >/dev/null 2>&1 || { echo "no packages for $VERSION in $OUT" >&2; exit 1; }
+# install.sh (Linux) and install.ps1 (Windows) read this same manifest: a
+# release without their packages breaks every new install there (W1 2b).
+missing=""
+ls "$OUT"/hyverk-node-"$VERSION"-linux-*.tar.gz >/dev/null 2>&1 || missing="$missing linux"
+ls "$OUT"/hyverk-node-"$VERSION"-windows-x86_64-*.tar.gz >/dev/null 2>&1 || missing="$missing windows"
+if [ -n "$missing" ] && [ "${HYVERK_RELEASE_PLATFORMS_OK:-}" != macos ]; then
+  echo "REFUSING: no packages for:$missing. install.sh/install.ps1 would fail on those systems." >&2
+  echo "Build them (W1 2b) or, for a hotfix only, set HYVERK_RELEASE_PLATFORMS_OK=macos." >&2
+  exit 1
+fi
 # Source builds rebuild from this exact commit (POOL44): it must be clean
 # and on our origin, or a node could not fetch it.
 COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
