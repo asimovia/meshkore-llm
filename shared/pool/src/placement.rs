@@ -185,11 +185,29 @@ pub struct Policy {
     /// copy; one that comes back grows it once the pool is stable. Link
     /// speed does not keep a machine out.
     pub spread: bool,
+    /// With a fixed model that does not fit the lending machines, run the
+    /// strongest model that does instead of nothing (operator, 2026-11-28:
+    /// two machines always serve). The hub turns it on after a delay.
+    pub step_down: bool,
 }
 
 impl Policy {
     pub fn new(max_members: usize, fixed_model: Option<String>) -> Self {
-        Self { max_members, fixed_model, min_members: 1, spread: false }
+        Self { max_members, fixed_model, min_members: 1, spread: false, step_down: false }
+    }
+
+    pub fn with_step_down(mut self, step_down: bool) -> Self {
+        self.step_down = step_down;
+        self
+    }
+
+    /// Whether the fixed model (if any) fits the candidates once.
+    pub fn fixed_fits(&self, catalog: &Catalog, candidates: &[Candidate]) -> bool {
+        let Some(m) = self.fixed_model.as_deref().and_then(|id| catalog.get(id)) else { return true };
+        let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
+        sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+        let floor = if self.spread { sorted.len().min(self.max_members).max(self.floor()) } else { self.floor() };
+        fit_model(m, &sorted, self.max_members, floor).is_some()
     }
 
     pub fn with_min_members(mut self, min_members: usize) -> Self {
@@ -407,6 +425,16 @@ pub fn decide_clusters_with(
     let fits_once = |m: &&ModelSpec| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some();
 
     let target = match &policy.fixed_model {
+        // The fixed model is the one to run while it fits. When machines
+        // leave and it no longer does, the pool steps down the ladder to
+        // the strongest model the rest can hold, and climbs back once the
+        // fixed one fits again (operator, 2026-11-28: two machines always
+        // serve something).
+        // `step_down` is set by the hub once the fixed model has not fitted
+        // for a while, so a machine reconnecting does not trigger it.
+        Some(id) if policy.step_down => {
+            catalog.get(id).filter(fits_once).or_else(|| catalog.ranked().iter().find(fits_once))
+        }
         Some(id) => catalog.get(id),
         None if demand.pressure() => {
             // One copy more than the pool runs, on the strongest model that
@@ -1139,6 +1167,31 @@ mod tests {
         assert_eq!(d.start[0].model_id, "small");
         let d = decide_clusters(&catalog(), &[node("a", 4)], &[], true, &fixed("mid"));
         assert_eq!(d, ClusterDecision::default());
+    }
+
+    /// Operator, 2026-11-28: the big fixed model needed three machines, one
+    /// left, and two machines served nothing. The fixed model is a ceiling,
+    /// not a must: the pool steps down to what the rest can hold, then
+    /// climbs back to the fixed model when it fits again.
+    #[test]
+    fn a_fixed_model_that_no_longer_fits_steps_down_and_back() {
+        let pol = fixed("mid").with_min_members(2).with_step_down(true);
+        let two = [node("a", 12), node("b", 12)];
+        let d = decide_clusters(&catalog(), &two, &[], true, &pol);
+        assert_eq!(d.start.len(), 1, "two machines must serve something");
+        assert_ne!(d.start[0].model_id, "mid");
+        let fallback = d.start[0].clone();
+        let back = [node("a", 24), node("b", 24)];
+        let up = decide_clusters(&catalog(), &back, &[&fallback], true, &pol);
+        assert!(up.keep.is_empty());
+        assert_eq!(up.start[0].model_id, "mid");
+        // Not stable yet: the fallback keeps serving meanwhile.
+        let wait = decide_clusters(&catalog(), &back, &[&fallback], false, &pol);
+        assert_eq!(wait.keep, vec![0]);
+        // Negative control: without step_down two small machines serve nothing.
+        assert!(decide_clusters(&catalog(), &two, &[], true, &fixed("mid").with_min_members(2)).start.is_empty());
+        assert!(!pol.fixed_fits(&catalog(), &two));
+        assert!(pol.fixed_fits(&catalog(), &back));
     }
 
     /// Audit ESC-1: one replan of a pool that is already placed must not

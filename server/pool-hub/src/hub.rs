@@ -62,6 +62,10 @@ pub struct PoolConfig {
     /// How long the lending set must stay unchanged before moving to a
     /// bigger model.
     pub upgrade_after: Duration,
+    /// How long the fixed model may not fit before the pool steps down to
+    /// the strongest model the lending machines hold (operator, 2026-11-28:
+    /// two machines always serve). `None` never steps down.
+    pub fallback_after: Option<Duration>,
     /// How long a node that failed is left out of placement.
     pub failure_cooldown: Duration,
     /// How long a node whose network blocked the model source is left out.
@@ -140,6 +144,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             upgrade_after: Duration::from_secs(600),
+            fallback_after: None,
             failure_cooldown: Duration::from_secs(300),
             blocked_cooldown: Duration::from_secs(6 * 3600),
             // A copy that loads is never cut for being slow (operator,
@@ -176,6 +181,14 @@ impl PoolConfig {
         let base = Self::default();
         Self {
             upgrade_after: secs("HYVERK_POOL_UPGRADE_SECS", base.upgrade_after),
+            // Three minutes: past a hub restart and a reconnect, short
+            // enough that a machine that left for good costs little.
+            // "off" keeps the fixed model or nothing.
+            fallback_after: match std::env::var("HYVERK_POOL_FALLBACK_SECS").as_deref() {
+                Ok("off") => None,
+                Ok(v) => v.parse().ok().map(Duration::from_secs).or(Some(Duration::from_secs(180))),
+                Err(_) => Some(Duration::from_secs(180)),
+            },
             failure_cooldown: secs("HYVERK_POOL_COOLDOWN_SECS", base.failure_cooldown),
             blocked_cooldown: secs("HYVERK_POOL_BLOCKED_COOLDOWN_SECS", base.blocked_cooldown),
             stall_timeout: secs("HYVERK_POOL_STALL_SECS", base.stall_timeout),
@@ -423,6 +436,9 @@ struct Inner {
     /// churn of nodes that do not lend, or that come straight back, never
     /// holds an upgrade or a repack off for good.
     pool_changed_at: Instant,
+    /// Since when the fixed model has not fitted, per trust group
+    /// (trusted, others).
+    fixed_unfit_since: [Option<Instant>; 2],
     /// Fingerprint of that set: ids and what each lends.
     candidate_set: u64,
     benched_until: HashMap<String, Instant>,
@@ -806,6 +822,7 @@ impl PoolHub {
                 next_session: 1,
                 clusters: Vec::new(),
                 pool_changed_at: now,
+                fixed_unfit_since: [None, None],
                 candidate_set: 0,
                 benched_until: HashMap::new(),
                 relay_guests: HashMap::new(),
@@ -2221,7 +2238,17 @@ impl PoolHub {
                 .filter(|&i| inner.clusters[i].plan.members.iter().all(|m| trusted(&m.node_id)) == group)
                 .collect();
             let plans: Vec<&Plan> = idx.iter().map(|&i| &inner.clusters[i].plan).collect();
-            let d = placement::decide_clusters_with(&self.catalog, &cands, &plans, upgrade_allowed, &self.cfg.policy, demand);
+            let slot = usize::from(!group);
+            let since = &mut inner.fixed_unfit_since[slot];
+            if self.cfg.policy.fixed_fits(&self.catalog, &cands) {
+                *since = None;
+            } else if since.is_none() {
+                *since = Some(now);
+            }
+            let step_down =
+                matches!((self.cfg.fallback_after, *since), (Some(after), Some(t)) if now.duration_since(t) >= after);
+            let policy = self.cfg.policy.clone().with_step_down(step_down);
+            let d = placement::decide_clusters_with(&self.catalog, &cands, &plans, upgrade_allowed, &policy, demand);
             let d = placement::ClusterDecision { keep: d.keep.into_iter().map(|k| idx[k]).collect(), start: d.start };
             let (d, draining) = roll_out(inner, &idx, d, &cands);
             decision.keep.extend(d.keep);
@@ -4416,6 +4443,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Operator, 2026-11-28: the fixed model needed three machines, one
+    /// left, the other two served nothing. With a fallback delay the two
+    /// step down to what they can hold; without one (negative control) the
+    /// pool stays idle.
+    #[test]
+    fn two_machines_serve_a_smaller_model_when_the_fixed_one_no_longer_fits() {
+        let cfg = |fallback| PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+            fallback_after: fallback,
+            ..Default::default()
+        };
+        let hub = hub_with(cfg(Some(Duration::ZERO)));
+        let mut nodes = vec![join(&hub, "a", 12), join(&hub, "b", 12)];
+        serve_all(&hub, &mut nodes);
+        let st = hub.status();
+        assert_eq!(st.state, PoolState::Serving);
+        assert_ne!(st.model_id.as_deref(), Some("mid"));
+
+        let idle = hub_with(cfg(None));
+        let mut nodes = vec![join(&idle, "a", 12), join(&idle, "b", 12)];
+        serve_all(&idle, &mut nodes);
+        assert_eq!(idle.status().clusters, 0);
     }
 
     #[test]
