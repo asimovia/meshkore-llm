@@ -8,8 +8,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod status;
+#[cfg(not(feature = "store"))]
 mod takeover;
+#[cfg(not(feature = "store"))]
 mod update;
+
+/// Built for an official store (POOL50).
+const STORE: bool = cfg!(feature = "store");
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -200,6 +205,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                 let auto = app.autolaunch();
                 let _ = if auto.is_enabled().unwrap_or(false) { auto.disable() } else { auto.enable() };
             }
+            #[cfg(not(feature = "store"))]
             "updates" => {
                 // Installs and restarts when a newer signed build exists.
                 if let Err(e) = update::check_and_install(&app, false).await {
@@ -224,7 +230,16 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let this_machine = MenuItem::with_id(app, "this", "Starting the node", false, None::<&str>)?;
     let pool = MenuItem::with_id(app, "pool", "Pool: connecting", false, None::<&str>)?;
-    let lend = CheckMenuItem::with_id(app, "lend", "Lend this computer", false, false, None::<&str>)?;
+    let lend_label = if STORE { "Collaborate on large models" } else { "Lend this computer" };
+    let lend = CheckMenuItem::with_id(app, "lend", lend_label, false, false, None::<&str>)?;
+    // Store build: one plain line under the switch saying what it does.
+    let what = MenuItem::with_id(
+        app,
+        "what",
+        "When on, this Mac runs part of a large model with other machines and answers their requests",
+        false,
+        None::<&str>,
+    )?;
     let pause_on_battery = CheckMenuItem::with_id(app, "pause_battery", "Pause on battery", false, true, None::<&str>)?;
     let low_power_label = if cfg!(windows) { "Pause in battery saver" } else { "Pause in Low Power Mode" };
     let pause_on_low_power = CheckMenuItem::with_id(app, "pause_low_power", low_power_label, false, false, None::<&str>)?;
@@ -233,24 +248,37 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .map(|p| CheckMenuItem::with_id(app, format!("share-{p}"), format!("{p}% of memory"), false, false, None::<&str>).map(|i| (*p, i)))
         .collect::<Result<_, _>>()?;
     let share_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = shares.iter().map(|(_, i)| i as _).collect();
-    let share_menu = Submenu::with_items(app, "Memory to lend", true, &share_refs)?;
+    let share_menu = Submenu::with_items(app, if STORE { "Memory it may use" } else { "Memory to lend" }, true, &share_refs)?;
     let login_on = app.autolaunch().is_enabled().unwrap_or(false);
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, login_on, None::<&str>)?;
     let dashboard = MenuItem::with_id(app, "dashboard", "Open pool dashboard", true, None::<&str>)?;
     let log = MenuItem::with_id(app, "log", "Show node log", true, None::<&str>)?;
+    // The store build shows its version; the store updates it.
     let updates = MenuItem::with_id(
         app,
         "updates",
-        format!("Check for updates (v{})", app.package_info().version),
-        true,
+        if STORE { format!("Version {}", app.package_info().version) } else { format!("Check for updates (v{})", app.package_info().version) },
+        !STORE,
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(app, "quit", "Quit MeshKore LLM", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
-    let menu = Menu::with_items(
-        app,
-        &[&this_machine, &pool, &sep()?, &lend, &share_menu, &pause_on_battery, &pause_on_low_power, &sep()?, &dashboard, &log, &login, &updates, &sep()?, &quit],
-    )?;
+    // A sandboxed Mac App Store build cannot write a LaunchAgent: no login
+    // item there until it uses SMAppService (POOL52).
+    let mac_store = STORE && cfg!(target_os = "macos");
+    let mut entries: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&this_machine, &pool];
+    let (s1, s2, s3) = (sep()?, sep()?, sep()?);
+    entries.push(&s1);
+    entries.push(&lend);
+    if STORE {
+        entries.push(&what);
+    }
+    entries.extend([&share_menu as &dyn tauri::menu::IsMenuItem<Wry>, &pause_on_battery, &pause_on_low_power, &s2, &dashboard, &log]);
+    if !mac_store {
+        entries.push(&login);
+    }
+    entries.extend([&updates as &dyn tauri::menu::IsMenuItem<Wry>, &s3, &quit]);
+    let menu = Menu::with_items(app, &entries)?;
 
     #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
@@ -270,15 +298,19 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    let builder = tauri::Builder::default();
     // Before the single-instance lock: another copy holding it would make
-    // this one exit, and the owner opened this one.
-    let stopped = takeover::quit_other_copies();
-    if stopped > 0 {
-        eprintln!("Took over from {stopped} other running cop{}", if stopped == 1 { "y" } else { "ies" });
-    }
-    let stamp = takeover::binary_stamp();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(move |app, _, _| {
+    // this one exit, and the owner opened this one. A store build never
+    // signals other processes: a second copy finds the node's port taken
+    // and drives that node.
+    #[cfg(not(feature = "store"))]
+    let builder = {
+        let stopped = takeover::quit_other_copies();
+        if stopped > 0 {
+            eprintln!("Took over from {stopped} other running cop{}", if stopped == 1 { "y" } else { "ies" });
+        }
+        let stamp = takeover::binary_stamp();
+        builder.plugin(tauri_plugin_single_instance::init(move |app, _, _| {
             // Opened again after the app was replaced in place: restart
             // into the new build instead of carrying on with the old one.
             if takeover::binary_changed(stamp) {
@@ -289,32 +321,54 @@ fn main() {
                 });
             }
         }))
+    };
+    #[cfg(feature = "store")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|_, _, _| {}));
+    #[cfg(not(feature = "store"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Node::default())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            // The login item names the app and its path: drop the one from
-            // before the rename and point the current one at this copy.
-            let legacy = takeover::remove_legacy_login_item();
-            let auto = app.autolaunch();
-            // Zero-touch (POOL36): the first run turns "Start at login" on,
-            // once. An owner who turns it off later keeps it off.
             let first_run = app
                 .path()
                 .app_config_dir()
                 .ok()
                 .map(|d| first_login_default(&d))
                 .unwrap_or(false);
-            if legacy || first_run || auto.is_enabled().unwrap_or(false) {
-                let _ = auto.disable();
-                let _ = auto.enable();
+            #[cfg(not(feature = "store"))]
+            {
+                // The login item names the app and its path: drop the one from
+                // before the rename and point the current one at this copy.
+                let legacy = takeover::remove_legacy_login_item();
+                let auto = app.autolaunch();
+                // Zero-touch (POOL36): the first run turns "Start at login" on,
+                // once. An owner who turns it off later keeps it off.
+                if legacy || first_run || auto.is_enabled().unwrap_or(false) {
+                    let _ = auto.disable();
+                    let _ = auto.enable();
+                }
             }
             build_tray(app.handle())?;
+            #[cfg(not(feature = "store"))]
             update::spawn(app.handle().clone());
+            // Store build: the first run also pauses in Low Power Mode /
+            // battery saver; collaborating stays off until the owner turns
+            // it on (the node starts with it off when there is no config).
+            if STORE && first_run {
+                tauri::async_runtime::spawn(async {
+                    for _ in 0..20 {
+                        if post("/control/settings", json!({ "pause_on_low_power": true, "pause_on_battery": true })).await {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
+            }
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if get_status().await.is_none() {

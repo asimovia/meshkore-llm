@@ -12,6 +12,12 @@ publish = false
 name = "hyverk"
 path = "src/main.rs"
 
+[features]
+# The Microsoft Store and Mac App Store build (POOL50): no self-update, no
+# takeover of other copies, no login item until the owner asks, low-power
+# pause on. The store updates the app.
+store = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
