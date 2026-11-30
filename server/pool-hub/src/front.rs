@@ -42,6 +42,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+/// Slots of a cluster that requests of ordinary keys leave free for the
+/// priority ones (the try-it page), so a try never waits for a long batch
+/// answer to end. A one-slot cluster is never closed to batch work.
+pub const BATCH_KEEPS_FREE: u32 = 1;
+
 /// Requests waiting at once; past this a new one is told the pool is busy.
 pub const MAX_QUEUE: usize = 64;
 /// How long an accepted request waits for a slot, reforms included: as
@@ -432,6 +437,10 @@ impl Queue {
         1 + ahead
     }
 
+    pub fn is_priority(&self, key: &str) -> bool {
+        self.state.lock().unwrap().priority.contains(key)
+    }
+
     /// `key`'s waiting requests go before everyone else's.
     pub fn set_priority(&self, key: &str) {
         self.state.lock().unwrap().priority.insert(key.to_string());
@@ -570,7 +579,8 @@ pub async fn wait_turn<'q>(
     loop {
         let notified = hub.front_notify.notified();
         if queue.is_first(ticket.id) {
-            if let Some(slot) = hub.reserve_front_slot() {
+            let keep_free = if queue.is_priority(&ticket.key) { 0 } else { BATCH_KEEPS_FREE };
+            if let Some(slot) = hub.reserve_front_slot_keeping(keep_free) {
                 let running = queue.take(ticket);
                 hub.front_notify.notify_waiters();
                 return Some((slot, running));

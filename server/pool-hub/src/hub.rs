@@ -1582,13 +1582,21 @@ impl PoolHub {
     /// model, then the cluster with the most free slots. A cluster takes as
     /// many front-door requests at once as its engine has slots.
     pub fn reserve_front_slot(self: &Arc<Self>) -> Option<FrontSlot> {
+        self.reserve_front_slot_keeping(0)
+    }
+
+    /// A front-door slot that leaves `keep_free` slots of its cluster free
+    /// (never all of a one-slot cluster): batch work keeps one slot open for
+    /// the try-it page, which cannot cut a running answer (operator,
+    /// 2026-11-30: a try starts in seconds).
+    pub fn reserve_front_slot_keeping(self: &Arc<Self>, keep_free: u32) -> Option<FrontSlot> {
         let mut inner = self.inner.lock().unwrap();
         let Inner { nodes, clusters, active, front_in_flight, .. } = &mut *inner;
         let g = clusters
             .iter()
             .filter(|g| routable(g, nodes))
             .filter(|g| g.plan.members.iter().all(|m| self.is_trusted(&m.node_id)))
-            .filter(|g| free_slots(g, active) > 0)
+            .filter(|g| free_slots(g, active) > keep_free.min(g.model.parallel.max(1) - 1))
             .max_by(|a, b| {
                 a.model.rank.cmp(&b.model.rank).then(free_slots(a, active).cmp(&free_slots(b, active))).then(b.id.cmp(&a.id))
             })?;
@@ -3889,13 +3897,46 @@ mod tests {
         let hub2 = hub.clone();
         let second = async { wait_turn(&hub2, &q, &t2, deadline).await };
         let first = async { wait_turn(&hub, &q, &t1, deadline).await };
-        drop(a); // one slot frees: the first ticket must get it
+        // Both slots free; batch work leaves one of them for a try, so the
+        // first ticket gets a slot and the second waits.
+        drop(a);
+        drop(b);
         let (s1, s2) = tokio::join!(first, async {
             tokio::time::timeout(Duration::from_millis(800), second).await
         });
         assert!(s1.is_some(), "oldest request gets the freed slot");
-        assert!(s2.is_err(), "the second waits while the cluster is full");
-        drop(b);
+        assert!(s2.is_err(), "the second waits: the last slot is kept for a try");
+    }
+
+    /// Operator, 2026-11-30: a try starts in seconds even when batch work
+    /// fills the queue, because batch never takes the last slot. Negative
+    /// control: with nothing kept free, batch takes both.
+    #[tokio::test]
+    async fn batch_leaves_a_slot_for_a_try() {
+        use crate::front::{wait_turn, Queue, DEMO_HOLDER};
+        let hub = hub(Duration::ZERO);
+        let (_h, _w, _gen) = serving_pair(&hub);
+        let q = Queue::default();
+        q.set_priority(DEMO_HOLDER);
+        let soon = || Instant::now() + Duration::from_millis(300);
+        let b1 = q.join("batch").unwrap();
+        let (_s1, _r1) = wait_turn(&hub, &q, &b1, soon()).await.expect("batch runs on one slot");
+        let b2 = q.join("batch").unwrap();
+        assert!(wait_turn(&hub, &q, &b2, soon()).await.is_none(), "batch never takes the last slot");
+        drop(b2);
+        let t = q.join(DEMO_HOLDER).unwrap();
+        assert!(wait_turn(&hub, &q, &t, soon()).await.is_some(), "the try starts at once");
+        // Control: a reservation that keeps nothing free lets batch fill it.
+        let hub2 = hub_with_pair();
+        let x = hub2.reserve_front_slot_keeping(0);
+        let y = hub2.reserve_front_slot_keeping(0);
+        assert!(x.is_some() && y.is_some());
+    }
+
+    fn hub_with_pair() -> Arc<PoolHub> {
+        let h = hub(Duration::ZERO);
+        let _ = serving_pair(&h);
+        h
     }
 
     /// ESC-6: one slot counter per cluster. A member's API link and a demo
