@@ -24,6 +24,10 @@ struct Data {
     /// Unix seconds of each node's last trial in place of a slow worker.
     #[serde(default)]
     tried: BTreeMap<String, u64>,
+    /// Unix seconds each relay endpoint id was last seen on a node in the
+    /// pool (POOL54): the relay admits them as soon as a restarted hub is up.
+    #[serde(default)]
+    relay: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,6 +41,8 @@ struct Saved {
 
 pub type Links = HashMap<String, (Instant, LinkQuality)>;
 pub type Tried = HashMap<String, Instant>;
+/// Relay endpoint ids of pool nodes, and when each was last seen.
+pub type RelayIds = HashMap<String, Instant>;
 
 /// Where the history lives, from the environment.
 pub fn path_from_env() -> Option<PathBuf> {
@@ -61,7 +67,7 @@ fn instant_of(at: u64, wall: u64, now: Instant, max_age: Duration) -> Option<Ins
 }
 
 /// Load what an earlier hub measured, dropping entries older than `max_age`.
-pub fn load(path: &Path, now: Instant, max_age: Duration) -> (Links, Tried) {
+pub fn load(path: &Path, now: Instant, max_age: Duration) -> (Links, Tried, RelayIds) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return Default::default(),
@@ -86,12 +92,14 @@ pub fn load(path: &Path, now: Instant, max_age: Duration) -> (Links, Tried) {
         .collect();
     let tried: Tried =
         data.tried.into_iter().filter_map(|(id, at)| Some((id, instant_of(at, wall, now, max_age)?))).collect();
-    info!(path = %path.display(), links = links.len(), tried = tried.len(), "Link history loaded");
-    (links, tried)
+    let relay: RelayIds =
+        data.relay.into_iter().filter_map(|(id, at)| Some((id, instant_of(at, wall, now, max_age)?))).collect();
+    info!(path = %path.display(), links = links.len(), tried = tried.len(), relay = relay.len(), "Link history loaded");
+    (links, tried, relay)
 }
 
 /// The history as JSON, for [`write`] outside the hub's lock.
-pub fn encode(links: &Links, tried: &Tried, now: Instant) -> Vec<u8> {
+pub fn encode(links: &Links, tried: &Tried, relay: &RelayIds, now: Instant) -> Vec<u8> {
     let wall = unix_now();
     let at = |t: &Instant| wall.saturating_sub(now.saturating_duration_since(*t).as_secs());
     let data = Data {
@@ -102,6 +110,7 @@ pub fn encode(links: &Links, tried: &Tried, now: Instant) -> Vec<u8> {
             })
             .collect(),
         tried: tried.iter().map(|(id, t)| (id.clone(), at(t))).collect(),
+        relay: relay.iter().map(|(id, t)| (id.clone(), at(t))).collect(),
     };
     serde_json::to_vec(&data).unwrap_or_default()
 }
@@ -145,10 +154,14 @@ mod tests {
         links.insert("old".into(), (now - Duration::from_secs(7200), q(10.0)));
         let mut tried = Tried::new();
         tried.insert("mac".into(), now - Duration::from_secs(60));
-        assert!(write(&path, &encode(&links, &tried, now)));
+        let mut relay = RelayIds::new();
+        relay.insert("ab".repeat(32), now - Duration::from_secs(60));
+        relay.insert("cd".repeat(32), now - Duration::from_secs(7200));
+        assert!(write(&path, &encode(&links, &tried, &relay, now)));
 
         let later = Instant::now();
-        let (l, t) = load(&path, later, Duration::from_secs(3600));
+        let (l, t, r) = load(&path, later, Duration::from_secs(3600));
+        assert_eq!(r.keys().collect::<Vec<_>>(), vec![&"ab".repeat(32)], "relay ids age out like the rest");
         assert_eq!(l.len(), 1, "the 2 h old entry is past a 1 h memory");
         let (at, got) = &l["pc"];
         assert_eq!(got, &q(90.0));
@@ -157,8 +170,8 @@ mod tests {
         assert!(t.contains_key("mac"));
 
         std::fs::write(&path, b"{not json").unwrap();
-        let (l, t) = load(&path, later, Duration::from_secs(3600));
-        assert!(l.is_empty() && t.is_empty());
+        let (l, t, r) = load(&path, later, Duration::from_secs(3600));
+        assert!(l.is_empty() && t.is_empty() && r.is_empty());
         assert!(path.with_extension("corrupt").is_file());
     }
 }

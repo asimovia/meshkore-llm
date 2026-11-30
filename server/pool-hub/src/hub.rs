@@ -290,6 +290,12 @@ pub struct PoolHub {
 /// puts a slow worker back in. A slow-marked machine is tried again once
 /// its measurement ages out.
 const LINK_MEMORY: Duration = Duration::from_secs(12 * 3600);
+/// How long a restarted hub keeps the relay open to the nodes the last hub
+/// had, while they say hello again (POOL54).
+const RELAY_RESTART_GRACE: Duration = Duration::from_secs(600);
+/// A known relay id is saved again only when its record is this old, so a
+/// node that reconnects often does not rewrite the file each time.
+const RELAY_REFRESH: Duration = Duration::from_secs(3600);
 /// A machine tried in place of a slow worker is not tried again sooner.
 const TRIAL_COOLDOWN: Duration = LINK_MEMORY;
 /// Round trips a head must have made on a link before it counts.
@@ -319,6 +325,10 @@ const LEASE_RETRY: Duration = Duration::from_secs(120);
 /// asking this long (operator, POOL43: never mid-request, at most 30 min).
 const LEASE_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
+/// llama.cpp aborts the head (SIGABRT) when an RPC peer goes away, so a head
+/// abort is usually a worker's link, not the head (POOL54). The first one in
+/// this window reforms at once; a second is the head's own and benches it.
+const HEAD_ABORT_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 struct NodeEntry {
     hello: Hello,
@@ -444,7 +454,14 @@ struct Inner {
     benched_until: HashMap<String, Instant>,
     traffic: Traffic,
     /// Endpoint ids a connected node invited onto our relay, until when.
+    /// After a restart, also the pool's own nodes from the saved history
+    /// for [`RELAY_RESTART_GRACE`] (POOL54).
     relay_guests: HashMap<String, Instant>,
+    /// Relay endpoint ids of pool nodes and when each was last recorded,
+    /// saved with the link history.
+    relay_known: crate::linkbook::RelayIds,
+    /// When each node's head last aborted without being benched (POOL54).
+    head_aborts: HashMap<String, Instant>,
     /// API requests running on each cluster, by generation: the front
     /// door's, members' API links and the demo's, one counter for all so
     /// none of them oversubscribes the engine's slots behind the others'
@@ -799,8 +816,16 @@ impl PoolHub {
         let now = Instant::now();
         let ledger = crate::credits::Ledger::open(cfg.credits_file.clone());
         let cfg_history = cfg.history_file.clone();
-        let (links, tried) =
+        let (links, tried, relay_known) =
             cfg.links_file.as_deref().map(|p| crate::linkbook::load(p, now, LINK_MEMORY)).unwrap_or_default();
+        // A restarted host starts the relay with the hub, and the relay asks
+        // the hub who may use it. Until each node has said hello again it
+        // would refuse them, its clients back off, and a copy whose RPC link
+        // rides the relay loses it: llama.cpp aborts the head on a lost RPC
+        // peer (POOL54, five pool outages, most at a hub deploy). The pool's
+        // own nodes keep the relay through the restart.
+        let relay_guests: HashMap<String, Instant> =
+            relay_known.keys().map(|id| (id.clone(), now + RELAY_RESTART_GRACE)).collect();
         Self {
             catalog,
             cfg,
@@ -825,7 +850,9 @@ impl PoolHub {
                 fixed_unfit_since: [None, None],
                 candidate_set: 0,
                 benched_until: HashMap::new(),
-                relay_guests: HashMap::new(),
+                relay_guests,
+                relay_known,
+                head_aborts: HashMap::new(),
                 active: HashMap::new(),
                 front_in_flight: 0,
                 traffic: Traffic::default(),
@@ -920,6 +947,13 @@ impl PoolHub {
             disk_short: None,
             away_grace: Duration::ZERO,
         };
+        if let Some(id) = entry.p2p_id.clone() {
+            let stale = inner.relay_known.get(&id).is_none_or(|t| now.saturating_duration_since(*t) >= RELAY_REFRESH);
+            if stale {
+                inner.relay_known.insert(id, now);
+                inner.links_dirty = true;
+            }
+        }
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
         if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
             info!(node = %short(&node_id), old_session = old.session, "Node reconnected; old session replaced");
@@ -1051,6 +1085,13 @@ impl PoolHub {
                             })
                         })
                 });
+                // A head that aborted on a lost RPC peer: the first time in
+                // the window it forms again at once instead of sitting out
+                // the cooldown (POOL54: each outage cost five minutes more).
+                let peer_abort = !mate_missing
+                    && inner.clusters.iter().find(|g| g.id == generation).is_some_and(|g| node_id == g.plan.head())
+                    && matches!(&state, EngineState::Failed { detail } if detail.contains("SIGABRT"))
+                    && inner.head_aborts.get(node_id).is_none_or(|t| now.saturating_duration_since(*t) >= HEAD_ABORT_WINDOW);
                 let Some(g) = inner.clusters.iter_mut().find(|g| g.id == generation) else { return };
                 if !g.plan.contains(node_id) {
                     return;
@@ -1101,11 +1142,18 @@ impl PoolHub {
                         release(&mut inner, g);
                     }
                 }
-                if failed && !(mate_missing && !blocked) {
+                if peer_abort {
+                    inner.head_aborts.insert(node_id.to_string(), now);
+                }
+                if failed && !((mate_missing || peer_abort) && !blocked) {
                     let pause = if blocked { self.cfg.blocked_cooldown } else { self.cfg.failure_cooldown };
                     inner.benched_until.insert(node_id.to_string(), now + pause);
                 } else if failed {
-                    info!(node = %short(node_id), generation, "Head failed while a member was away; not benched");
+                    if peer_abort {
+                        info!(node = %short(node_id), generation, "Head aborted, likely a lost RPC peer; reforming, not benched");
+                    } else {
+                        info!(node = %short(node_id), generation, "Head failed while a member was away; not benched");
+                    }
                     // Its copy is gone all the same: free it so the head
                     // forms again with whoever is there.
                     if let Some(i) = inner.clusters.iter().position(|g| g.id == generation) {
@@ -1236,7 +1284,7 @@ impl PoolHub {
                 return;
             }
             inner.links_dirty = false;
-            crate::linkbook::encode(&inner.links, &inner.tried, Instant::now())
+            crate::linkbook::encode(&inner.links, &inner.tried, &inner.relay_known, Instant::now())
         };
         if !crate::linkbook::write(path, &json) {
             self.inner.lock().unwrap().links_dirty = true;
@@ -3219,6 +3267,37 @@ mod tests {
         assert!(!hub.relay_allowed(&id));
     }
 
+    /// POOL54: a restarted hub keeps the relay open to the nodes the last
+    /// one had, before they say hello again, so a copy whose RPC link rides
+    /// the relay survives a deploy. Negative controls: a hub without the
+    /// history refuses them (what took the pool down), a stranger stays out,
+    /// and a reconnect does not rewrite the file.
+    #[test]
+    fn the_relay_stays_open_to_known_nodes_through_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("links.json");
+        let id = "ab".repeat(32);
+        let first = hub_with(PoolConfig { links_file: Some(file.clone()), ..PoolConfig::default() });
+        let key = NodeKey::generate();
+        let (tx, _rx) = unbounded_channel();
+        let mut h = hello(&key, "nonce-1", "x", 23);
+        h.peer = Some(format!("{{\"id\":\"{id}\",\"addrs\":[]}}"));
+        first.admit("nonce-1", h, None, tx).unwrap();
+        first.flush_links();
+        assert!(file.is_file(), "the relay id is saved");
+        let (tx, _rx2) = unbounded_channel();
+        let mut h = hello(&key, "nonce-2", "x", 23);
+        h.peer = Some(format!("{{\"id\":\"{id}\",\"addrs\":[]}}"));
+        first.admit("nonce-2", h, None, tx).unwrap();
+        assert!(!first.inner.lock().unwrap().links_dirty, "a reconnect saves nothing new");
+
+        let restarted = hub_with(PoolConfig { links_file: Some(file.clone()), ..PoolConfig::default() });
+        assert!(restarted.relay_allowed(&id), "known node admitted before its hello");
+        assert!(!restarted.relay_allowed(&"cd".repeat(32)));
+        let blind = hub_with(PoolConfig::default());
+        assert!(!blind.relay_allowed(&id), "without the history the relay refuses it");
+    }
+
     /// POOL27: a node whose network refused the model source is left out for
     /// hours, not five minutes. Negative control: any other failure with the
     /// same short cooldown lets it straight back in.
@@ -4450,12 +4529,38 @@ mod tests {
                     inner.nodes.get_mut(&worker.id()).unwrap().away_since = Some(Instant::now());
                 }
             }
-            hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "SIGABRT".into() } });
+            hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "engine crashed".into() } });
             let benched = hub.inner.lock().unwrap().benched_until.contains_key(&head.id());
             benched
         };
         assert!(!run(true), "worker away: the head is not benched");
         assert!(run(false), "negative control: all members present, the head is benched");
+    }
+
+    /// POOL54: llama.cpp aborts the head when an RPC peer's link drops, with
+    /// every member still connected to the hub. The first abort reforms the
+    /// copy at once; a second within the window is the head's own fault and
+    /// benches it, so a head that keeps aborting does not reload forever.
+    #[test]
+    fn a_first_head_abort_reforms_at_once_and_a_second_benches() {
+        let hub = hub_with(pair_cfg());
+        let (head, _worker, gen) = serving_pair(&hub);
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            let long_ago = Instant::now() - Duration::from_secs(600);
+            for n in inner.nodes.values_mut() {
+                n.joined = long_ago;
+            }
+        }
+        let abort = EngineState::Failed { detail: "head exited: signal: 6 (SIGABRT)".into() };
+        hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: abort.clone() });
+        assert!(!hub.inner.lock().unwrap().benched_until.contains_key(&head.id()), "first abort: not benched");
+        let next = hub.status().generation.expect("a new copy forms at once");
+        assert_ne!(next, gen);
+        let head2 = hub.inner.lock().unwrap().clusters[0].plan.head().to_string();
+        hub.on_message(&head2, ToCoordinator::Engine { generation: next, state: abort });
+        let benched = hub.inner.lock().unwrap().benched_until.contains_key(&head2);
+        assert_eq!(benched, head2 == head.id(), "a second abort of the same head benches it");
     }
 
     #[test]
@@ -5414,7 +5519,7 @@ mod tests {
         let q = placement::LinkQuality { path: "direct".into(), rtt_ms: 8, ms_per_wait: 90.0 };
         let saved: crate::linkbook::Links =
             [(kx.node_id(), (now, q.clone())), (ky.node_id(), (now, q))].into_iter().collect();
-        assert!(crate::linkbook::write(&file, &crate::linkbook::encode(&saved, &Default::default(), now)));
+        assert!(crate::linkbook::write(&file, &crate::linkbook::encode(&saved, &Default::default(), &Default::default(), now)));
 
         for with_history in [true, false] {
             let cfg = PoolConfig { links_file: with_history.then(|| file.clone()), ..pair_cfg() };
