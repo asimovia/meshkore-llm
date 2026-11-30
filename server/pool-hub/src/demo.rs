@@ -11,13 +11,17 @@
 //! events: `delta` with text, then `done` with the summary, or `error`),
 //! with the model's reasoning switched off so the first words show in
 //! seconds. There is no time limit: a slow copy answers slowly, it is not
-//! cut (operator, 2026-11-26). Limits that protect the pool stay: one
-//! request at a time across the hub, a few per address per hour, short
-//! prompts and answers. Nothing is stored or logged: not the prompt, not
+//! cut (operator, 2026-11-26). It is never refused for being busy
+//! (operator, 2026-11-30): it waits in the front door's queue as the
+//! `demo` holder, one running at a time, and the page shows its place in
+//! line (`queued` events) until a slot frees. Only a full queue or a wait
+//! past [`MAX_QUEUE_WAIT`] ends it, with a time to retry. Limits that
+//! protect the pool stay: a few per address per hour, short prompts and
+//! answers. Nothing is stored or logged: not the prompt, not
 //! the answer.
 
 use crate::api::ClientIp;
-use crate::hub::{DemoCluster, LinkError};
+use crate::hub::DemoCluster;
 use crate::relay::ACCEPT_TIMEOUT;
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket};
@@ -38,14 +42,16 @@ use std::sync::{LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Semaphore;
 
 pub const MAX_PROMPT_CHARS: usize = 2000;
 pub const MAX_ANSWER_TOKENS: u32 = 400;
 const PER_IP_PER_HOUR: usize = 6;
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
-static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
+/// Longest a demo request waits for a slot before it is told to retry.
+pub const MAX_QUEUE_WAIT: Duration = Duration::from_secs(120);
+/// Seconds a refused demo request is told to wait.
+const RETRY_AFTER_SECS: u64 = 30;
 static RECENT: LazyLock<Mutex<HashMap<IpAddr, Vec<Instant>>>> = LazyLock::new(Default::default);
 
 #[derive(Deserialize)]
@@ -89,32 +95,19 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
     if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
         return error(StatusCode::BAD_REQUEST, "prompt must be 1 to 2000 characters");
     }
-    let Ok(_slot) = ONE_AT_A_TIME.try_acquire() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "another demo request is running; try again in a moment");
-    };
     if !admit(ip, Instant::now()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "demo limit reached for your address; try again later");
     }
-
-    let (stream, _head, mut guard, cluster) = match s.hub.open_demo_link() {
-        Ok(v) => v,
-        Err(LinkError::NotServing) => {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "the pool is not serving a model right now")
-        }
-        Err(LinkError::Busy) => {
-            return error(StatusCode::TOO_MANY_REQUESTS, "every engine slot is busy; try again in a moment")
-        }
-        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e.as_str()),
+    if !s.hub.demo_serving() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "the pool is not serving a model right now");
+    }
+    let queue: &'static crate::front::Queue = &crate::front::QUEUE;
+    let Ok(ticket) = queue.join(crate::front::DEMO_HOLDER) else {
+        let mut r = error(StatusCode::TOO_MANY_REQUESTS, "the pool is very busy; try again in a minute");
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(RETRY_AFTER_SECS));
+        return r;
     };
-    let accepted = guard.take_accepted();
-    let socket = match tokio::time::timeout(ACCEPT_TIMEOUT, accepted).await {
-        Ok(Ok(ws)) => ws,
-        _ => {
-            s.relay.forget(&stream);
-            return error(StatusCode::GATEWAY_TIMEOUT, "the head did not accept the link");
-        }
-    };
-
+    let prompt = prompt.to_string();
     let body = serde_json::json!({
         "messages": [{ "role": "user", "content": prompt }],
         "max_tokens": MAX_ANSWER_TOKENS,
@@ -125,9 +118,62 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
         "chat_template_kwargs": { "enable_thinking": false },
     });
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let hub = s.hub.clone();
+    let relay = s.relay.clone();
     tokio::spawn(async move {
+        let deadline = Instant::now() + MAX_QUEUE_WAIT;
+        // Wait for a slot, telling the page its place whenever it moves.
+        let mut told = 0;
+        let turn = loop {
+            let place = queue.position(ticket.id);
+            if place != told {
+                told = place;
+                if tx.send(event("queued", serde_json::json!({ "position": place }))).await.is_err() {
+                    return;
+                }
+            }
+            let step = (Instant::now() + Duration::from_secs(2)).min(deadline);
+            if let Some(t) = crate::front::wait_turn(&hub, queue, &ticket, step).await {
+                break Some(t);
+            }
+            if Instant::now() >= deadline || tx.is_closed() {
+                break None;
+            }
+        };
+        drop(ticket);
+        let Some((slot, _running)) = turn else {
+            let _ = tx
+                .send(event(
+                    "error",
+                    serde_json::json!({ "error": "the pool is busy; try again in a minute", "retry_after": RETRY_AFTER_SECS }),
+                ))
+                .await;
+            return;
+        };
+        let fail = |msg: &str| event("error", serde_json::json!({ "error": msg, "retry_after": RETRY_AFTER_SECS }));
+        let Some(cluster) = hub.demo_cluster(slot.generation) else {
+            let _ = tx.send(fail("the pool is not serving a model right now")).await;
+            return;
+        };
+        let (stream, _head, mut guard) = match hub.open_front_link(slot.generation) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.send(fail(e.as_str())).await;
+                return;
+            }
+        };
+        let accepted = guard.take_accepted();
+        let socket = match tokio::time::timeout(ACCEPT_TIMEOUT, accepted).await {
+            Ok(Ok(ws)) => ws,
+            _ => {
+                relay.forget(&stream);
+                let _ = tx.send(fail("the head did not accept the link")).await;
+                return;
+            }
+        };
+        let _ = tx.send(event("started", serde_json::json!({}))).await;
         // The slot and the link stay held until the answer is done.
-        let _slot = _slot;
+        let _slot = slot;
         let _guard = guard;
         let started = Instant::now();
         let mut fold = Fold::default();

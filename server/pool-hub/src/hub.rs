@@ -1634,6 +1634,46 @@ impl PoolHub {
         Ok((stream, head, guard))
     }
 
+    /// What the try-it page shows about the cluster that served it: summed,
+    /// never per machine.
+    fn describe_cluster(&self, g: &Generation, nodes: &HashMap<String, NodeEntry>) -> DemoCluster {
+        let members: Vec<&NodeEntry> = g.plan.members.iter().filter_map(|m| nodes.get(&m.node_id)).collect();
+        let mut accelerators: Vec<&'static str> = members
+            .iter()
+            .map(|n| accelerator_label(&n.hello.host.accelerator))
+            .collect();
+        accelerators.sort_unstable();
+        accelerators.dedup();
+        DemoCluster {
+            generation: g.id,
+            head: short(g.plan.head()).to_string(),
+            model_id: g.model.id.clone(),
+            model_name: g.model.name.clone(),
+            params_total_b: g.model.params_total_b,
+            params_active_b: g.model.params_active_b,
+            context: g.model.context,
+            machines: g.plan.members.len(),
+            weights_bytes: g.model.weights_bytes(),
+            footprint_bytes: g.model.footprint_bytes(),
+            lent_bytes: { let ram = self.ram_counts_in(nodes); members.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
+            ram_bytes: members.iter().map(|n| n.hello.host.total_ram_bytes).sum(),
+            accelerators,
+        }
+    }
+
+    /// [`Self::describe_cluster`] for a cluster serving now.
+    pub fn demo_cluster(&self, generation: u64) -> Option<DemoCluster> {
+        let inner = self.inner.lock().unwrap();
+        let g = inner.clusters.iter().find(|g| g.id == generation)?;
+        Some(self.describe_cluster(g, &inner.nodes))
+    }
+
+    /// Whether any cluster of trusted machines is serving now.
+    pub fn demo_serving(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.clusters.iter().any(|g| routable(g, &inner.nodes) && self.all_trusted(g))
+    }
+
     pub fn open_demo_link(self: &Arc<Self>) -> Result<(String, String, LinkGuard, DemoCluster), LinkError> {
         let mut inner = self.inner.lock().unwrap();
         let Inner { nodes, clusters, traffic, active, .. } = &mut *inner;
@@ -1650,28 +1690,7 @@ impl PoolHub {
             })
             .ok_or(if serving { LinkError::Busy } else { LinkError::NotServing })?;
         let head = g.plan.head().to_string();
-        let members: Vec<&NodeEntry> = g.plan.members.iter().filter_map(|m| nodes.get(&m.node_id)).collect();
-        let mut accelerators: Vec<&'static str> = members
-            .iter()
-            .map(|n| accelerator_label(&n.hello.host.accelerator))
-            .collect();
-        accelerators.sort_unstable();
-        accelerators.dedup();
-        let cluster = DemoCluster {
-            generation: g.id,
-            head: short(&head).to_string(),
-            model_id: g.model.id.clone(),
-            model_name: g.model.name.clone(),
-            params_total_b: g.model.params_total_b,
-            params_active_b: g.model.params_active_b,
-            context: g.model.context,
-            machines: g.plan.members.len(),
-            weights_bytes: g.model.weights_bytes(),
-            footprint_bytes: g.model.footprint_bytes(),
-            lent_bytes: { let ram = self.ram_counts_in(nodes); members.iter().map(|n| Self::counted_bytes(n, ram)).sum() },
-            ram_bytes: members.iter().map(|n| n.hello.host.total_ram_bytes).sum(),
-            accelerators,
-        };
+        let cluster = self.describe_cluster(g, nodes);
         let stream = identity::random_nonce();
         let offer = ToNode::Link(LinkOffer {
             stream: stream.clone(),

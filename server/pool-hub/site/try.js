@@ -1,4 +1,5 @@
-// Try-it page: one POST to /pool/v1/try; the answer streams in as the model
+// Try-it page: one POST to /pool/v1/try. While every slot is busy the hub
+// queues it and says its place ("queued"); then the answer streams in as the model
 // writes it, then a summary of the cluster that served it. Text only: everything is set with textContent.
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -30,13 +31,14 @@
       // streams as server-sent events: "delta" pieces, then "done".
       if (!r.ok || !(r.headers.get("content-type") || "").includes("text/event-stream")) {
         const v = await r.json().catch(() => ({}));
-        throw new Error(v.error || `HTTP ${r.status}`);
+        const wait = r.headers.get("retry-after");
+        throw new Error((v.error || `HTTP ${r.status}`) + (wait ? ` (retry in ${wait} s)` : ""));
       }
       const answer = $("answer");
       answer.textContent = "";
       $("summary").replaceChildren();
       $("results").classList.remove("hidden");
-      send.textContent = "Writing…";
+      send.textContent = "Waiting for a free slot…";
       const reader = r.body.getReader();
       const dec = new TextDecoder();
       let buf = "", summary = null;
@@ -51,9 +53,11 @@
           const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
           if (!data) continue;
           const v = JSON.parse(data);
-          if (ev === "delta") answer.textContent += v.text;
+          if (ev === "queued") send.textContent = v.position > 1 ? `Queued — position ${v.position}` : "Waiting for a free slot…";
+          else if (ev === "started") send.textContent = "Thinking…";
+          else if (ev === "delta") { send.textContent = "Writing…"; answer.textContent += v.text; }
           else if (ev === "done") summary = v.summary;
-          else if (ev === "error") throw new Error(v.error);
+          else if (ev === "error") throw new Error(v.error + (v.retry_after ? ` (retry in ${v.retry_after} s)` : ""));
         }
       }
       if (!summary) throw new Error("the answer stopped before the end");

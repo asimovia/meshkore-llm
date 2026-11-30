@@ -408,6 +408,13 @@ impl Queue {
         self.state.lock().unwrap().len
     }
 
+    /// 1-based place of ticket `id` in the line: the requests that joined
+    /// before it and still wait, plus one.
+    pub fn position(&self, id: u64) -> usize {
+        let st = self.state.lock().unwrap();
+        1 + st.waiting.values().flat_map(|q| q.iter()).filter(|t| **t < id).count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1205,6 +1212,21 @@ mod tests {
     }
 
     /// POOL39: the demo key runs one request at a time while others pass.
+    /// The try-it page shows this place while every slot is busy
+    /// (operator, 2026-11-30: queue, never refuse for being busy).
+    #[test]
+    fn a_waiting_request_knows_its_place() {
+        let q = Queue::default();
+        let a = q.join("bulk").unwrap();
+        let b = q.join("bulk").unwrap();
+        let d = q.join(DEMO_HOLDER).unwrap();
+        assert_eq!((q.position(a.id), q.position(b.id), q.position(d.id)), (1, 2, 3));
+        drop(a);
+        assert_eq!(q.position(d.id), 2);
+        drop(b);
+        assert_eq!(q.position(d.id), 1);
+    }
+
     #[test]
     fn the_demo_runs_one_at_a_time() {
         let q = Queue::with_caps(8, 4);
