@@ -14,6 +14,7 @@ on:
       - "client/tray/**"
       - "shared/**"
       - "scripts/package-*"
+      - "packaging/**"
       - ".github/workflows/desktop.yml"
 
 permissions:
@@ -89,9 +90,21 @@ jobs:
         run: |
           $tail = (Get-Content package.log -Tail 60) -join '%0A'
           Write-Host "::error title=package-windows log::$tail"
+      # Microsoft Store package of the store build (POOL51), test identity
+      # unless the Partner Center identity is set as repository variables.
+      - name: MSIX
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_NAME: ${{ vars.MSIX_PUBLISHER_NAME }}
+        run: |
+          & scripts/package-msix.ps1 *>&1 | Tee-Object -FilePath msix.log
+          if (-not $?) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: hyverk-windows
           path: |
             dist/*.exe
             dist/*.msi
+            dist/*.msix

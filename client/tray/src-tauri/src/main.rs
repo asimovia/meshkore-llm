@@ -263,9 +263,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
     let quit = MenuItem::with_id(app, "quit", "Quit MeshKore LLM", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
-    // A sandboxed Mac App Store build cannot write a LaunchAgent: no login
-    // item there until it uses SMAppService (POOL52).
-    let mac_store = STORE && cfg!(target_os = "macos");
+    // Store builds set no login item themselves: the sandboxed Mac build
+    // cannot write a LaunchAgent (SMAppService later, POOL52), and an MSIX
+    // declares a startup task the owner turns on in Windows Settings
+    // (POOL51).
     let mut entries: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&this_machine, &pool];
     let (s1, s2, s3) = (sep()?, sep()?, sep()?);
     entries.push(&s1);
@@ -274,7 +275,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         entries.push(&what);
     }
     entries.extend([&share_menu as &dyn tauri::menu::IsMenuItem<Wry>, &pause_on_battery, &pause_on_low_power, &s2, &dashboard, &log]);
-    if !mac_store {
+    if !STORE {
         entries.push(&login);
     }
     entries.extend([&updates as &dyn tauri::menu::IsMenuItem<Wry>, &s3, &quit]);
