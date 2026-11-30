@@ -329,9 +329,18 @@ const LEASE_RETRY: Duration = Duration::from_secs(120);
 const LEASE_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
 /// llama.cpp aborts the head (SIGABRT) when an RPC peer goes away, so a head
-/// abort is usually a worker's link, not the head (POOL54). The first one in
-/// this window reforms at once; a second is the head's own and benches it.
-const HEAD_ABORT_WINDOW: Duration = Duration::from_secs(30 * 60);
+/// abort is usually a worker's link, not the head (POOL54): it reforms at
+/// once and the likely culprit takes a strike (POOL56).
+///
+/// Strikes (POOL56): a node that broke a copy takes one. Two inside
+/// [`STRIKE_WINDOW`] leave it out of placement while the copy fits without
+/// it, for [`STRIKE_OUT_BASE`] doubling per further strike up to
+/// [`STRIKE_OUT_MAX`]; then it comes back on probation. A pool of dozens
+/// never needs a node that keeps breaking copies, and a pool that cannot
+/// fit the model without it keeps it: something serving beats nothing.
+const STRIKE_WINDOW: Duration = Duration::from_secs(2 * 3600);
+const STRIKE_OUT_BASE: Duration = Duration::from_secs(30 * 60);
+const STRIKE_OUT_MAX: Duration = Duration::from_secs(6 * 3600);
 
 struct NodeEntry {
     hello: Hello,
@@ -463,8 +472,8 @@ struct Inner {
     /// Relay endpoint ids of pool nodes and when each was last recorded,
     /// saved with the link history.
     relay_known: crate::linkbook::RelayIds,
-    /// When each node's head last aborted without being benched (POOL54).
-    head_aborts: HashMap<String, Instant>,
+    /// When each node last broke a copy, inside [`STRIKE_WINDOW`] (POOL56).
+    strikes: HashMap<String, Vec<Instant>>,
     /// A hub that starts with no relay history (the first one that keeps it,
     /// or a lost volume) cannot tell the pool's nodes apart yet: the relay
     /// admits any endpoint until then, so that start does not cut live links.
@@ -861,7 +870,7 @@ impl PoolHub {
                 relay_guests,
                 relay_open_until: (cfg_links_present && relay_known.is_empty()).then(|| now + RELAY_OPEN_START),
                 relay_known,
-                head_aborts: HashMap::new(),
+                strikes: HashMap::new(),
                 active: HashMap::new(),
                 front_in_flight: 0,
                 traffic: Traffic::default(),
@@ -1052,6 +1061,8 @@ impl PoolHub {
                             warn!(node = %short(node_id), volume = %d.volume, needs_gib = gib(d.needs_free_bytes), "Node's disk cannot hold its model");
                         }
                         n.disk_short = d;
+                        // Placement leaves a disk-short node out (POOL56).
+                        self.reconcile(&mut inner, now);
                     }
                 }
             }
@@ -1099,8 +1110,23 @@ impl PoolHub {
                 // the cooldown (POOL54: each outage cost five minutes more).
                 let peer_abort = !mate_missing
                     && inner.clusters.iter().find(|g| g.id == generation).is_some_and(|g| node_id == g.plan.head())
-                    && matches!(&state, EngineState::Failed { detail } if detail.contains("SIGABRT"))
-                    && inner.head_aborts.get(node_id).is_none_or(|t| now.saturating_duration_since(*t) >= HEAD_ABORT_WINDOW);
+                    && matches!(&state, EngineState::Failed { detail } if detail.contains("SIGABRT"));
+                // Who broke it (POOL56): the member that was away, or the
+                // worker most likely to have dropped its link; the head
+                // itself when no worker stands out.
+                let culprits: Vec<String> = match inner.clusters.iter().find(|g| g.id == generation) {
+                    Some(g) if mate_missing && matches!(state, EngineState::Failed { .. }) => g
+                        .plan
+                        .members
+                        .iter()
+                        .filter(|m| m.node_id != node_id)
+                        .filter(|m| inner.nodes.get(&m.node_id).is_none_or(|n| n.away_since.is_some()))
+                        .map(|m| m.node_id.clone())
+                        .collect(),
+                    Some(g) if peer_abort => vec![likely_dropout(&inner.nodes, g).unwrap_or_else(|| node_id.to_string())],
+                    Some(g) if node_id != g.plan.head() && matches!(state, EngineState::Failed { .. }) => vec![node_id.to_string()],
+                    _ => Vec::new(),
+                };
                 let Some(g) = inner.clusters.iter_mut().find(|g| g.id == generation) else { return };
                 if !g.plan.contains(node_id) {
                     return;
@@ -1151,8 +1177,8 @@ impl PoolHub {
                         release(&mut inner, g);
                     }
                 }
-                if peer_abort {
-                    inner.head_aborts.insert(node_id.to_string(), now);
+                for id in &culprits {
+                    strike(&mut inner, id, now, "broke a copy");
                 }
                 if failed && !((mate_missing || peer_abort) && !blocked) {
                     let pause = if blocked { self.cfg.blocked_cooldown } else { self.cfg.failure_cooldown };
@@ -1457,6 +1483,7 @@ impl PoolHub {
             .collect();
         for id in stalled {
             warn!(node = %short(&id), "Generation stalled on this node; benching it");
+            strike(&mut inner, &id, now, "stalled a copy");
             inner.benched_until.insert(id, now + self.cfg.failure_cooldown);
         }
         self.reconcile(&mut inner, now);
@@ -2304,6 +2331,26 @@ impl PoolHub {
                     .map(|(_, q)| q.clone()),
             })
             .collect();
+        // Left out while the fixed model fits without them (POOL56):
+        // - a node whose disk cannot hold its share: its weights are pushed
+        //   over the link on every start (20-75 min over Wi-Fi), and that
+        //   link is the one that drops and aborts the head (2026-11-30);
+        // - a node that keeps breaking copies (see [`STRIKE_WINDOW`]).
+        let short: Vec<String> = eligible
+            .iter()
+            .filter(|n| n.disk_short.is_some() || struck_out(&inner.strikes, &n.hello.node_id, now))
+            .map(|n| n.hello.node_id.clone())
+            .collect();
+        let candidates = if short.is_empty() || self.cfg.policy.fixed_model.is_none() {
+            candidates
+        } else {
+            let without: Vec<Candidate> = candidates.iter().filter(|c| !short.contains(&c.node_id)).cloned().collect();
+            if self.cfg.policy.fixed_fits(&self.catalog, &without) {
+                without
+            } else {
+                candidates
+            }
+        };
 
         let set = candidate_fingerprint(&candidates);
         if set != inner.candidate_set {
@@ -2968,6 +3015,53 @@ pub fn unix_now() -> u64 {
 
 /// A pause reason fit for the public dashboard: only the known ones, and
 /// only while the node is not lending.
+/// One more strike for `id` (POOL56); strikes older than the window go.
+fn strike(inner: &mut Inner, id: &str, now: Instant, why: &str) {
+    let s = inner.strikes.entry(id.to_string()).or_default();
+    s.retain(|t| now.saturating_duration_since(*t) < STRIKE_WINDOW);
+    s.push(now);
+    let out = struck_out(&inner.strikes, id, now);
+    warn!(node = %short(id), strikes = inner.strikes[id].len(), left_out = out, why, "Node struck");
+}
+
+/// Whether `id` broke copies often enough to stay out for now (POOL56).
+fn struck_out(strikes: &HashMap<String, Vec<Instant>>, id: &str, now: Instant) -> bool {
+    let Some(s) = strikes.get(id) else { return false };
+    let recent: Vec<&Instant> = s.iter().filter(|t| now.saturating_duration_since(**t) < STRIKE_WINDOW).collect();
+    if recent.len() < 2 {
+        return false;
+    }
+    let last = **recent.iter().max().unwrap();
+    let doublings = (recent.len() - 2).min(8) as u32;
+    let out = STRIKE_OUT_BASE.saturating_mul(1 << doublings).min(STRIKE_OUT_MAX);
+    now.saturating_duration_since(last) < out
+}
+
+/// The worker of `g` whose link most likely dropped when its head aborted
+/// (POOL56): one fed its share over the link because its disk is short,
+/// else the one whose link waited longest per round trip in the head's
+/// last report, else the only worker. None when nothing tells them apart.
+fn likely_dropout(nodes: &HashMap<String, NodeEntry>, g: &Generation) -> Option<String> {
+    let workers: Vec<&str> = g.plan.members.iter().skip(1).map(|m| m.node_id.as_str()).collect();
+    if let [only] = workers.as_slice() {
+        return Some(only.to_string());
+    }
+    if let Some(w) = workers.iter().find(|w| nodes.get(**w).is_some_and(|n| n.disk_short.is_some())) {
+        return Some(w.to_string());
+    }
+    let links = &g.stats.as_ref()?.links;
+    let per_wait = |w: &str| {
+        links.iter().find(|l| l.node_id == w && l.waits > 0).map(|l| l.wait_ms as f64 / l.waits as f64)
+    };
+    let mut scored: Vec<(f64, &str)> = workers.iter().filter_map(|w| per_wait(w).map(|p| (p, *w))).collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    match scored.as_slice() {
+        // Only a clear outlier: half as slow again as the next one.
+        [(worst, w), (next, _), ..] if *worst >= next * 1.5 => Some(w.to_string()),
+        _ => None,
+    }
+}
+
 fn pause_reason(lending: bool, reported: Option<&str>) -> Option<&'static str> {
     match reported {
         _ if lending => None,
@@ -4558,25 +4652,60 @@ mod tests {
     /// copy at once; a second within the window is the head's own fault and
     /// benches it, so a head that keeps aborting does not reload forever.
     #[test]
-    fn a_first_head_abort_reforms_at_once_and_a_second_benches() {
-        let hub = hub_with(pair_cfg());
-        let (head, _worker, gen) = serving_pair(&hub);
-        {
-            let mut inner = hub.inner.lock().unwrap();
-            let long_ago = Instant::now() - Duration::from_secs(600);
-            for n in inner.nodes.values_mut() {
-                n.joined = long_ago;
+    fn head_aborts_strike_the_worker_and_a_repeat_offender_is_left_out() {
+        // The worker that broke two copies stays out while a third machine
+        // can take its place, and stays in when none can (negative control).
+        for (b_budget, left_out) in [(22, true), (10, false)] {
+            let hub = hub_with(PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+                ..Default::default()
+            });
+            let mut nodes = vec![join(&hub, "a", 22), join(&hub, "c", 21)];
+            serve_all(&hub, &mut nodes);
+            {
+                let mut inner = hub.inner.lock().unwrap();
+                let long_ago = Instant::now() - Duration::from_secs(600);
+                for n in inner.nodes.values_mut() {
+                    n.joined = long_ago;
+                }
             }
+            let abort = EngineState::Failed { detail: "head exited: signal: 6 (SIGABRT)".into() };
+            let mut worker = String::new();
+            for round in 0..2 {
+                let (gen, head, w) = {
+                    let inner = hub.inner.lock().unwrap();
+                    let g = &inner.clusters[0];
+                    (g.id, g.plan.head().to_string(), g.plan.members[1].node_id.clone())
+                };
+                assert!(round == 0 || w == worker, "the same pair forms again");
+                worker = w;
+                hub.on_message(&head, ToCoordinator::Engine { generation: gen, state: abort.clone() });
+                assert!(!hub.inner.lock().unwrap().benched_until.contains_key(&head), "a peer abort never benches the head");
+                serve_all(&hub, &mut nodes);
+                assert_eq!(hub.status().state, PoolState::Serving, "a copy forms again at once");
+            }
+            assert!(struck_out(&hub.inner.lock().unwrap().strikes, &worker, Instant::now()));
+            nodes.push(join(&hub, "b", b_budget));
+            serve_all(&hub, &mut nodes);
+            let in_copy = hub.stats().nodes.iter().any(|n| n.id == short(&worker) && n.cluster.is_some());
+            assert_eq!(!in_copy, left_out, "b lends {b_budget}");
+            assert_eq!(hub.status().state, PoolState::Serving);
         }
-        let abort = EngineState::Failed { detail: "head exited: signal: 6 (SIGABRT)".into() };
-        hub.on_message(&head.id(), ToCoordinator::Engine { generation: gen, state: abort.clone() });
-        assert!(!hub.inner.lock().unwrap().benched_until.contains_key(&head.id()), "first abort: not benched");
-        let next = hub.status().generation.expect("a new copy forms at once");
-        assert_ne!(next, gen);
-        let head2 = hub.inner.lock().unwrap().clusters[0].plan.head().to_string();
-        hub.on_message(&head2, ToCoordinator::Engine { generation: next, state: abort });
-        let benched = hub.inner.lock().unwrap().benched_until.contains_key(&head2);
-        assert_eq!(benched, head2 == head.id(), "a second abort of the same head benches it");
+    }
+
+    /// Strikes leave a node out for a while that doubles, and age out.
+    #[test]
+    fn strikes_back_off_and_age_out() {
+        let t0 = Instant::now();
+        let mut m: HashMap<String, Vec<Instant>> = HashMap::new();
+        m.insert("n".into(), vec![t0]);
+        assert!(!struck_out(&m, "n", t0), "one strike is not enough");
+        m.get_mut("n").unwrap().push(t0);
+        assert!(struck_out(&m, "n", t0 + STRIKE_OUT_BASE - Duration::from_secs(1)));
+        assert!(!struck_out(&m, "n", t0 + STRIKE_OUT_BASE), "back on probation");
+        m.get_mut("n").unwrap().push(t0);
+        assert!(struck_out(&m, "n", t0 + STRIKE_OUT_BASE), "a third strike doubles the time out");
+        assert!(!struck_out(&m, "n", t0 + STRIKE_WINDOW), "old strikes age out");
     }
 
     #[test]
@@ -5382,6 +5511,32 @@ mod tests {
         assert_eq!(hub.stats().nodes.iter().find_map(|n| n.disk_short.clone()), Some(d));
         hub.on_message(&head.id(), ToCoordinator::DiskShort { short: None });
         assert!(hub.stats().nodes.iter().all(|n| n.disk_short.is_none()));
+    }
+
+    /// A member whose disk cannot hold its share leaves the copy when the
+    /// others hold the model without it, and stays in when they cannot
+    /// (negative control) (POOL56).
+    #[test]
+    fn a_disk_short_member_is_left_out_when_the_copy_fits_without_it() {
+        let cfg = || PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2).with_spread(true),
+            ..Default::default()
+        };
+        let ds = || hyverk_pool::protocol::DiskShort { needs_free_bytes: 8 * GIB, free_bytes: Some(GIB), volume: "C:".into(), over_link: false };
+        for (b_budget, left_out) in [(21, true), (10, false)] {
+            let hub = hub_with(cfg());
+            let mut nodes = vec![join(&hub, "a", 21), join(&hub, "c", 21)];
+            serve_all(&hub, &mut nodes);
+            nodes.push(join(&hub, "b", b_budget));
+            serve_all(&hub, &mut nodes);
+            let c = nodes[1].id();
+            let in_copy = |hub: &PoolHub| hub.stats().nodes.iter().any(|n| n.id == short(&c) && n.cluster.is_some());
+            assert!(in_copy(&hub), "c lends to the first copy");
+            hub.on_message(&c, ToCoordinator::DiskShort { short: Some(ds()) });
+            serve_all(&hub, &mut nodes);
+            assert_eq!(!in_copy(&hub), left_out, "b lends {b_budget}");
+            assert_eq!(hub.status().state, PoolState::Serving);
+        }
     }
 
     /// The node's last update check shows in the monitor.
