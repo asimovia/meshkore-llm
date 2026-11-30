@@ -1473,6 +1473,13 @@ impl PoolHub {
                 if opener_api_links >= self.cfg.max_api_links_per_node {
                     return Err(LinkError::Busy);
                 }
+                // A member's request is batch work like any front-door one:
+                // it leaves a slot for a Try it visitor, or a long job from a
+                // node's local API can starve the public demo (POOL55).
+                let keep_free = crate::front::BATCH_KEEPS_FREE.min(g.model.parallel.max(1) - 1);
+                if free_slots(g, active) <= keep_free {
+                    return Err(LinkError::Busy);
+                }
             }
         }
         let stream = identity::random_nonce();
@@ -4267,7 +4274,7 @@ mod tests {
             offer,
             Some(LinkOffer { stream, from: consumer.id(), purpose: LinkPurpose::Api, generation: gen })
         );
-        let _g2 = hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+        // The second slot stays free for a Try it visitor (POOL55).
         assert_eq!(hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).err(), Some(LinkError::Busy));
         drop(g1);
         let _g3 = hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
@@ -4276,7 +4283,26 @@ mod tests {
             hub.open_link(&consumer.id(), &worker.id(), LinkPurpose::Api, gen).err(),
             Some(LinkError::NotAllowed)
         );
-        assert_eq!(hub.stats().traffic.links_active, 2);
+        assert_eq!(hub.stats().traffic.links_active, 1);
+    }
+
+    #[test]
+    fn member_requests_leave_a_slot_for_a_try() {
+        let hub = hub_with(PoolConfig { upgrade_after: Duration::ZERO, max_api_links_per_node: 4, ..Default::default() });
+        let (mut head, _worker, gen) = serving_pair(&hub);
+        let mut a = join(&hub, "a", 0);
+        let mut b = join(&hub, "b", 0);
+        a.drain();
+        b.drain();
+        head.drain();
+
+        let _job = hub.open_link(&a.id(), &head.id(), LinkPurpose::Api, gen).unwrap();
+        assert_eq!(
+            hub.open_link(&b.id(), &head.id(), LinkPurpose::Api, gen).err(),
+            Some(LinkError::Busy),
+            "a second member job would take the last slot"
+        );
+        let _try = hub.open_demo_link().expect("the visitor gets the slot left free");
     }
 
     #[test]
