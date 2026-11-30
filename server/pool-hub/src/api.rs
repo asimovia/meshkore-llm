@@ -94,6 +94,7 @@ pub fn router() -> Router<AppState> {
         .route("/pool/v1/try", post(crate::demo::try_it))
         // Stable download links: 302 to the signed manifest's current file.
         .route("/download/{os}", get(crate::download::download))
+        .route("/pool/v1/downloads", get(crate::download::downloads))
 }
 
 /// The public counters may be read from the MeshKore site.

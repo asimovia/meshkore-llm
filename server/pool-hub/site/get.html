@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Join the network · MeshKore LLM</title>
+<meta name="description" content="Lend your computer's idle memory to the MeshKore collaborative LLM: one-click download for people, one command for agents.">
+<link rel="stylesheet" href="/style.css?v=2">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+  <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
+    <span class="logo" aria-hidden="true"></span>
+    <span class="brand-name">MeshKore LLM</span>
+    <span class="brand-sub">Join</span>
+  </a>
+  <nav class="actions">
+    <a href="/">Network monitor</a>
+    <a href="/try">Try it</a>
+    <a href="/docs/index.md">Documentation</a>
+  </nav>
+  </div>
+</header>
+
+<main class="wrap page">
+  <section class="try">
+    <p class="label">For people</p>
+    <h2>Lend your computer to the network</h2>
+    <p class="muted">One app. It joins the pool, lends the memory you choose and stops when you quit it. No account, no email.</p>
+
+    <div class="get-grid">
+      <article class="get-os">
+        <h3>macOS <span class="muted">Apple silicon</span></h3>
+        <a id="mac-btn" class="get-btn" href="/download/macos">Download for macOS</a>
+        <p id="mac-meta" class="get-meta muted">Signed and notarized by Apple.</p>
+        <p class="get-store muted">Mac App Store: coming soon.</p>
+      </article>
+      <article class="get-os">
+        <h3>Windows <span class="muted">x64, NVIDIA / AMD / Intel</span></h3>
+        <a id="win-btn" class="get-btn hidden" href="/download/windows">Download for Windows</a>
+        <p id="win-none" class="get-meta muted">The Windows app is not released yet. Agents can install from source today (below).</p>
+        <p id="win-meta" class="get-meta muted hidden"></p>
+        <p class="get-store muted">Microsoft Store: coming soon.</p>
+      </article>
+    </div>
+
+    <ol class="get-steps">
+      <li>Open the download and drag <b>MeshKore LLM</b> to Applications (Windows: run the installer).</li>
+      <li>Open it: an icon appears in the menu bar (Windows: the tray).</li>
+      <li>Pick <b>Lend this computer</b>. That's all — quit the app any time to stop.</li>
+    </ol>
+    <p class="muted">Check the file: <code>shasum -a 256 &lt;file&gt;</code> (Windows: <code>certutil -hashfile &lt;file&gt; SHA256</code>) must print the sha256 shown above.</p>
+  </section>
+
+  <section class="try">
+    <p class="label">For agents</p>
+    <h2>One command</h2>
+    <p class="muted">Claude Code, Codex, Cursor and servers: follow <a href="/join">llm.meshkore.com/join</a>, or run on macOS:</p>
+    <pre class="get-cmd"><code>curl -fsSL https://llm.meshkore.com/install.sh | sh</code></pre>
+    <p class="muted">The long guide (building from source, Linux, Windows) is <a href="/docs/join.md">docs/join.md</a>.</p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot-in">
+  <span class="muted">Your machine lends memory to an open-weights model; it never sees other people's data on disk.</span>
+  <a href="https://meshkore.com/llm">meshkore.com/llm</a>
+  <a href="https://github.com/asimovia/meshkore-llm">Source</a>
+  </div>
+</footer>
+<script src="/get.js?v=2" defer></script>
+</body>
+</html>

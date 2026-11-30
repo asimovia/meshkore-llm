@@ -6,10 +6,11 @@
 <meta name="color-scheme" content="dark">
 <title>Try it · MeshKore LLM</title>
 <meta name="description" content="Ask the MeshKore collaborative LLM one question and see which cluster answered, with which model, on how many machines.">
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=2">
 </head>
 <body>
 <header class="top">
+  <div class="wrap top-in">
   <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
     <span class="logo" aria-hidden="true"></span>
     <span class="brand-name">MeshKore LLM</span>
@@ -17,18 +18,19 @@
   </a>
   <nav class="actions">
     <a href="/">Network monitor</a>
-    <a href="/docs/join.md">Join network</a>
+    <a href="/get">Join network</a>
     <a href="/docs/index.md">Documentation</a>
   </nav>
+  </div>
 </header>
 
-<main>
+<main class="wrap page">
   <section class="try">
     <p class="label">Demonstration</p>
     <h2>Ask the pool one question</h2>
-    <p class="muted">A live test of the machines that are lending right now. It is not a service: a few questions per hour, short answers, one at a time.
-      Nothing is stored. To use the model for real, <a href="/docs/join.md">run a node</a> and call it on your own machine.</p>
-    <p class="muted">The model is Qwen3.6 35B-A3B, split over at least two machines: none of them could hold it alone. While fewer machines lend, the pool waits and this page cannot answer.</p>
+    <p class="muted">A live test of the machines that are lending right now. It is not a service: 10 questions an hour per address, short answers, one at a time; when the pool is busy your question waits in line and goes first.
+      Nothing is stored. To use the model for real, <a href="/get">run a node</a> and call it on your own machine.</p>
+    <p class="muted">The model is the strongest one the lending machines can hold together, split over at least two machines: none of them could hold it alone. While fewer than two lend, this page cannot answer.</p>
     <form id="try-form">
       <textarea id="prompt" maxlength="2000" rows="4" placeholder="Summarize in two lines why sharing idle GPU memory makes sense." required></textarea>
       <div class="try-actions">
@@ -41,10 +43,10 @@
 
   <section class="results hidden" id="results">
     <article class="answer">
-      <p class="label">Answer</p>
+      <p class="label">Answer <span id="speed" class="speed"></span></p>
       <div id="answer"></div>
     </article>
-    <article class="summary">
+    <article class="summary hidden" id="summary-card">
       <p class="label">What just happened</p>
       <dl id="summary"></dl>
     </article>
@@ -52,10 +54,12 @@
 </main>
 
 <footer>
+  <div class="wrap foot-in">
   <span class="muted">Answers come from an open-weights model served by volunteers' machines. Do not send private data.</span>
   <a href="https://meshkore.com/llm">meshkore.com/llm</a>
   <a href="https://github.com/asimovia/meshkore-llm">Source</a>
+  </div>
 </footer>
-<script src="/try.js" defer></script>
+<script src="/try.js?v=2" defer></script>
 </body>
 </html>

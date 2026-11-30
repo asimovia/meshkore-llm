@@ -72,6 +72,41 @@ async fn manifest() -> Option<Manifest> {
     }
 }
 
+/// The artifact behind `os`'s stable link, from a verified manifest.
+pub fn pick(m: &Manifest, os: &str) -> Option<(&'static str, release::Artifact)> {
+    artifact_keys(os)?
+        .iter()
+        .filter_map(|k| m.artifacts.get(*k).map(|a| (*k, a.clone())))
+        .find(|(_, a)| a.url.starts_with(release::MIRROR_PREFIX) && !a.url.contains(".."))
+}
+
+/// `GET /pool/v1/downloads`: what the join page offers per system, with
+/// version, size and sha256 from the signed manifest (null: no build yet).
+pub async fn downloads() -> Response {
+    let m = manifest().await;
+    let entry = |os: &str| {
+        m.as_ref().and_then(|m| pick(m, os)).map(|(kind, a)| {
+            serde_json::json!({
+                "link": format!("/download/{os}"),
+                "url": a.url,
+                "file": a.url.rsplit('/').next().unwrap_or_default(),
+                "kind": kind,
+                "sha256": a.sha256,
+                "bytes": a.bytes,
+            })
+        })
+    };
+    let body = serde_json::json!({
+        "version": m.as_ref().map(|m| m.version.clone()),
+        "macos": entry("macos"),
+        "windows": entry("windows"),
+        "linux": entry("linux"),
+        // Official stores: none yet (POOL54). Filled in when the listings are live.
+        "stores": { "mac_app_store": null, "microsoft_store": null },
+    });
+    ([(header::CACHE_CONTROL, "no-store")], axum::Json(body)).into_response()
+}
+
 /// `GET /download/{os}`.
 pub async fn download(Path(os): Path<String>) -> Response {
     if artifact_keys(&os).is_none() {

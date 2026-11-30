@@ -308,13 +308,19 @@ struct QueueState {
     uncapped: std::collections::HashSet<String>,
     /// Keys with a running cap of their own (the demo, POOL39).
     active_caps: std::collections::HashMap<String, u32>,
+    /// Keys whose waiting requests take a free slot before anyone else's
+    /// (the try-it page, operator 2026-11-30: a person trying it goes
+    /// ahead of batch work; nothing running is cut).
+    priority: std::collections::HashSet<String>,
     len: usize,
 }
 
 impl QueueState {
     /// The ticket that may take the next free slot.
     fn next(&self, max_active: u32) -> Option<u64> {
-        self.turn.iter().find_map(|k| {
+        let first = self.turn.iter().filter(|k| self.priority.contains(*k));
+        let rest = self.turn.iter().filter(|k| !self.priority.contains(*k));
+        first.chain(rest).find_map(|k| {
             let cap = self.active_caps.get(k).copied().unwrap_or(max_active);
             let capped = !self.uncapped.contains(k) && self.running.get(k).copied().unwrap_or(0) >= cap;
             if capped {
@@ -408,11 +414,27 @@ impl Queue {
         self.state.lock().unwrap().len
     }
 
-    /// 1-based place of ticket `id` in the line: the requests that joined
-    /// before it and still wait, plus one.
-    pub fn position(&self, id: u64) -> usize {
-        let st = self.state.lock().unwrap();
-        1 + st.waiting.values().flat_map(|q| q.iter()).filter(|t| **t < id).count()
+    /// 1-based place of ticket `id` of `key` in the line: the requests
+    /// that will go before it (older ones of its own tier; for an ordinary
+    /// key, every priority one too), plus one.
+    pub fn position(&self, key: &str, id: u64) -> usize {
+        let guard = self.state.lock().unwrap();
+        let st = &*guard;
+        let mine = st.priority.contains(key);
+        let mut ahead = 0;
+        for (k, q) in &st.waiting {
+            let prio = st.priority.contains(k);
+            if mine && !prio {
+                continue;
+            }
+            ahead += q.iter().filter(|t| (prio && !mine) || **t < id).count();
+        }
+        1 + ahead
+    }
+
+    /// `key`'s waiting requests go before everyone else's.
+    pub fn set_priority(&self, key: &str) {
+        self.state.lock().unwrap().priority.insert(key.to_string());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -464,6 +486,7 @@ impl Drop for Ticket<'_> {
 pub static QUEUE: LazyLock<Queue> = LazyLock::new(|| {
     let q = Queue::default();
     q.set_active_cap(DEMO_HOLDER, DEMO_ACTIVE);
+    q.set_priority(DEMO_HOLDER);
     q
 });
 
@@ -1220,11 +1243,29 @@ mod tests {
         let a = q.join("bulk").unwrap();
         let b = q.join("bulk").unwrap();
         let d = q.join(DEMO_HOLDER).unwrap();
-        assert_eq!((q.position(a.id), q.position(b.id), q.position(d.id)), (1, 2, 3));
+        assert_eq!((q.position("bulk", a.id), q.position("bulk", b.id), q.position(DEMO_HOLDER, d.id)), (1, 2, 3));
         drop(a);
-        assert_eq!(q.position(d.id), 2);
+        assert_eq!(q.position(DEMO_HOLDER, d.id), 2);
         drop(b);
-        assert_eq!(q.position(d.id), 1);
+        assert_eq!(q.position(DEMO_HOLDER, d.id), 1);
+    }
+
+    /// Operator, 2026-11-30: 30 batch requests wait, a person tries the
+    /// page: the try goes first when a slot frees. Without priority
+    /// (negative control) it waits its round-robin turn behind the batch key.
+    #[test]
+    fn a_try_goes_ahead_of_batch_work() {
+        let q = Queue::default();
+        q.set_uncapped(["batch".to_string()]);
+        let batch: Vec<_> = (0..30).map(|_| q.join("batch").unwrap()).collect();
+        let other = q.join("other").unwrap();
+        let demo = q.join(DEMO_HOLDER).unwrap();
+        assert_ne!(q.state.lock().unwrap().next(MAX_ACTIVE_PER_KEY), Some(demo.id), "control: no priority yet");
+        q.set_priority(DEMO_HOLDER);
+        assert_eq!(q.state.lock().unwrap().next(MAX_ACTIVE_PER_KEY), Some(demo.id));
+        assert_eq!(q.position(DEMO_HOLDER, demo.id), 1);
+        assert_eq!(q.position("batch", batch[0].id), 2, "the try goes before the oldest batch request");
+        drop((batch, other));
     }
 
     #[test]

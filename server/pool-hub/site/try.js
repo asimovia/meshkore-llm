@@ -10,9 +10,10 @@
   prompt.addEventListener("input", () => { $("count").textContent = `${prompt.value.length} / 2000`; });
 
   function row(dl, k, v) {
+    const box = document.createElement("div");
     const dt = document.createElement("dt"); dt.textContent = k;
     const dd = document.createElement("dd"); dd.textContent = v;
-    dl.append(dt, dd);
+    box.append(dt, dd); dl.append(box);
   }
 
   form.addEventListener("submit", async (e) => {
@@ -37,9 +38,19 @@
       const answer = $("answer");
       answer.textContent = "";
       $("summary").replaceChildren();
+      $("speed").textContent = "";
+      $("summary-card").classList.add("hidden");
       $("results").classList.remove("hidden");
       send.textContent = "Waiting for a free slot…";
+      // While queued: place in line and a running clock, refreshed every second.
+      let place = 0, queuedAt = Date.now(), firstAt = 0, pieces = 0;
+      const clock = setInterval(() => {
+        if (!place) return;
+        const secs = Math.round((Date.now() - queuedAt) / 1000);
+        send.textContent = (place > 1 ? `Queued — position ${place}` : "Waiting for a free slot…") + ` · ${secs} s`;
+      }, 1000);
       const reader = r.body.getReader();
+      try {
       const dec = new TextDecoder();
       let buf = "", summary = null;
       for (;;) {
@@ -53,13 +64,25 @@
           const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
           if (!data) continue;
           const v = JSON.parse(data);
-          if (ev === "queued") send.textContent = v.position > 1 ? `Queued — position ${v.position}` : "Waiting for a free slot…";
-          else if (ev === "started") send.textContent = "Thinking…";
-          else if (ev === "delta") { send.textContent = "Writing…"; answer.textContent += v.text; }
+          if (ev === "queued") {
+            place = v.position;
+            send.textContent = place > 1 ? `Queued — position ${place}` : "Waiting for a free slot…";
+          } else if (ev === "started") { place = 0; send.textContent = "Thinking…"; }
+          else if (ev === "delta") {
+            place = 0;
+            // One streamed piece is about one token: a live speed, replaced
+            // by the engine's own figure in the summary.
+            pieces += 1; firstAt = firstAt || Date.now();
+            const secs = (Date.now() - firstAt) / 1000;
+            send.textContent = "Writing…";
+            if (secs > 0.5) $("speed").textContent = `${(pieces / secs).toFixed(1)} tok/s`;
+            answer.textContent += v.text;
+          }
           else if (ev === "done") summary = v.summary;
           else if (ev === "error") throw new Error(v.error + (v.retry_after ? ` (retry in ${v.retry_after} s)` : ""));
         }
       }
+      } finally { clearInterval(clock); }
       if (!summary) throw new Error("the answer stopped before the end");
       const s = summary, c = s.cluster, dl = $("summary");
       dl.replaceChildren();
@@ -74,7 +97,8 @@
       row(dl, "Tokens sent", String(s.prompt_tokens));
       row(dl, "Tokens received", String(s.completion_tokens));
       row(dl, "Time", `${(s.elapsed_ms / 1000).toFixed(1)} s`);
-      if (s.tokens_per_sec) row(dl, "Speed", `${s.tokens_per_sec.toFixed(1)} tok/s`);
+      if (s.tokens_per_sec) { row(dl, "Speed", `${s.tokens_per_sec.toFixed(1)} tok/s`); $("speed").textContent = `${s.tokens_per_sec.toFixed(1)} tok/s`; }
+      $("summary-card").classList.remove("hidden");
       if (s.finish_reason === "length") row(dl, "Note", "answer cut at the demo limit");
     } catch (err) {
       $("try-error").textContent = err.message;

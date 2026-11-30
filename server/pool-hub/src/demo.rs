@@ -45,7 +45,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const MAX_PROMPT_CHARS: usize = 2000;
 pub const MAX_ANSWER_TOKENS: u32 = 400;
-const PER_IP_PER_HOUR: usize = 6;
+const PER_IP_PER_HOUR: usize = 10;
+/// Tries the whole page may take in an hour, all addresses together.
+const GLOBAL_PER_HOUR: usize = 300;
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 /// Longest a demo request waits for a slot before it is told to retry.
@@ -53,6 +55,27 @@ pub const MAX_QUEUE_WAIT: Duration = Duration::from_secs(120);
 /// Seconds a refused demo request is told to wait.
 const RETRY_AFTER_SECS: u64 = 30;
 static RECENT: LazyLock<Mutex<HashMap<IpAddr, Vec<Instant>>>> = LazyLock::new(Default::default);
+static GLOBAL: LazyLock<Mutex<Vec<Instant>>> = LazyLock::new(Default::default);
+/// Addresses with a try waiting or running: one at a time each.
+static IN_FLIGHT: LazyLock<Mutex<std::collections::HashSet<IpAddr>>> = LazyLock::new(Default::default);
+
+/// Holds an address's one try; dropping it lets the next one in.
+struct InFlight(IpAddr);
+
+impl InFlight {
+    fn take(ip: IpAddr) -> Option<Self> {
+        // Not `then_some(Self(ip))`: that builds the guard even when the
+        // address is taken, and its drop would lock the set held here.
+        let fresh = IN_FLIGHT.lock().unwrap().insert(ip);
+        if fresh { Some(Self(ip)) } else { None }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
 
 #[derive(Deserialize)]
 pub struct TryRequest {
@@ -73,21 +96,46 @@ fn error(code: StatusCode, msg: &str) -> Response {
     (code, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
-/// Admits `ip` when it sent fewer than [`PER_IP_PER_HOUR`] requests in the
-/// last hour, and records this one.
-fn admit(ip: Option<IpAddr>, now: Instant) -> bool {
-    let Some(ip) = ip else { return false };
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Seconds until the oldest of a full window leaves it.
+fn wait_for(window: &[Instant], now: Instant) -> u64 {
+    window.iter().min().map_or(60, |t| HOUR.saturating_sub(now.duration_since(*t)).as_secs().max(1))
+}
+
+/// Admits `ip` when it sent fewer than [`PER_IP_PER_HOUR`] tries in the
+/// last hour and the page as a whole fewer than `global_cap`, and records
+/// this one. `Err` carries the seconds to wait.
+fn admit_with(ip: Option<IpAddr>, now: Instant, global_cap: usize) -> Result<(), Option<u64>> {
+    let Some(ip) = ip else { return Err(None) };
     let mut recent = RECENT.lock().unwrap();
     recent.retain(|_, v| {
-        v.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
+        v.retain(|t| now.duration_since(*t) < HOUR);
         !v.is_empty()
     });
     let v = recent.entry(ip).or_default();
     if v.len() >= PER_IP_PER_HOUR {
-        return false;
+        return Err(Some(wait_for(v, now)));
     }
+    let mut all = GLOBAL.lock().unwrap();
+    all.retain(|t| now.duration_since(*t) < HOUR);
+    if all.len() >= global_cap {
+        return Err(Some(wait_for(&all, now)));
+    }
+    all.push(now);
     v.push(now);
-    true
+    Ok(())
+}
+
+fn admit(ip: Option<IpAddr>, now: Instant) -> bool {
+    admit_with(ip, now, usize::MAX).is_ok()
+}
+
+fn too_many(msg: &str, retry_after: u64) -> Response {
+    let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": msg, "retry_after": retry_after })))
+        .into_response();
+    r.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(retry_after));
+    r
 }
 
 pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req): Json<TryRequest>) -> Response {
@@ -95,8 +143,20 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
     if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
         return error(StatusCode::BAD_REQUEST, "prompt must be 1 to 2000 characters");
     }
-    if !admit(ip, Instant::now()) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "demo limit reached for your address; try again later");
+    let Some(addr) = ip else {
+        return error(StatusCode::FORBIDDEN, "no client address");
+    };
+    // One try at a time per address, before it counts against the hour.
+    let Some(in_flight) = InFlight::take(addr) else {
+        return too_many("you already have a question waiting or running", 15);
+    };
+    match admit_with(ip, Instant::now(), GLOBAL_PER_HOUR) {
+        Ok(()) => {}
+        Err(wait) => {
+            let wait = wait.unwrap_or(60);
+            let mins = wait.div_ceil(60);
+            return too_many(&format!("limit of {PER_IP_PER_HOUR} questions an hour reached; try again in {mins} min"), wait);
+        }
     }
     if !s.hub.demo_serving() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "the pool is not serving a model right now");
@@ -121,14 +181,15 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
     let hub = s.hub.clone();
     let relay = s.relay.clone();
     tokio::spawn(async move {
+        let _in_flight = in_flight;
         let deadline = Instant::now() + MAX_QUEUE_WAIT;
         // Wait for a slot, telling the page its place whenever it moves.
         let mut told = 0;
         let turn = loop {
-            let place = queue.position(ticket.id);
+            let place = queue.position(crate::front::DEMO_HOLDER, ticket.id);
             if place != told {
                 told = place;
-                if tx.send(event("queued", serde_json::json!({ "position": place }))).await.is_err() {
+                if tx.send(event("queued", serde_json::json!({ "position": place, "max_wait_secs": MAX_QUEUE_WAIT.as_secs() }))).await.is_err() {
                     return;
                 }
             }
@@ -356,6 +417,27 @@ mod tests {
         assert!(!admit(Some(ip), t0));
         assert!(admit(Some(ip), t0 + Duration::from_secs(3601)));
         assert!(!admit(None, t0), "no address, no demo");
+    }
+
+    /// Operator, 2026-11-30: the 11th try in an hour from one address is
+    /// refused with the time to wait; one address holds one try at a time;
+    /// the page as a whole has an hourly cap.
+    #[test]
+    fn eleventh_try_waits_and_one_at_a_time() {
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(admit_with(Some(ip), t0, usize::MAX), Ok(()));
+        }
+        let Err(Some(wait)) = admit_with(Some(ip), t0 + Duration::from_secs(600), usize::MAX) else { panic!("11th admitted") };
+        assert_eq!(wait, 3000);
+        let other: IpAddr = "198.51.100.10".parse().unwrap();
+        let g = GLOBAL.lock().unwrap().len();
+        assert!(admit_with(Some(other), t0, g).is_err(), "global cap");
+        let held = InFlight::take(other).unwrap();
+        assert!(InFlight::take(other).is_none());
+        drop(held);
+        assert!(InFlight::take(other).is_some());
     }
 
     /// The head's streamed chunks fold into the answer's text and summary;
