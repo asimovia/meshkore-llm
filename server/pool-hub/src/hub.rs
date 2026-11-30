@@ -296,6 +296,9 @@ const RELAY_RESTART_GRACE: Duration = Duration::from_secs(600);
 /// A known relay id is saved again only when its record is this old, so a
 /// node that reconnects often does not rewrite the file each time.
 const RELAY_REFRESH: Duration = Duration::from_secs(3600);
+/// How long a hub with a history file but no relay ids in it keeps the
+/// relay open to any endpoint after it starts.
+const RELAY_OPEN_START: Duration = Duration::from_secs(120);
 /// A machine tried in place of a slow worker is not tried again sooner.
 const TRIAL_COOLDOWN: Duration = LINK_MEMORY;
 /// Round trips a head must have made on a link before it counts.
@@ -462,6 +465,10 @@ struct Inner {
     relay_known: crate::linkbook::RelayIds,
     /// When each node's head last aborted without being benched (POOL54).
     head_aborts: HashMap<String, Instant>,
+    /// A hub that starts with no relay history (the first one that keeps it,
+    /// or a lost volume) cannot tell the pool's nodes apart yet: the relay
+    /// admits any endpoint until then, so that start does not cut live links.
+    relay_open_until: Option<Instant>,
     /// API requests running on each cluster, by generation: the front
     /// door's, members' API links and the demo's, one counter for all so
     /// none of them oversubscribes the engine's slots behind the others'
@@ -824,6 +831,7 @@ impl PoolHub {
         // rides the relay loses it: llama.cpp aborts the head on a lost RPC
         // peer (POOL54, five pool outages, most at a hub deploy). The pool's
         // own nodes keep the relay through the restart.
+        let cfg_links_present = cfg.links_file.is_some();
         let relay_guests: HashMap<String, Instant> =
             relay_known.keys().map(|id| (id.clone(), now + RELAY_RESTART_GRACE)).collect();
         Self {
@@ -851,6 +859,7 @@ impl PoolHub {
                 candidate_set: 0,
                 benched_until: HashMap::new(),
                 relay_guests,
+                relay_open_until: (cfg_links_present && relay_known.is_empty()).then(|| now + RELAY_OPEN_START),
                 relay_known,
                 head_aborts: HashMap::new(),
                 active: HashMap::new(),
@@ -1789,7 +1798,8 @@ impl PoolHub {
             return false;
         }
         let inner = self.inner.lock().unwrap();
-        inner.nodes.values().any(|n| n.p2p_id.as_deref() == Some(id.as_str()))
+        inner.relay_open_until.is_some_and(|t| Instant::now() < t)
+            || inner.nodes.values().any(|n| n.p2p_id.as_deref() == Some(id.as_str()))
             || inner.relay_guests.get(&id).is_some_and(|until| *until > Instant::now())
     }
 
@@ -3296,6 +3306,12 @@ mod tests {
         assert!(!restarted.relay_allowed(&"cd".repeat(32)));
         let blind = hub_with(PoolConfig::default());
         assert!(!blind.relay_allowed(&id), "without the history the relay refuses it");
+        // The first hub to keep a history starts with none: it stays open
+        // for a short while so that deploy does not cut live links.
+        let first_time = hub_with(PoolConfig { links_file: Some(dir.path().join("none.json")), ..PoolConfig::default() });
+        assert!(first_time.relay_allowed(&"cd".repeat(32)));
+        first_time.inner.lock().unwrap().relay_open_until = Some(Instant::now());
+        assert!(!first_time.relay_allowed(&"cd".repeat(32)), "and only for that while");
     }
 
     /// POOL27: a node whose network refused the model source is left out for
