@@ -50,9 +50,12 @@
         send.textContent = (place > 1 ? `Queued — position ${place}` : "Waiting for a free slot…") + ` · ${secs} s`;
       }, 1000);
       const reader = r.body.getReader();
+      // Declared out here: inside the block below, a bare `summary` after it
+      // would be the page's <dl id="summary"> (named elements are globals).
+      let summary = null;
       try {
       const dec = new TextDecoder();
-      let buf = "", summary = null;
+      let buf = "";
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -101,7 +104,11 @@
       $("summary-card").classList.remove("hidden");
       if (s.finish_reason === "length") row(dl, "Note", "answer cut at the demo limit");
     } catch (err) {
-      $("try-error").textContent = err.message;
+      // fetch reports a dropped connection as a bare TypeError ("network
+      // error", "Load failed", "Failed to fetch"): say what happened.
+      $("try-error").textContent = err instanceof TypeError && /network|fetch|load failed/i.test(err.message)
+        ? "The connection to the pool dropped before the answer finished. Try again."
+        : err.message;
       $("try-error").classList.remove("hidden");
     } finally {
       send.disabled = false; send.textContent = "Ask";
