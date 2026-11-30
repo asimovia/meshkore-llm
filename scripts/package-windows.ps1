@@ -80,9 +80,14 @@ Push-Location $Tray
 try {
   npm ci --no-audit --no-fund
   $BuildArgs = @("tauri", "build", "--target", $Triple, "--bundles", "nsis,msi")
-  if ($env:TAURI_WINDOWS_SIGN_COMMAND) {
-    $Override = @{ bundle = @{ windows = @{ signCommand = $env:TAURI_WINDOWS_SIGN_COMMAND } } } | ConvertTo-Json -Compress -Depth 4
-    $OverrideFile = Join-Path $env:TEMP "hyverk-sign.json"
+  $Bundle = @{}
+  if ($env:TAURI_WINDOWS_SIGN_COMMAND) { $Bundle.windows = @{ signCommand = $env:TAURI_WINDOWS_SIGN_COMMAND } }
+  # Without the updater's private key (CI, store builds) the build makes no
+  # updater artifacts instead of failing: the Store updates its own builds.
+  if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { $Bundle.createUpdaterArtifacts = $false }
+  if ($Bundle.Count -gt 0) {
+    $Override = @{ bundle = $Bundle } | ConvertTo-Json -Compress -Depth 4
+    $OverrideFile = Join-Path $env:TEMP "hyverk-build.json"
     Set-Content $OverrideFile $Override
     $BuildArgs += @("--config", $OverrideFile)
   }

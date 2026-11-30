@@ -116,7 +116,13 @@ fi
 echo "==> MeshKore LLM.app"
 cd "$TRAY"
 npm ci --no-audit --no-fund
-npx tauri build --target "$TRIPLE" --bundles app
+# Without the updater's private key (CI) the build makes no updater
+# artifacts instead of failing; releases are built with the key (W1 §2).
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+  npx tauri build --target "$TRIPLE" --bundles app
+else
+  npx tauri build --target "$TRIPLE" --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+fi
 
 # Tauri's own .dmg step drives Finder over AppleScript, which stalls on a
 # machine without a logged-in Finder session or Automation permission.
