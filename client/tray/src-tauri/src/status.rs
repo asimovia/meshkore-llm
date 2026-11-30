@@ -12,6 +12,10 @@ pub struct View {
     pub share_pct: Option<u8>,
 }
 
+/// The store builds (POOL50) describe the feature as collaborating on large
+/// models, never as lending or sharing the machine.
+const STORE: bool = cfg!(feature = "store");
+
 fn gb(bytes: u64) -> String {
     format!("{:.0} GB", bytes as f64 / 1e9)
 }
@@ -35,7 +39,7 @@ pub fn summarize(s: Option<&Value>) -> View {
     // Nodes before 0.1.5 paused in Low Power Mode with the battery flag.
     let pause_on_low_power = s["pause_on_low_power"].as_bool().unwrap_or(pause_on_battery);
     let this_machine = if !lending {
-        "Not lending".to_string()
+        if STORE { "Off" } else { "Not lending" }.to_string()
     } else if s["paused"].as_str() == Some("on_battery") {
         "Paused: on battery".to_string()
     } else if s["paused"].as_str() == Some("low_power") {
@@ -51,8 +55,10 @@ pub fn summarize(s: Option<&Value>) -> View {
                 format!("Downloading the model, {}%", done * 100 / total)
             }
             Some("starting") => "Loading the model".into(),
+            Some("ready") if STORE => format!("Collaborating, using {}", gb(budget)),
             Some("ready") => format!("Lending {}", gb(budget)),
             Some("failed") => "Engine failed, see the node log".into(),
+            _ if STORE => format!("Ready with {}, waiting for other machines", gb(budget)),
             _ => format!("Offering {}, waiting for the pool", gb(budget)),
         }
     };
@@ -66,12 +72,13 @@ pub fn summarize(s: Option<&Value>) -> View {
         (Some(_), _) if p["waiting"].is_object() => {
             let w = &p["waiting"];
             format!(
-                "Pool: waiting for machines, {} of {} lent",
+                "Pool: waiting for machines, {} of {} {}",
                 gb(w["lent_bytes"].as_u64().unwrap_or(0)),
-                gb(w["footprint_bytes"].as_u64().unwrap_or(0))
+                gb(w["footprint_bytes"].as_u64().unwrap_or(0)),
+                if STORE { "ready" } else { "lent" }
             )
         }
-        (Some(_), _) => format!("Pool: idle, {} offered", gb(p["lent_bytes"].as_u64().unwrap_or(0))),
+        (Some(_), _) => format!("Pool: idle, {} {}", gb(p["lent_bytes"].as_u64().unwrap_or(0)), if STORE { "ready" } else { "offered" }),
         (None, _) => "Pool: hub unreachable".into(),
     };
 
@@ -99,7 +106,8 @@ mod tests {
             "pool": { "state": "serving", "model_name": "Qwen3.6 35B", "nodes_lending": 2, "lent_bytes": 40_000_000_000u64 },
         });
         let v = summarize(Some(&s));
-        assert_eq!(v.this_machine, "Lending 18 GB");
+        let want = if STORE { "Collaborating, using 18 GB" } else { "Lending 18 GB" };
+        assert_eq!(v.this_machine, want);
         assert_eq!(v.pool, "Pool: Qwen3.6 35B on 2 nodes");
         assert_eq!(v.share_pct, Some(75));
     }
@@ -121,10 +129,12 @@ mod tests {
         let waiting = json!({ "lending": true, "memory_fraction": 0.9, "pool": { "state": "idle", "lent_bytes": 24_000_000_000u64,
             "waiting": { "model_id": "m", "model_name": "M", "footprint_bytes": 43_000_000_000u64, "min_members": 2,
                          "lent_bytes": 24_000_000_000u64, "nodes_lending": 1 } } });
-        assert_eq!(summarize(Some(&waiting)).pool, "Pool: waiting for machines, 24 GB of 43 GB lent");
+        let want = if STORE { "Pool: waiting for machines, 24 GB of 43 GB ready" } else { "Pool: waiting for machines, 24 GB of 43 GB lent" };
+        assert_eq!(summarize(Some(&waiting)).pool, want);
         let s = json!({ "lending": false, "memory_fraction": 0.25, "pool": { "state": "idle", "lent_bytes": 0 } });
         let v = summarize(Some(&s));
-        assert_eq!((v.this_machine.as_str(), v.pool.as_str()), ("Not lending", "Pool: idle, 0 GB offered"));
+        let want = if STORE { ("Off", "Pool: idle, 0 GB ready") } else { ("Not lending", "Pool: idle, 0 GB offered") };
+        assert_eq!((v.this_machine.as_str(), v.pool.as_str()), want);
     }
 
     #[test]
