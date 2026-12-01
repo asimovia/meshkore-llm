@@ -128,12 +128,16 @@ pub fn build_manifest(version: &str, dir: &Path, pub_date: &str) -> Result<relea
     let mut artifacts = std::collections::BTreeMap::new();
     let prefix = format!("hyverk-node-{version}-");
     let dmg = format!("MeshKore-LLM_{version}_aarch64.dmg");
+    // The Windows app (NSIS setup with the tray menu, POOL58).
+    let setup = format!("MeshKore-LLM_{version}_x64-setup.exe");
     for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let platform = if let Some(p) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".tar.gz")) {
             p.to_string()
         } else if name == dmg {
             "macos-arm64-app".to_string()
+        } else if name == setup {
+            "windows-x86_64-app".to_string()
         } else {
             continue;
         };
@@ -252,11 +256,13 @@ mod tests {
 
         std::fs::write(d.path().join("hyverk-node-0.1.22-linux-x86_64-vulkan.tar.gz"), b"tar").unwrap();
         std::fs::write(d.path().join("MeshKore-LLM_0.1.22_aarch64.dmg"), b"dmg").unwrap();
+        std::fs::write(d.path().join("MeshKore-LLM_0.1.22_x64-setup.exe"), b"exe").unwrap();
+        std::fs::write(d.path().join("MeshKore-LLM_0.1.21_x64-setup.exe"), b"old").unwrap();
         std::fs::write(d.path().join("hyverk-node-0.1.21-linux-x86_64-cpu.tar.gz"), b"old").unwrap();
         release_cmd(vec!["manifest".into(), "0.1.22".into(), d.path().display().to_string()]).unwrap();
         let mpath = d.path().join("manifest.json");
         let m: release::Manifest = serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
-        assert_eq!(m.artifacts.keys().collect::<Vec<_>>(), ["linux-x86_64-vulkan", "macos-arm64-app"]);
+        assert_eq!(m.artifacts.keys().collect::<Vec<_>>(), ["linux-x86_64-vulkan", "macos-arm64-app", "windows-x86_64-app"]);
         assert_eq!(m.artifacts["linux-x86_64-vulkan"].sha256, release::sha256_hex(b"tar"));
 
         release_cmd(vec!["sign".into(), key.display().to_string(), mpath.display().to_string()]).unwrap();

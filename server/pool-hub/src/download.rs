@@ -26,7 +26,8 @@ pub fn artifact_keys(os: &str) -> Option<&'static [&'static str]> {
         "macos" => &["macos-arm64-app"],
         // Headless packages: Vulkan runs on NVIDIA, AMD and Intel; CPU last.
         "linux" => &["linux-x86_64-vulkan", "linux-x86_64-cpu"],
-        "windows" => &["windows-x86_64-vulkan", "windows-x86_64-cpu"],
+        // The desktop app (setup with the tray menu) first, then headless.
+        "windows" => &["windows-x86_64-app", "windows-x86_64-vulkan", "windows-x86_64-cpu"],
         _ => return None,
     })
 }
@@ -152,8 +153,13 @@ mod tests {
         ]);
         assert!(pick_url(&m, "macos").unwrap().ends_with("MeshKore-LLM_0.1.33_aarch64.dmg"));
         assert!(pick_url(&m, "linux").unwrap().ends_with("linux-x86_64-vulkan.tar.gz"));
-        assert!(pick_url(&m, "windows").unwrap().ends_with("windows-x86_64-vulkan.tar.gz"));
+        assert!(pick_url(&m, "windows").unwrap().ends_with("windows-x86_64-vulkan.tar.gz"), "headless while there is no app");
         assert_eq!(pick_url(&m, "beos"), None);
+        let with_app = manifest(&[
+            ("windows-x86_64-vulkan", "https://data.meshkore.com/downloads/node/hyverk-node-0.1.35-windows-x86_64-vulkan.tar.gz"),
+            ("windows-x86_64-app", "https://data.meshkore.com/downloads/node/MeshKore-LLM_0.1.35_x64-setup.exe"),
+        ]);
+        assert!(pick_url(&with_app, "windows").unwrap().ends_with("x64-setup.exe"), "the app with its menu first");
     }
 
     #[test]
