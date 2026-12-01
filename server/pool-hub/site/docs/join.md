@@ -16,8 +16,11 @@ time it runs.
 
 MeshKore LLM for macOS (Apple silicon) and Windows (x64) is a menu bar or
 tray app with the node and llama.cpp inside. Before 0.1.3 it was called
-Hyverk. Install it, open it, and pick
-"Lend this computer" in its menu. Lending is off until then. The menu also
+Hyverk. Install it and open it: it starts lending on its own (since
+0.1.35; the store builds ask first). The menu opens with "MeshKore LLM: On"
+and "Turn Off". The icon is blue while it lends, gray while it is off or
+paused, and red when something needs its owner; the menu's first line then
+says what, such as how much disk to free. The menu also
 sets the share of memory lent (25 to 90%), opens this dashboard, shows the
 node log and switches start at login on or off. Quitting the app stops the
 engines and frees the memory.

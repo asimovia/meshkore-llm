@@ -21,7 +21,8 @@ Pick one of these:
 - **From source.** `git clone https://github.com/asimovia/meshkore-llm`,
   then follow [join.md](join.md).
 - **Desktop app.** macOS (Apple silicon) and Windows, from the links in
-  [join.md](join.md). Lending stays off until you switch it on in the menu.
+  [join.md](join.md). It starts lending on its own; "Turn Off" in the menu
+  stops it.
 
 ## How much of my machine does it take?
 
@@ -56,20 +57,52 @@ the open pool. See [security.md](security.md).
 
 ## Why is the pool waiting?
 
-The model needs about 34 GB lent by at least two machines. Until that much
-is lent, nothing is served, and the dashboard says "waiting for machines"
-with what is missing. Each new machine brings the pool closer.
+A copy of the model needs a certain amount of memory, lent by at least two
+machines. Until that much is lent, nothing is served. The dashboard says
+"waiting for machines" and shows what is missing, and each new machine
+brings the pool closer.
 
-## How are machines grouped?
+## Why isn't every machine serving?
 
-Each cluster runs one copy of the model on the fewest machines that fit it,
-never fewer than two. The plan:
+The pool runs a model on the fewest machines that hold it. When those
+machines already hold the whole model, the others wait as a reserve. They
+stay connected and take over when a member leaves. The dashboard's
+machines table says why each one waits:
 
-- Grow that cluster until there is room for a second copy of the model,
-  then split into two clusters that each serve it.
-- Requests go to the one with free capacity.
-- A larger model comes only once enough clusters exist to run it with
-  replication.
+- reserve: the running copy does not need it;
+- waiting for machines;
+- waiting for a place;
+- needs disk;
+- collaboration off;
+- left out for a while after breaking copies.
+
+## Would more machines make it faster?
+
+Not for a single answer. The model is split by layers, and every word goes
+through every machine of the copy in turn. Each extra machine adds a network
+hop, and the copy runs at the pace of its slowest machine: the one with the
+slowest memory, or the one on Wi-Fi. More machines help in two other ways:
+
+- **A larger model.** Five to ten machines together can run a model none
+  of them could hold. It is slower per word, but smarter.
+- **More people at once.** When requests queue up, the pool starts another
+  copy side by side, so more people are served in parallel.
+
+## What happens when a machine leaves?
+
+- If the rest of the copy still has room, a reserve machine takes its
+  place.
+- If no reserve has room, the pool steps down to a smaller model that fits
+  the machines left.
+- It goes back up once enough memory returns. To avoid reloading the model
+  over every brief connection, it waits a few minutes before it does.
+- While at least two machines lend, the pool serves something.
+
+## Why does a small computer rarely join the big model?
+
+A copy is only as fast as its slowest member. A machine with little memory,
+or one on Wi-Fi, is kept out of the big copy while it would slow the copy
+down. It waits as a reserve, or runs a smaller model, until it helps.
 
 ## Do I need open ports or a public IP?
 

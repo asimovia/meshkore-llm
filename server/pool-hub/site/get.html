@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <title>Join the network · MeshKore LLM</title>
 <meta name="description" content="Lend your computer's idle memory to the MeshKore collaborative LLM: one-click download for people, one command for agents.">
-<link rel="stylesheet" href="/style.css?v=2">
+<link rel="stylesheet" href="/style.css?v=3">
 </head>
 <body>
 <header class="top">
@@ -49,7 +49,7 @@
     <ol class="get-steps">
       <li>Open the download and drag <b>MeshKore LLM</b> to Applications (Windows: run the installer).</li>
       <li>Open it: an icon appears in the menu bar (Windows: the tray).</li>
-      <li>Pick <b>Lend this computer</b>. That's all — quit the app any time to stop.</li>
+      <li>That's all: it starts lending on its own. The icon is blue while it lends, gray while it is off or paused, and red when something needs you (the menu's first line says what). <b>Turn Off</b> in the menu stops it.</li>
     </ol>
     <p class="muted">Check the file: <code>shasum -a 256 &lt;file&gt;</code> (Windows: <code>certutil -hashfile &lt;file&gt; SHA256</code>) must print the sha256 shown above.</p>
   </section>
@@ -60,6 +60,19 @@
     <p class="muted">Claude Code, Codex, Cursor and servers: follow <a href="/join">llm.meshkore.com/join</a>, or run on macOS:</p>
     <pre class="get-cmd"><code>curl -fsSL https://llm.meshkore.com/install.sh | sh</code></pre>
     <p class="muted">The long guide (building from source, Linux, Windows) is <a href="/docs/join.md">docs/join.md</a>.</p>
+  </section>
+  <section class="try faq">
+    <p class="label">FAQ</p>
+    <h2>Why isn't every machine serving?</h2>
+    <details><summary>My machine says "reserve". Is it doing anything?</summary>
+      <p class="muted">The pool runs a model on the fewest machines that hold it. When those machines already hold the whole model, the others wait as a reserve: they stay connected, and they take over when a member leaves. The dashboard says why each machine waits: reserve, waiting for machines, needs disk, collaboration off.</p></details>
+    <details><summary>Wouldn't more machines make it faster?</summary>
+      <p class="muted">Not for one answer. The model is split by layers, and every word goes through every machine in turn. Each extra machine adds a network hop, and the copy runs at the pace of its slowest machine. More machines help in two other ways: they can hold a larger, smarter model, and once requests queue up, they can run more copies side by side to serve more people at once.</p></details>
+    <details><summary>What happens when a machine leaves?</summary>
+      <p class="muted">If the rest can still hold the model, a reserve takes its place. If they cannot, the pool steps down to a smaller model that fits, and goes back up once enough memory returns. While at least two machines lend, the pool serves something.</p></details>
+    <details><summary>Why does a small computer rarely join the big model?</summary>
+      <p class="muted">A copy is only as fast as its slowest machine. A machine with little memory, or one on Wi-Fi, would slow the whole copy down, so it is kept for a smaller model or as a reserve until it helps.</p></details>
+    <p class="muted">More answers: <a href="/docs/faq.md">docs/faq.md</a>.</p>
   </section>
 </main>
 

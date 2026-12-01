@@ -467,3 +467,8 @@ footer a:hover { color: var(--teal); }
 .summary dd { margin: 2px 0 0; color: var(--ink); font-family: var(--mono); overflow-wrap: anywhere; }
 .page { padding-bottom: 24px; }
 @media (max-width: 640px) { .try { margin-top: 24px; padding: 20px; } .try h2 { font-size: 22px; } }
+
+/* FAQ on the join page */
+.faq details { border-top: 1px solid var(--line, rgba(127,127,127,.2)); padding: 10px 0; }
+.faq summary { cursor: pointer; font-weight: 500; }
+.faq details p { margin: 8px 0 0; }
