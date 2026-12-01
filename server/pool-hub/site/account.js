@@ -1,0 +1,150 @@
+// Balance page (pool-trust-and-balance A2): /node/<id> or /wallet/<mkw_…>,
+// read from GET /pool/v1/balance/<id>. Text only: everything is set with
+// textContent. Refreshes every 30 s.
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+  const raw = decodeURIComponent(location.pathname.split("/").filter(Boolean)[1] || "");
+  const api = `/pool/v1/balance/${encodeURIComponent(raw)}`;
+  $("api-link").href = api;
+
+  const dur = (s) => {
+    s = Math.max(0, Math.round(s || 0));
+    if (s < 3600) return `${Math.round(s / 60)} min`;
+    if (s < 86400 * 2) return `${(s / 3600).toFixed(1)} h`;
+    return `${(s / 86400).toFixed(1)} days`;
+  };
+  const ago = (t) => {
+    const s = Math.max(0, Date.now() / 1000 - t);
+    if (s < 90) return "just now";
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return new Date(t * 1000).toISOString().slice(0, 10);
+  };
+
+  function chart(days) {
+    const svg = $("chart");
+    svg.replaceChildren();
+    const ns = "http://www.w3.org/2000/svg";
+    // Thirty slots ending today, empty days included.
+    const today = Math.floor(Date.now() / 86400000);
+    const byDay = new Map(days.map((d) => [Math.floor(Date.parse(d.day) / 86400000), d]));
+    const slots = Array.from({ length: 30 }, (_, i) => byDay.get(today - 29 + i) || { earned: 0, spent: 0, day: new Date((today - 29 + i) * 86400000).toISOString().slice(0, 10) });
+    const max = Math.max(1, ...slots.map((d) => Math.max(d.earned, d.spent)));
+    const w = 600 / 30;
+    slots.forEach((d, i) => {
+      for (const [k, cls, dx] of [["earned", "earn", 0.12], ["spent", "spend", 0.52]]) {
+        const h = (d[k] / max) * 150;
+        if (!h) continue;
+        const r = document.createElementNS(ns, "rect");
+        r.setAttribute("x", (i + dx) * w); r.setAttribute("width", w * 0.36);
+        r.setAttribute("y", 158 - h); r.setAttribute("height", h);
+        r.setAttribute("class", cls);
+        const t = document.createElementNS(ns, "title");
+        t.textContent = `${d.day}: earned ${n(d.earned)}, spent ${n(d.spent)}`;
+        r.append(t);
+        svg.append(r);
+      }
+    });
+    const base = document.createElementNS(ns, "line");
+    base.setAttribute("x1", 0); base.setAttribute("x2", 600); base.setAttribute("y1", 158.5); base.setAttribute("y2", 158.5);
+    base.setAttribute("class", "base");
+    svg.append(base);
+    set("ax-from", slots[0].day); set("ax-to", "today");
+  }
+
+  function machine(m) {
+    const box = document.createElement("div");
+    box.className = "ac-m";
+    const head = document.createElement("div");
+    const dot = document.createElement("span");
+    dot.className = "dot" + (m.connected && m.lending ? " on" : "");
+    const name = document.createElement("b");
+    name.textContent = m.name;
+    const link = document.createElement("a");
+    link.href = `/node/${m.id}`; link.textContent = " " + m.id.slice(0, 12);
+    link.className = "mono";
+    head.append(dot, name, link);
+    const dl = document.createElement("dl");
+    const row = (k, v) => { if (v == null || v === "") return; const dt = document.createElement("dt"); dt.textContent = k; const dd = document.createElement("dd"); dd.textContent = v; dl.append(dt, dd); };
+    row("Now", !m.connected ? "offline" : m.serving ? `serving (${m.role || "member"})` : m.lending ? (m.why || "lending, waiting") : "collaboration off");
+    if (m.connected) row("Connected for", dur(m.connected_secs));
+    row("Earned", `${n(m.earned)} credits`);
+    row("Tokens served", n(m.tokens_served));
+    if (m.version) row("App", m.version);
+    box.append(head, dl);
+    return box;
+  }
+
+  function render(v) {
+    const wallet = v.kind === "wallet";
+    set("kind", wallet ? "Wallet" : "Machine");
+    document.title = `${wallet ? "Wallet" : "Machine"} balance · MeshKore LLM`;
+    set("title", wallet ? `Wallet ${v.id.slice(0, 16)}…` : (v.machine && v.machine.name) || v.id.slice(0, 12));
+    set("full-id", v.id);
+    const c = v.credits, t = v.totals;
+    set("t-balance", n(c.balance));
+    $("t-balance").classList.toggle("neg", c.balance < 0);
+    set("t-earned", n(c.earned + (c.merged_in || 0)));
+    set("t-earned-today", `${n(t.earned_today)} today`);
+    set("t-spent", n(c.spent));
+    set("t-online", dur(t.online_secs_30d));
+    set("t-served", `${n(t.served_requests_30d)} requests, ${n(t.served_tokens_30d)} tokens served`);
+    let state = "";
+    if (!wallet && v.machine) {
+      const m = v.machine;
+      state = !m.connected ? "Offline now." : m.serving ? `Serving now, as ${m.role || "member"} of a copy.` : m.lending ? `Lending, not in a copy: ${m.why || "waiting"}.` : "Connected, collaboration off.";
+      if (v.wallet) state += ` Earns into wallet ${v.wallet.slice(0, 16)}….`;
+    } else if (wallet) {
+      state = `${(v.machines || []).length} machine(s) earn into this wallet.`;
+    }
+    if (c.granted) state += ` Includes ${n(c.granted)} welcome credits.`;
+    set("state", state);
+    chart(v.days || []);
+
+    const body = $("recent");
+    body.replaceChildren();
+    if (!(v.recent || []).length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td"); td.colSpan = 5; td.className = "muted"; td.textContent = "Nothing yet.";
+      tr.append(td); body.append(tr);
+    }
+    for (const a of v.recent || []) {
+      const tr = document.createElement("tr");
+      const cells = [ago(a.t), a.kind === "served" ? "Served" : "Asked", n(a.requests), n(a.tokens), (a.kind === "served" ? "+" : "−") + n(a.credits)];
+      cells.forEach((x, i) => {
+        const td = document.createElement("td");
+        td.textContent = x;
+        if (i >= 2) td.className = "num";
+        if (i === 1 || i === 4) td.classList.add(a.kind);
+        tr.append(td);
+      });
+      body.append(tr);
+    }
+
+    const box = $("machines");
+    box.replaceChildren();
+    const ms = wallet ? v.machines || [] : v.machine ? [v.machine] : [];
+    set("machines-label", wallet ? "Machines earning into it" : "This machine");
+    if (!ms.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = "No machine earns into it yet."; box.append(p); }
+    ms.forEach((m) => box.append(machine(m)));
+  }
+
+  async function load() {
+    try {
+      const r = await fetch(api, { cache: "no-store" });
+      const v = await r.json();
+      if (!r.ok) throw new Error(v.error || `HTTP ${r.status}`);
+      $("err").classList.add("hidden");
+      render(v);
+    } catch (e) {
+      set("title", "Not found");
+      set("err", e.message);
+      $("err").classList.remove("hidden");
+    }
+  }
+  if (!raw) { set("title", "No id"); set("err", "Open /node/<your node id> or /wallet/<mkw_…>. The app's menu has a link to yours."); $("err").classList.remove("hidden"); return; }
+  load();
+  setInterval(load, 30000);
+})();

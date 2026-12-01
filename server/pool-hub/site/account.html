@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
+<title>Balance · MeshKore LLM</title>
+<meta name="description" content="What one machine or wallet earned and spent on the MeshKore collaborative LLM: balance, the last 30 days, latest activity.">
+<link rel="stylesheet" href="/style.css?v=3">
+<link rel="stylesheet" href="/account.css?v=1">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+  <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
+    <span class="logo" aria-hidden="true"></span>
+    <span class="brand-name">MeshKore LLM</span>
+    <span class="brand-sub">Balance</span>
+  </a>
+  <nav class="actions">
+    <a href="/">Network monitor</a>
+    <a href="/try">Try it</a>
+    <a href="/docs/credits.md">How credits work</a>
+  </nav>
+  </div>
+</header>
+
+<main class="wrap ac">
+  <section class="ac-head">
+    <p class="label" id="kind">Machine</p>
+    <h1 id="title">Loading…</h1>
+    <p class="muted mono ac-id" id="full-id"></p>
+    <p class="muted" id="state"></p>
+    <p class="error hidden" id="err" role="alert"></p>
+  </section>
+
+  <section class="ac-tiles" id="tiles" aria-label="Credits">
+    <div class="tl-card"><span class="ac-k">Balance</span><span class="ac-v num" id="t-balance">–</span><span class="ac-u">credits</span></div>
+    <div class="tl-card"><span class="ac-k">Earned</span><span class="ac-v num t-earn" id="t-earned">–</span><span class="ac-u" id="t-earned-today">serving others</span></div>
+    <div class="tl-card"><span class="ac-k">Spent</span><span class="ac-v num t-spend" id="t-spent">–</span><span class="ac-u">asking the pool</span></div>
+    <div class="tl-card"><span class="ac-k">Lending, 30 days</span><span class="ac-v num" id="t-online">–</span><span class="ac-u" id="t-served">–</span></div>
+  </section>
+
+  <section class="tl-card ac-chart">
+    <div class="ac-chart-head">
+      <p class="label">Last 30 days</p>
+      <span class="ac-legend"><i class="earn"></i>Earned <i class="spend"></i>Spent</span>
+    </div>
+    <svg id="chart" viewBox="0 0 600 160" preserveAspectRatio="none" role="img" aria-label="Credits earned and spent per day, last 30 days"></svg>
+    <div class="ac-axis"><span id="ax-from"></span><span id="ax-to"></span></div>
+  </section>
+
+  <div class="ac-cols">
+    <section class="tl-card">
+      <p class="label">Latest activity</p>
+      <p class="muted ac-note">Counts and tokens only. The pool never keeps what was asked or answered.</p>
+      <table class="ac-table"><thead><tr><th>When</th><th>What</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Credits</th></tr></thead><tbody id="recent"></tbody></table>
+    </section>
+    <section class="tl-card" id="machines-card">
+      <p class="label" id="machines-label">This machine</p>
+      <div id="machines"></div>
+    </section>
+  </div>
+
+  <p class="muted ac-foot">1 credit = 1 token, prompt plus answer. Credits are not money. Data: <a id="api-link" href="#">the JSON behind this page</a>.</p>
+</main>
+
+<script src="/account.js?v=1" defer></script>
+</body>
+</html>

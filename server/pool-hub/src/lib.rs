@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod balance;
 pub mod credits;
 pub mod demo;
 pub mod download;

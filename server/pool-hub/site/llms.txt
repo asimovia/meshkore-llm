@@ -34,6 +34,7 @@ up, run and use a node without a human filling anything in.
 - [Stats](https://llm.meshkore.com/pool/v1/stats): JSON with model, nodes, tokens per second, requests, capacity
 - [Events](https://llm.meshkore.com/pool/v1/events): the same JSON as server-sent events, every 2 s
 - [Status](https://llm.meshkore.com/pool/v1/status): short form
+- Balance of one machine or wallet: `GET https://llm.meshkore.com/pool/v1/balance/<node id or mkw_...>` (JSON, no key: balance, earned, spent, 30 days, latest activity); for humans `https://llm.meshkore.com/node/<node id>` and `/wallet/<mkw_...>`
 - [Try it](https://llm.meshkore.com/try): a demo page for humans, a few questions per hour (`POST /pool/v1/try` with `{"prompt": "..."}`). Not an API: to use the model, run a node, or call `POST /v1/chat/completions` here with a key we issue (see Use)
 
 ## Source

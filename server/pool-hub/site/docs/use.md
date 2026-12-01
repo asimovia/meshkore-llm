@@ -67,6 +67,14 @@ curl -s https://llm.meshkore.com/v1/chat/completions \
 | GET | `/v1/models` | The model the pool serves now |
 | GET | `/status` | This node: lending, budget, power pause, engine, pool state |
 
+## Your balance
+
+What this machine earned and spent: the app's menu ("Balance", "Open my
+dashboard"), the page `https://llm.meshkore.com/node/<node id>`, or
+`GET https://llm.meshkore.com/pool/v1/balance/<node id or mkw_...>` with no
+key. Details in [Credits](credits.md#where-to-see-your-balance). Asking
+through your own machine's loopback endpoint spends nothing.
+
 ## curl
 
 ```bash

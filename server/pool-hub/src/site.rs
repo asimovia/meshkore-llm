@@ -19,6 +19,9 @@ const LLMS_TXT: &str = include_str!("../site/llms.txt");
 const TRY_HTML: &str = include_str!("../site/try.html");
 const TRY_JS: &str = include_str!("../site/try.js");
 const TRY_CSS: &str = include_str!("../site/try.css");
+const ACCOUNT_HTML: &str = include_str!("../site/account.html");
+const ACCOUNT_JS: &str = include_str!("../site/account.js");
+const ACCOUNT_CSS: &str = include_str!("../site/account.css");
 const GET_HTML: &str = include_str!("../site/get.html");
 const GET_JS: &str = include_str!("../site/get.js");
 const INSTALL_SH: &str = include_str!("../site/install.sh");
@@ -64,6 +67,11 @@ pub fn router() -> Router<AppState> {
         .route("/cluster", get(|| async { page(INDEX_VERSIONED.as_str()) }))
         .route("/try", get(|| async { asset("text/html; charset=utf-8", TRY_HTML) }))
         .route("/try.js", get(|| async { asset("text/javascript; charset=utf-8", TRY_JS) }))
+        // One machine's or one wallet's balance (pool-trust-and-balance A2).
+        .route("/node/{id}", get(|| async { asset("text/html; charset=utf-8", ACCOUNT_HTML) }))
+        .route("/wallet/{id}", get(|| async { asset("text/html; charset=utf-8", ACCOUNT_HTML) }))
+        .route("/account.js", get(|| async { asset("text/javascript; charset=utf-8", ACCOUNT_JS) }))
+        .route("/account.css", get(|| async { asset("text/css; charset=utf-8", ACCOUNT_CSS) }))
         .route("/get", get(|| async { asset("text/html; charset=utf-8", GET_HTML) }))
         .route("/get.js", get(|| async { asset("text/javascript; charset=utf-8", GET_JS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))

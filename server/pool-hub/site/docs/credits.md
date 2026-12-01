@@ -38,6 +38,31 @@ Its balance is `GET /pool/v1/credits`, signed the same way. Issued keys
 (above) keep their plans. A lender's own machine uses the model on its
 loopback endpoint without spending.
 
+## Where to see your balance
+
+Three places, all reading the same ledger on the hub:
+
+- **The app.** The MeshKore LLM menu (Mac and Windows) shows
+  "Balance: N credits" and what the machine earned today. "Open my
+  dashboard" opens the web page below for this machine (app 0.1.36 and
+  later).
+- **The web.** `https://llm.meshkore.com/node/<node id>` for one machine,
+  `https://llm.meshkore.com/wallet/mkw_<hex>` for a wallet: balance,
+  earned, spent, the last 30 days as a chart, and the latest activity.
+  Eight or more characters of a node id are enough when they name one
+  machine.
+- **The API.** `GET https://llm.meshkore.com/pool/v1/balance/<node id or
+  mkw_...>`, no key needed. JSON with `credits` (granted, earned, spent,
+  balance), `totals` (requests and tokens served, time lending, earned
+  today), `days` (one row per UTC day, 30 days) and `recent` (latest
+  activity).
+
+These pages are public, like the network monitor: anyone with the id sees
+the same numbers. They hold counts and tokens only, never what was asked or
+answered, and no name or address. The node id is the machine's public key;
+the app's dashboard link carries it, and the machine's own endpoint
+`GET http://127.0.0.1:17080/status` returns it as `node_id`.
+
 ## Wallets
 
 A wallet is a key pair; its public key, written `mkw_` and 64 hex

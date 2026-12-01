@@ -281,6 +281,8 @@ pub struct PoolHub {
     pub ledger: crate::credits::Ledger,
     /// What the pool did over the last hours and days (dashboard).
     pub history: crate::history::History,
+    /// When lending time was last added to the ledger's daily rows.
+    uptime_at: Mutex<Option<Instant>>,
 }
 
 /// How long a link measurement counts for placement. A node kept out for
@@ -910,6 +912,7 @@ impl PoolHub {
             relay: Arc::new(crate::relay::Relay::default()),
             ledger,
             history: crate::history::History::open(cfg_history, unix_now()),
+            uptime_at: Mutex::new(None),
         }
     }
 
@@ -1271,7 +1274,7 @@ impl PoolHub {
                 // was credited by the earlier hub.
                 if !(first && g.id < first_gen) {
                     let shares: Vec<(String, u64)> = g.plan.members.iter().map(|m| (m.node_id.clone(), m.share_bytes)).collect();
-                    self.ledger.credit(&shares, crate::credits::earned_tokens(served, d_in, earn_prompt()));
+                    self.ledger.credit_at(&shares, crate::credits::earned_tokens(served, d_in, earn_prompt()), d_req, unix_now());
                 }
                 // A head that holds requests does RPC round trips for every
                 // token. None at all for `hung_after` means its engine is
@@ -1535,7 +1538,25 @@ impl PoolHub {
             inner.benched_until.insert(id, now + self.cfg.failure_cooldown);
         }
         self.reconcile(&mut inner, now);
+        // Lending time for the daily rows (pool-trust-and-balance A1): the
+        // machines connected and lending since the last tick. A gap longer
+        // than a minute (the hub was stopped) is not counted.
+        let lending: Vec<String> =
+            inner.nodes.iter().filter(|(_, n)| n.lending && n.paused.is_none() && n.away_since.is_none()).map(|(id, _)| id.clone()).collect();
         drop(inner);
+        let secs = {
+            let mut at = self.uptime_at.lock().unwrap();
+            let secs = at.map_or(0, |t| now.duration_since(t).as_secs());
+            *at = match *at {
+                // Advance by whole seconds so the fractions add up.
+                Some(t) if secs <= 60 => Some(t + Duration::from_secs(secs)),
+                _ => Some(now),
+            };
+            secs
+        };
+        if secs <= 60 {
+            self.ledger.online(&lending, secs, unix_now());
+        }
 
         let wall = unix_now();
         self.replay.lock().unwrap().retain(|_, expires| *expires > wall);

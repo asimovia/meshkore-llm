@@ -353,6 +353,90 @@ pub struct LedgerData {
     pub bindings: HashMap<String, Binding>,
     #[serde(default)]
     pub wallets: HashMap<String, WalletBook>,
+    /// Per node or wallet (bare hex): one row per UTC day, the last
+    /// [`DAYS_KEPT`] days (pool-trust-and-balance A1). Counts only.
+    #[serde(default)]
+    pub days: HashMap<String, std::collections::BTreeMap<u64, DayRow>>,
+    /// Per node or wallet: its latest activity, newest last, at most
+    /// [`RECENT_KEPT`]. Counts and tokens, never content.
+    #[serde(default)]
+    pub recent: HashMap<String, std::collections::VecDeque<Activity>>,
+}
+
+/// Days of history kept per node and wallet.
+pub const DAYS_KEPT: u64 = 30;
+/// Latest activity lines kept per node and wallet.
+pub const RECENT_KEPT: usize = 20;
+/// Activity of one kind closer than this to the last line joins it: a head
+/// reports every few seconds, and one answer is one line.
+pub const RECENT_JOIN_SECS: u64 = 60;
+
+/// One UTC day of a node or a wallet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DayRow {
+    /// Credits earned (weighted by the share held, as in [`NodeCredit`]).
+    #[serde(default)]
+    pub earned: f64,
+    /// Credits spent asking (prompt plus answer tokens).
+    #[serde(default)]
+    pub spent: u64,
+    /// Tokens of the copies it served in, unweighted.
+    #[serde(default)]
+    pub served_tokens: u64,
+    /// Requests its copies finished.
+    #[serde(default)]
+    pub served_requests: u64,
+    /// Requests it asked.
+    #[serde(default)]
+    pub asked_requests: u64,
+    /// Seconds connected and lending.
+    #[serde(default)]
+    pub online_secs: u64,
+}
+
+/// One line of latest activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Activity {
+    /// Unix seconds of the last report folded into this line.
+    pub t: u64,
+    /// `served` (its copy answered) or `asked` (it spent).
+    pub kind: String,
+    pub requests: u64,
+    pub tokens: u64,
+    /// Credits it earned (served) or spent (asked).
+    pub credits: f64,
+}
+
+/// The public account of a node or a wallet (`GET /pool/v1/balance/{id}`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Statement {
+    pub credits: Balance,
+    pub days: Vec<(u64, DayRow)>,
+    pub recent: Vec<Activity>,
+}
+
+fn day_row<'a>(data: &'a mut LedgerData, id: &str, unix_secs: u64) -> &'a mut DayRow {
+    let today = utc_day(unix_secs);
+    let rows = data.days.entry(id.to_string()).or_default();
+    while rows.first_key_value().is_some_and(|(d, _)| *d + DAYS_KEPT <= today) {
+        rows.pop_first();
+    }
+    rows.entry(today).or_default()
+}
+
+fn note(data: &mut LedgerData, id: &str, kind: &str, requests: u64, tokens: u64, credits: f64, unix_secs: u64) {
+    let lines = data.recent.entry(id.to_string()).or_default();
+    if let Some(last) = lines.back_mut().filter(|l| l.kind == kind && unix_secs < l.t + RECENT_JOIN_SECS) {
+        last.t = unix_secs;
+        last.requests += requests;
+        last.tokens += tokens;
+        last.credits += credits;
+        return;
+    }
+    lines.push_back(Activity { t: unix_secs, kind: kind.to_string(), requests, tokens, credits });
+    while lines.len() > RECENT_KEPT {
+        lines.pop_front();
+    }
 }
 
 /// Why a request is refused before it queues.
@@ -421,6 +505,18 @@ impl Ledger {
     /// One answered request of `holder`.
     pub fn spend(&self, holder: &str, prompt: u64, completion: u64, unix_secs: u64) {
         let mut st = self.state.lock().unwrap();
+        // The public statement of whoever pays: the signing key, or the
+        // wallet an issued key is bound to.
+        let payer = holder
+            .strip_prefix(ACCOUNT_PREFIX)
+            .map(str::to_string)
+            .or_else(|| self.key_wallets.lock().unwrap().get(holder).cloned());
+        if let Some(payer) = payer {
+            let row = day_row(&mut st.0, &payer, unix_secs);
+            row.spent += prompt + completion;
+            row.asked_requests += 1;
+            note(&mut st.0, &payer, "asked", 1, prompt + completion, (prompt + completion) as f64, unix_secs);
+        }
         let u = st.0.keys.entry(holder.to_string()).or_default();
         let today = utc_day(unix_secs);
         if u.day != today {
@@ -549,14 +645,32 @@ impl Ledger {
     /// `tokens` produced by a cluster whose members held `shares` bytes
     /// each (head first): every member earns its share of them.
     pub fn credit(&self, shares: &[(String, u64)], tokens: u64) {
+        self.credit_at(shares, tokens, 0, crate::hub::unix_now());
+    }
+
+    /// [`Self::credit`], with the requests the copy finished in this report
+    /// and the time, for the daily rows and the latest activity.
+    pub fn credit_at(&self, shares: &[(String, u64)], tokens: u64, requests: u64, unix_secs: u64) {
         let total: u64 = shares.iter().map(|(_, b)| b).sum();
-        if tokens == 0 || total == 0 {
+        if (tokens == 0 && requests == 0) || total == 0 {
             return;
         }
         let mut st = self.state.lock().unwrap();
         for (i, (node, bytes)) in shares.iter().enumerate() {
             let share = tokens as f64 * *bytes as f64 / total as f64;
             let wallet = Self::wallet_in(&st.0, node);
+            let row = day_row(&mut st.0, node, unix_secs);
+            row.earned += share;
+            row.served_tokens += tokens;
+            row.served_requests += requests;
+            note(&mut st.0, node, "served", requests, tokens, share, unix_secs);
+            if wallet != *node {
+                let row = day_row(&mut st.0, &wallet, unix_secs);
+                row.earned += share;
+                row.served_tokens += tokens;
+                row.served_requests += requests;
+                note(&mut st.0, &wallet, "served", requests, tokens, share, unix_secs);
+            }
             let c = st.0.nodes.entry(node.clone()).or_default();
             c.credits += share;
             c.tokens_served += tokens;
@@ -620,6 +734,53 @@ impl Ledger {
     /// it), plus merges in, minus merges out and what it spent.
     pub fn balance(&self, pubkey: &str) -> Balance {
         Self::balance_in(&self.state.lock().unwrap().0, pubkey)
+    }
+
+    /// Seconds `nodes` were connected and lending. Kept in memory and
+    /// written with the next change (or at stop): uptime alone never makes
+    /// the hub write its ledger.
+    pub fn online(&self, nodes: &[String], secs: u64, unix_secs: u64) {
+        if secs == 0 || nodes.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        for node in nodes {
+            day_row(&mut st.0, node, unix_secs).online_secs += secs;
+        }
+    }
+
+    /// The public statement of a node or a wallet (bare hex): its balance,
+    /// its last 30 days, oldest first, and its latest activity, newest
+    /// first. `None` when the ledger has never seen it.
+    pub fn statement(&self, id: &str, unix_secs: u64) -> Option<Statement> {
+        let st = self.state.lock().unwrap();
+        let d = &st.0;
+        let known = d.nodes.contains_key(id) || d.wallets.contains_key(id) || d.accounts.contains_key(id) || d.days.contains_key(id);
+        if !known {
+            return None;
+        }
+        let today = utc_day(unix_secs);
+        let days = d
+            .days
+            .get(id)
+            .map(|rows| rows.iter().filter(|(day, _)| *day + DAYS_KEPT > today).map(|(k, v)| (*k, v.clone())).collect())
+            .unwrap_or_default();
+        let recent = d.recent.get(id).map(|l| l.iter().rev().cloned().collect()).unwrap_or_default();
+        Some(Statement { credits: Self::balance_in(d, id), days, recent })
+    }
+
+    /// The full id of the node or wallet that `prefix` (at least 8 hex
+    /// characters) names, when exactly one does.
+    pub fn resolve(&self, prefix: &str) -> Option<String> {
+        let p = prefix.trim().to_ascii_lowercase();
+        if p.len() < 8 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let st = self.state.lock().unwrap();
+        let d = &st.0;
+        let mut hits: std::collections::BTreeSet<&String> = d.nodes.keys().chain(d.wallets.keys()).chain(d.days.keys()).filter(|k| k.starts_with(&p)).collect();
+        hits.extend(d.accounts.keys().filter(|k| k.starts_with(&p)));
+        (hits.len() == 1).then(|| hits.into_iter().next().unwrap().clone())
     }
 
     /// The nodes that earn into `wallet` now, with what each earned in all.
@@ -707,6 +868,54 @@ impl UsageMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pool-trust-and-balance A1: a machine's statement has one row per
+    /// day, its latest activity, its lending time, and what its wallet
+    /// sees. Negative controls: an id the ledger never saw has no
+    /// statement; a prefix that names two machines names none; rows older
+    /// than 30 days drop off.
+    #[test]
+    fn statement_keeps_days_activity_and_uptime() {
+        let l = Ledger::open(None);
+        let (a, b) = ("aa11bb22".repeat(8), "aa11bb33".repeat(8));
+        let day = 20_000 * 86_400;
+        assert!(l.statement(&a, day).is_none(), "never seen: no statement");
+        l.bind(&b, Some(&"ee".repeat(32)), 0);
+        l.credit_at(&[(a.clone(), 3), (b.clone(), 1)], 1000, 1, day + 10);
+        l.credit_at(&[(a.clone(), 3), (b.clone(), 1)], 200, 0, day + 30); // same answer, later report
+        l.credit_at(&[(a.clone(), 3), (b.clone(), 1)], 400, 1, day + 500); // next answer
+        l.online(std::slice::from_ref(&a), 90, day + 600);
+        l.spend(&account_holder(&a), 100, 20, day + 700);
+        let s = l.statement(&a, day + 800).unwrap();
+        assert_eq!(s.days.len(), 1);
+        let r = &s.days[0].1;
+        assert_eq!((r.earned.round() as u64, r.served_tokens, r.served_requests, r.online_secs), (1200, 1600, 2, 90));
+        assert_eq!((r.spent, r.asked_requests), (120, 1));
+        let kinds: Vec<(&str, u64, u64)> = s.recent.iter().map(|x| (x.kind.as_str(), x.requests, x.tokens)).collect();
+        assert_eq!(kinds, vec![("asked", 1, 120), ("served", 1, 400), ("served", 1, 1200)], "newest first; reports of one answer join");
+        assert_eq!(s.credits.balance, 1200 - 120);
+        // The wallet b names sees what b earned.
+        let w = l.statement(&"ee".repeat(32), day + 800).unwrap();
+        assert_eq!(w.days[0].1.earned.round() as u64, 400);
+        assert_eq!(w.credits.earned, 400);
+        // Prefixes: unique names one, shared names none, short is refused.
+        assert_eq!(l.resolve(&a[..12]), Some(a.clone()));
+        assert_eq!(l.resolve("aa11bb2"), None, "under 8 characters");
+        assert_eq!(l.resolve("aa11bb"), None);
+        assert_eq!(l.resolve(&format!("{}", &a[..6])), None);
+        assert_eq!(l.resolve("aa11bb2"), None);
+        l.credit_at(&[("aa11bb22ff".to_string() + &"0".repeat(54), 1)], 5, 0, day);
+        assert_eq!(l.resolve("aa11bb22"), None, "two machines share the prefix");
+        // Thirty days later the old row is gone.
+        l.online(std::slice::from_ref(&a), 5, day + 30 * 86_400);
+        let later = l.statement(&a, day + 30 * 86_400).unwrap();
+        assert_eq!(later.days.len(), 1);
+        assert_eq!(later.days[0].1.online_secs, 5);
+        // Uptime alone does not mark the ledger for writing.
+        let quiet = Ledger::open(None);
+        quiet.online(std::slice::from_ref(&a), 5, day);
+        assert!(!quiet.state.lock().unwrap().1);
+    }
 
     /// POOL46: a signed caller's balance is grant + earned - spent, and the
     /// grant happens once. Negative control: a second grant changes nothing,
