@@ -61,8 +61,11 @@ anything you would not post publicly.
   welcome packages once per network, and credits earned only by serving
   limit the damage. Earnings that only count after checks pass (POOL66)
   will close most of the rest.
-- **Traffic through the hub.** Each link is TLS between a node and the hub,
-  so the network cannot read it, but the hub relays clear bytes. Planned:
+- **Traffic through the hub.** When two machines of a copy can reach each
+  other, the head talks to the worker over a direct QUIC link keyed by both
+  machines' keys: end to end, even through our relay. Otherwise the link
+  is TLS between each node and the hub, so the network cannot read it, but
+  the hub relays clear bytes. Planned:
   end-to-end encryption between the two nodes of a link and from caller
   to head (Noise, keys derived from each node's identity), so the hub only
   copies ciphertext (POOL65).
