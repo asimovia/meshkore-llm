@@ -40,8 +40,18 @@ const SILENT_POLLS: u32 = 3;
 /// Long enough for the engines to stop; the node gives each one 10 s.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(25);
 const LOG_ROTATE_BYTES: u64 = 20 * 1024 * 1024;
+/// Polls an alert must last before it shows (about 9 s).
+const ALERT_POLLS: u32 = 3;
 
 struct Items {
+    menu: Menu<Wry>,
+    /// The alert line (POOL58), in the menu only while there is an alert.
+    alert: MenuItem<Wry>,
+    /// The alert being shown, and the one seen on the last polls with how
+    /// many polls in a row: an alert shows after `ALERT_POLLS`, so a node
+    /// still connecting does not flash red.
+    alert_state: Mutex<(Option<status::Alert>, Option<status::Alert>, u32)>,
+    models_dir: Mutex<Option<String>>,
     this_machine: MenuItem<Wry>,
     pool: MenuItem<Wry>,
     lend: CheckMenuItem<Wry>,
@@ -161,6 +171,19 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
     if s.is_none() && app.state::<Node>().error.lock().unwrap().is_some() {
         view.this_machine = "The node did not start, see the log".into();
     }
+    let alert = if s.is_none() && app.state::<Node>().error.lock().unwrap().is_some() {
+        Some(status::Alert {
+            level: status::Level::Problem,
+            kind: status::AlertKind::Log,
+            text: "⚠ The node did not start. Click to open the log".into(),
+        })
+    } else {
+        view.alert.clone()
+    };
+    if let Some(dir) = s.and_then(|s| s["disk"]["models_dir"].as_str()) {
+        *items.models_dir.lock().unwrap() = Some(dir.to_string());
+    }
+    show_alert(app, &items, alert);
     let _ = items.this_machine.set_text(view.this_machine);
     let _ = items.pool.set_text(view.pool);
     let _ = items.lend.set_enabled(s.is_some());
@@ -173,6 +196,53 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
         let _ = item.set_enabled(s.is_some());
         let _ = item.set_checked(view.share_pct == Some(*pct));
     }
+}
+
+/// Show `alert` once it has lasted `ALERT_POLLS` polls: the first menu line,
+/// and a red icon for a problem. Clears both when it goes.
+fn show_alert(app: &AppHandle, items: &Items, alert: Option<status::Alert>) {
+    let mut st = items.alert_state.lock().unwrap();
+    let (shown, seen, polls) = &mut *st;
+    if *seen == alert {
+        *polls += 1;
+    } else {
+        *seen = alert.clone();
+        *polls = 1;
+    }
+    // A cleared alert goes at once; a new one waits.
+    let want = if alert.is_none() { None } else if *polls >= ALERT_POLLS { alert } else { return };
+    if *shown == want {
+        return;
+    }
+    let was_shown = shown.is_some();
+    let red = want.as_ref().is_some_and(|a| a.level == status::Level::Problem);
+    match &want {
+        Some(a) => {
+            let _ = items.alert.set_text(&a.text);
+            if !was_shown {
+                let _ = items.menu.insert(&items.alert, 0);
+            }
+        }
+        None => {
+            let _ = items.menu.remove(&items.alert);
+        }
+    }
+    if let Some(tray) = app.tray_by_id("hyverk") {
+        let icon = if red { Image::from_bytes(include_bytes!("../icons/tray-alert.png")) } else { normal_icon() };
+        if let Ok(icon) = icon {
+            let _ = tray.set_icon(Some(icon));
+            let _ = tray.set_icon_as_template(cfg!(target_os = "macos") && !red);
+        }
+        let _ = tray.set_tooltip(Some(want.as_ref().map(|a| format!("MeshKore LLM: {}", a.text.trim_start_matches("⚠ "))).unwrap_or_else(|| "MeshKore LLM".into())));
+    }
+    *shown = want;
+}
+
+fn normal_icon() -> tauri::Result<Image<'static>> {
+    #[cfg(target_os = "macos")]
+    return Image::from_bytes(include_bytes!("../icons/tray.png"));
+    #[cfg(not(target_os = "macos"))]
+    return Image::from_bytes(include_bytes!("../icons/tray-color.png"));
 }
 
 fn on_menu(app: &AppHandle, event: MenuEvent) {
@@ -192,6 +262,29 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             "pause_low_power" => {
                 let on = items.pause_on_low_power.is_checked().unwrap_or(false);
                 post("/control/settings", json!({ "pause_on_low_power": on })).await;
+            }
+            "alert" => {
+                let kind = items.alert_state.lock().unwrap().0.as_ref().map(|a| a.kind);
+                match kind {
+                    Some(status::AlertKind::TurnOn) => {
+                        post("/control/settings", json!({ "lending": true })).await;
+                    }
+                    Some(status::AlertKind::Disk) => {
+                        // Where the models live: the owner sees what fills it.
+                        let dir = items.models_dir.lock().unwrap().clone();
+                        if let Some(d) = dir {
+                            let _ = app.opener().open_path(d, None::<&str>);
+                        }
+                    }
+                    Some(status::AlertKind::Network) => {
+                        let _ = app.opener().open_url(hub_url(), None::<&str>);
+                    }
+                    Some(status::AlertKind::Log) | None => {
+                        if let Some(p) = log_path(&app) {
+                            let _ = app.opener().reveal_item_in_dir(p);
+                        }
+                    }
+                }
             }
             "dashboard" => {
                 let _ = app.opener().open_url(hub_url(), None::<&str>);
@@ -228,6 +321,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let alert = MenuItem::with_id(app, "alert", "", true, None::<&str>)?;
     let this_machine = MenuItem::with_id(app, "this", "Starting the node", false, None::<&str>)?;
     let pool = MenuItem::with_id(app, "pool", "Pool: connecting", false, None::<&str>)?;
     let lend_label = if STORE { "Collaborate on large models" } else { "Lend this computer" };
@@ -281,20 +375,28 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     entries.extend([&updates as &dyn tauri::menu::IsMenuItem<Wry>, &s3, &quit]);
     let menu = Menu::with_items(app, &entries)?;
 
-    #[cfg(target_os = "macos")]
-    let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
-    #[cfg(not(target_os = "macos"))]
-    let icon = Image::from_bytes(include_bytes!("../icons/tray-color.png"))?;
+    let icon = normal_icon()?;
     TrayIconBuilder::with_id("hyverk")
         .icon(icon)
         .icon_as_template(cfg!(target_os = "macos"))
         .tooltip("MeshKore LLM")
-        .menu(&menu)
+        .menu(&menu.clone())
         .show_menu_on_left_click(true)
         .on_menu_event(on_menu)
         .build(app)?;
 
-    app.manage(Items { this_machine, pool, lend, pause_on_battery, pause_on_low_power, shares });
+    app.manage(Items {
+        menu,
+        alert,
+        alert_state: Mutex::new((None, None, 0)),
+        models_dir: Mutex::new(None),
+        this_machine,
+        pool,
+        lend,
+        pause_on_battery,
+        pause_on_low_power,
+        shares,
+    });
     Ok(())
 }
 
@@ -339,8 +441,26 @@ fn main() {
                 .path()
                 .app_config_dir()
                 .ok()
-                .map(|d| first_login_default(&d))
+                .map(|d| first_time(&d, "login-default-set"))
                 .unwrap_or(false);
+            // Lending starts on (operator, 2026-12-01): owners install the
+            // app to take part and do not look for a switch. Once per
+            // machine, also on machines that installed an earlier build
+            // with it off; an owner who turns it off later keeps it off.
+            // The store builds keep it off and show "Click to turn it on"
+            // on the first line (review guidelines want an explicit choice).
+            let lend_first = !STORE
+                && app.path().app_config_dir().ok().map(|d| first_time(&d, "lend-default-set")).unwrap_or(false);
+            if lend_first {
+                tauri::async_runtime::spawn(async {
+                    for _ in 0..60 {
+                        if post("/control/settings", json!({ "lending": true })).await {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
+            }
             #[cfg(not(feature = "store"))]
             {
                 // The login item names the app and its path: drop the one from
@@ -402,10 +522,11 @@ fn main() {
         });
 }
 
-/// Marks that the first run already set "Start at login" (POOL36). True
-/// only the first time, so the owner's later choice stands.
-fn first_login_default(config_dir: &std::path::Path) -> bool {
-    let marker = config_dir.join("login-default-set");
+/// True only the first time it is asked for `marker` on this machine (a
+/// file in the app's config folder), so the owner's later choice stands:
+/// "Start at login" (POOL36) and lending on (POOL58).
+fn first_time(config_dir: &std::path::Path, marker: &str) -> bool {
+    let marker = config_dir.join(marker);
     if marker.exists() {
         return false;
     }
@@ -422,8 +543,10 @@ mod tests {
     fn login_start_is_set_once() {
         let dir = std::env::temp_dir().join(format!("hyverk-tray-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(first_login_default(&dir));
-        assert!(!first_login_default(&dir));
+        assert!(first_time(&dir, "login-default-set"));
+        assert!(!first_time(&dir, "login-default-set"));
+        assert!(first_time(&dir, "lend-default-set"), "each default is set once on its own");
+        assert!(!first_time(&dir, "lend-default-set"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

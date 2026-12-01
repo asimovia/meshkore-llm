@@ -10,6 +10,33 @@ pub struct View {
     pub pause_on_battery: bool,
     pub pause_on_low_power: bool,
     pub share_pct: Option<u8>,
+    /// Something the owner should know or fix, shown on the menu's first
+    /// line; a `Problem` also turns the icon red (POOL58).
+    pub alert: Option<Alert>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub level: Level,
+    pub kind: AlertKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Level {
+    /// The menu line only: a choice of the owner, such as lending off.
+    Notice,
+    /// The menu line and a red icon: the machine cannot take part.
+    Problem,
+}
+
+/// What clicking the alert line does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlertKind {
+    TurnOn,
+    Disk,
+    Log,
+    Network,
 }
 
 /// The store builds (POOL50) describe the feature as collaborating on large
@@ -29,6 +56,7 @@ pub fn summarize(s: Option<&Value>) -> View {
             pause_on_battery: true,
             pause_on_low_power: false,
             share_pct: None,
+            alert: None,
         };
     };
     let lending = s["lending"].as_bool().unwrap_or(false);
@@ -83,7 +111,35 @@ pub fn summarize(s: Option<&Value>) -> View {
     };
 
     let share_pct = s["memory_fraction"].as_f64().map(|f| (f * 100.0).round() as u8);
-    View { this_machine, pool, lending, pause_on_battery, pause_on_low_power, share_pct }
+    let alert = alert_of(s, lending);
+    View { this_machine, pool, lending, pause_on_battery, pause_on_low_power, share_pct, alert }
+}
+
+/// The most important thing the owner should act on, if any. Order: what
+/// stops the machine taking part first, the owner's own choice last.
+fn alert_of(s: &Value, lending: bool) -> Option<Alert> {
+    let problem = |kind, text: String| Some(Alert { level: Level::Problem, kind, text });
+    if s["engine"]["state"]["state"].as_str() == Some("failed") {
+        return problem(AlertKind::Log, "⚠ The engine failed. Click to open the node log".into());
+    }
+    let d = &s["disk_short"];
+    if d.is_object() && !d["over_link"].as_bool().unwrap_or(false) {
+        let needs = d["needs_free_bytes"].as_u64().unwrap_or(0);
+        let free = d["free_bytes"].as_u64().unwrap_or(0);
+        let volume = d["volume"].as_str().filter(|v| !v.is_empty()).unwrap_or("this disk");
+        return problem(
+            AlertKind::Disk,
+            format!("⚠ Not enough disk for the model: free {} more on {volume}", gb(needs.saturating_sub(free).max(1_000_000_000))),
+        );
+    }
+    if lending && s["pool"].is_null() {
+        return problem(AlertKind::Network, "⚠ Cannot reach the pool. Check the internet connection".into());
+    }
+    if !lending {
+        let text = if STORE { "Collaboration is off. Click to turn it on" } else { "Lending is off. Click to turn it on" };
+        return Some(Alert { level: Level::Notice, kind: AlertKind::TurnOn, text: text.into() });
+    }
+    None
 }
 
 #[cfg(test)]
@@ -135,6 +191,28 @@ mod tests {
         let v = summarize(Some(&s));
         let want = if STORE { ("Off", "Pool: idle, 0 GB ready") } else { ("Not lending", "Pool: idle, 0 GB offered") };
         assert_eq!((v.this_machine.as_str(), v.pool.as_str()), want);
+    }
+
+    /// POOL58: each problem has its alert, and a healthy node has none.
+    #[test]
+    fn alerts() {
+        let healthy = json!({ "lending": true, "engine": { "state": { "state": "ready" } }, "budget_bytes": 1, "pool": { "state": "serving" } });
+        assert_eq!(summarize(Some(&healthy)).alert, None, "negative control");
+        let disk = json!({ "lending": true, "pool": { "state": "idle" },
+            "disk_short": { "needs_free_bytes": 87_000_000_000u64, "free_bytes": 29_000_000_000u64, "volume": "C:" } });
+        let a = summarize(Some(&disk)).alert.expect("disk alert");
+        assert_eq!((a.level, a.kind), (Level::Problem, AlertKind::Disk));
+        assert_eq!(a.text, "⚠ Not enough disk for the model: free 58 GB more on C:");
+        let over_link = json!({ "lending": true, "pool": { "state": "serving" },
+            "disk_short": { "needs_free_bytes": 1, "volume": "C:", "over_link": true } });
+        assert_eq!(summarize(Some(&over_link)).alert, None, "serving over the link is not a fault");
+        let off = json!({ "lending": false, "pool": { "state": "idle" } });
+        let a = summarize(Some(&off)).alert.expect("off");
+        assert_eq!((a.level, a.kind), (Level::Notice, AlertKind::TurnOn));
+        let failed = json!({ "lending": true, "engine": { "state": { "state": "failed" } }, "pool": null });
+        assert_eq!(summarize(Some(&failed)).alert.unwrap().kind, AlertKind::Log, "a failed engine comes first");
+        let offline = json!({ "lending": true, "pool": null });
+        assert_eq!(summarize(Some(&offline)).alert.unwrap().kind, AlertKind::Network);
     }
 
     #[test]

@@ -280,6 +280,9 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "links": links_view(rt.head_ctx().as_deref()),
         "pool": rt.pool_status().await,
         "disk": super::models::disk_report(&rt.state_dir.models()),
+        // The disk cannot hold the model: what its owner must free (the
+        // app shows it as an alert, POOL58).
+        "disk_short": super::models::disk_short(),
         "update": rt.updates.status.lock().unwrap().clone(),
         "logs": logs_view(&rt),
     }))
