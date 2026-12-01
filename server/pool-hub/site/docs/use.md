@@ -147,6 +147,8 @@ needs and the fewest machines it runs on.
 
 ## What the head machine sees
 
-Your prompt and the answer are visible to the head machine (it runs the
-engine) and pass through the hub. Workers see intermediate activations, not
-text. Do not send secrets. See [Security](security.md).
+The open pool is not private. Your prompt and the answer are visible to
+the head machine (it runs the engine) and pass through the hub. Workers see
+intermediate activations, which can often be turned back into text. Do not
+send secrets. The threat model, what is guaranteed and what is not, is in
+[Security](security.md).

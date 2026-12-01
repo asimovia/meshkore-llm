@@ -1,8 +1,75 @@
 # Security
 
 The pool is open: anyone can run a node. The design assumes some nodes are
-hostile and some callers want free compute. This page lists what is
-protected, how, and what is not solved yet.
+hostile and some callers want free compute. This page says plainly what is
+guaranteed, what is only made harder, and what cannot be solved on
+machines we do not control.
+
+## The short version
+
+**The open pool is not private.** The machine that runs your request (the
+head) sees your prompt and the answer in clear text, in its memory. A
+hostile owner can read it, keep it, or change the answer. No software on
+that machine can stop its owner; only hardware attestation (a TEE such as
+confidential-computing GPUs) could, and ordinary home machines do not have
+it. Do not send the open pool anything you would not post publicly.
+
+For sensitive work, run your own node and ask through its loopback
+endpoint with your own machines in the copy, or wait for the trusted tier
+below.
+
+## Threat model
+
+### Guaranteed (by cryptography or by our own code)
+
+- **Nobody can be another machine.** A node is an Ed25519 key; every call
+  it makes is signed, timestamped and single-use (details below).
+- **Nobody can make your machine run arbitrary code or files.** A node
+  runs only models from its built-in catalog, checked by size and sha256,
+  and only the llama.cpp build its release names, checked by sha256. The hub
+  names a model; it cannot hand a node a file.
+- **Nothing on your machine listens on the internet.** The engines and the
+  local API bind to loopback; all traffic goes out through links your node
+  opens.
+- **Updates are signed.** The app and the node only install releases signed
+  with the release key (`/release-key.pub`).
+- **The pool keeps no prompts or answers.** The hub logs request sizes and
+  token counts, never content. The Try it page stores nothing. Balances and
+  history pages hold counts only.
+
+### Mitigated (made harder, not impossible)
+
+- **A worker sees activations, not text.** Workers hold a range of layers
+  and receive the hidden states between them. That is not the prompt, but
+  research shows early-layer activations can often be turned back into
+  text: treat a worker as able to read too.
+- **Wrong or slow answers.** A hostile head or worker can return garbage
+  or alter its share of the model. Today the hub benches machines that
+  stall or break copies. Planned: the hub replays a sample of requests on
+  trusted machines and compares the tokens; a mismatch quarantines the
+  machine and forfeits its unchecked credits (POOL66).
+- **Free identities (sybils).** Keys cost nothing. Per-address limits,
+  welcome packages once per network, and credits earned only by serving
+  limit the damage. Earnings that only count after checks pass (POOL66)
+  will close most of the rest.
+- **Traffic through the hub.** Each link is TLS between a node and the hub,
+  so the network cannot read it, but the hub relays clear bytes. Planned:
+  end-to-end encryption between the two nodes of a link and from caller
+  to head (Noise, keys derived from each node's identity), so the hub only
+  copies ciphertext (POOL65).
+
+### Not solvable without hardware attestation
+
+- The head reads the prompt and the answer in its RAM.
+- Any machine in a copy can log what passes through it, or run a modified
+  node that does.
+- A machine can lie about what hardware it has or what it ran, and can
+  only be caught by checking its output (above), not prevented.
+
+What we will offer instead is a choice: a **trusted tier**
+(`"privacy": "trusted"` in a request) served only by machines we run or
+admit after review, for callers who need it (POOL67). The open pool stays
+open, and documented as not private.
 
 ## Identity
 
@@ -71,17 +138,17 @@ checked. A hub cannot make a node download or run an arbitrary file.
 
 ## Known gaps
 
-These are not solved and are on the roadmap:
+Open now, each with its roadmap task:
 
-- **Privacy.** Prompts and answers are visible to the head machine and to
-  the hub, which relays the bytes. Links are encrypted between each node
-  and the hub, not end to end. Do not send secrets.
-- **Honest compute.** A hostile head or worker can return wrong output or
-  slow the split down. There is no verification of results yet.
-- **Many identities.** Keys are free, so per-node limits do not stop one
-  person running many nodes from many addresses.
-- **Fair use.** Using the pool is not tied to lending yet. Credits will
-  close that; see [Credits](credits.md).
+- **Privacy.** See the threat model: the head and the hub see clear text
+  today. End-to-end links (POOL65) remove the hub; nothing removes the
+  head except the trusted tier (POOL67) or your own machines.
+- **Honest compute.** No result is verified yet (POOL66).
+- **Many identities.** Keys are free; limits slow farming, verification
+  (POOL66) closes it.
+- **Node hardening.** An audit that no node path writes prompts or answers
+  to disk, never executes model output and bounds every input is under way
+  (POOL68); a sandbox around llama-server comes after.
 - **Single hub.** The hub is one process. If it is down, the pool is down;
   nodes reconnect with backoff when it returns.
 
