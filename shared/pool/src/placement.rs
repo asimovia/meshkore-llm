@@ -600,6 +600,104 @@ fn pack<'a>(model: &ModelSpec, mut free: VecDeque<&'a Candidate>, max_members: u
     }
 }
 
+/// POOL59 phase 1: what takes over when one member of a serving copy
+/// leaves. `rep` is the reserve set that keeps the same model; only when no
+/// set of reserves does is `fallback` the step-down plan of everyone left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failover {
+    pub member: String,
+    /// Reserves that, with the rest of the copy, hold the same model: one
+    /// node when one is enough, otherwise the smallest greedy set.
+    pub rep: Vec<String>,
+    /// The step-down when `rep` is empty: the best plan without the member.
+    pub fallback: Option<Plan>,
+}
+
+impl Failover {
+    /// (node, model id) pairs to download ahead, so the takeover does not
+    /// wait for a download: the copy's model on `rep`, or the fallback's
+    /// model on every member of the fallback plan.
+    pub fn stage<'a>(&'a self, model_id: &'a str) -> Vec<(&'a str, &'a str)> {
+        match &self.fallback {
+            None => self.rep.iter().map(|r| (r.as_str(), model_id)).collect(),
+            Some(p) => p.members.iter().map(|m| (m.node_id.as_str(), p.model_id.as_str())).collect(),
+        }
+    }
+}
+
+/// Sorted the way placement takes candidates: most lent first, then id.
+fn by_budget<'a>(mut v: Vec<&'a Candidate>) -> Vec<&'a Candidate> {
+    v.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+    v
+}
+
+/// The failover of each member of `plan`, in member order (POOL59, design
+/// `best_rep`). A pure function of its inputs: the same candidates in any
+/// order give the same answer.
+///
+/// - A single reserve that holds the model with the rest of the copy comes
+///   first, the smallest one that does (the big reserves stay free for a
+///   bigger loss), ties by id.
+/// - Otherwise reserves are added, most lent first, until the model fits,
+///   then any that is not needed is dropped, last added first.
+/// - Otherwise the fallback is the best plan of everyone but the member,
+///   any model (the step-down).
+pub fn failover(catalog: &Catalog, policy: &Policy, candidates: &[Candidate], plan: &Plan) -> Vec<Failover> {
+    let live: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
+    let Some(model) = catalog.get(&plan.model_id) else { return Vec::new() };
+    let floor = policy.floor().max(2);
+    let fits = |set: &[&Candidate]| fit_model(model, &by_budget(set.to_vec()), policy.max_members, floor).is_some();
+    let mut pool: Vec<&Candidate> = live.iter().copied().filter(|c| !plan.contains(&c.node_id)).collect();
+    pool.sort_by(|a, b| a.budget_bytes.cmp(&b.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+    plan.members
+        .iter()
+        .map(|leaving| {
+            let rest: Vec<&Candidate> = live
+                .iter()
+                .copied()
+                .filter(|c| plan.contains(&c.node_id) && c.node_id != leaving.node_id)
+                .collect();
+            fn join<'c>(rest: &[&'c Candidate], extra: &[&'c Candidate]) -> Vec<&'c Candidate> {
+                rest.iter().chain(extra.iter()).copied().collect()
+            }
+            // One node, smallest first.
+            let mut rep: Vec<String> = pool.iter().find(|r| fits(&join(&rest, &[*r]))).map(|r| vec![r.node_id.clone()]).unwrap_or_default();
+            if rep.is_empty() {
+                // A set: largest first until it fits, then trim.
+                let mut set: Vec<&Candidate> = Vec::new();
+                for r in pool.iter().rev() {
+                    set.push(r);
+                    if fits(&join(&rest, &set)) {
+                        break;
+                    }
+                }
+                if fits(&join(&rest, &set)) {
+                    let mut i = set.len();
+                    while i > 0 {
+                        i -= 1;
+                        let mut trial = set.clone();
+                        trial.remove(i);
+                        if !trial.is_empty() && fits(&join(&rest, &trial)) {
+                            set = trial;
+                        }
+                    }
+                    let mut ids: Vec<String> = set.iter().map(|c| c.node_id.clone()).collect();
+                    ids.sort();
+                    rep = ids;
+                }
+            }
+            let fallback = if rep.is_empty() {
+                let left: Vec<Candidate> = live.iter().filter(|c| c.node_id != leaving.node_id).map(|c| (*c).clone()).collect();
+                let open = Policy { fixed_model: None, ..policy.clone() };
+                best_fit(catalog, &left, &open)
+            } else {
+                None
+            };
+            Failover { member: leaving.node_id.clone(), rep, fallback }
+        })
+        .collect()
+}
+
 /// Whether every member of `plan` still lends what its share needs.
 pub fn still_feasible(plan: &Plan, candidates: &[Candidate]) -> bool {
     feasible_in(plan, &candidates.iter().map(|c| (c.node_id.as_str(), c)).collect())
@@ -1219,6 +1317,129 @@ mod tests {
         let (small, large) = (cost(2000), cost(8000));
         let ratio = large.as_secs_f64() / small.as_secs_f64();
         assert!(ratio < 9.0, "8000 nodes cost {ratio:.1}x of 2000 ({large:?} vs {small:?})");
+    }
+}
+
+#[cfg(test)]
+mod pool59_failover {
+    use super::*;
+    use crate::catalog::ModelFile;
+    use crate::GIB;
+
+    fn m(id: &str, rank: u32, gib: u64) -> ModelSpec {
+        ModelSpec {
+            id: id.into(),
+            name: id.into(),
+            rank,
+            license: "MIT".into(),
+            params_total_b: 1.0,
+            params_active_b: 1.0,
+            context: 8192,
+            parallel: 1,
+            overhead_pct: 0,
+            head_bytes: 0,
+            head_mapped_bytes: 0,
+            files: vec![ModelFile { name: format!("{id}.gguf"), bytes: gib * GIB, sha256: "0".repeat(64), urls: vec![] }],
+        }
+    }
+    fn cat() -> Catalog {
+        Catalog::from_models(vec![m("big", 40, 60), m("mid", 30, 43), m("small", 25, 30)]).unwrap()
+    }
+    fn c(id: &str, gib: u64) -> Candidate {
+        Candidate { node_id: id.into(), budget_bytes: gib * GIB, accel_bytes: gib * GIB, ..Default::default() }
+    }
+    fn plan(model: &str, ids: &[(&str, u64)]) -> Plan {
+        Plan { model_id: model.into(), members: ids.iter().map(|(i, g)| Member { node_id: (*i).into(), share_bytes: g * GIB, ram_bytes: 0 }).collect() }
+    }
+    fn pol() -> Policy {
+        Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2)
+    }
+
+    /// Today's pool (design §3): two 35 GiB Macs serve the 60 GiB model; the
+    /// 11 and 6.7 GiB machines cannot replace either. The failover is the
+    /// step-down on the three left, staged there. Negative control: a third
+    /// big machine is a single-node rep and nothing steps down.
+    #[test]
+    fn todays_pool_stages_the_step_down() {
+        let p = plan("big", &[("mac-a", 30), ("mac-b", 30)]);
+        let cands = vec![c("mac-a", 35), c("mac-b", 35), c("mac-s", 11), c("pc", 7)];
+        let f = failover(&cat(), &pol(), &cands, &p);
+        assert_eq!(f.len(), 2);
+        for x in &f {
+            assert!(x.rep.is_empty(), "no reserve holds the big model: {x:?}");
+            let fb = x.fallback.as_ref().expect("a step-down");
+            assert_eq!(fb.model_id, "mid");
+            assert!(!fb.contains(&x.member));
+            assert!(x.stage("big").iter().all(|(_, model)| *model == "mid"));
+        }
+        let more = vec![c("mac-a", 35), c("mac-b", 35), c("mac-c", 35), c("pc", 7)];
+        let f = failover(&cat(), &pol(), &more, &p);
+        assert!(f.iter().all(|x| x.rep == vec!["mac-c".to_string()] && x.fallback.is_none()));
+        assert_eq!(f[0].stage("big"), vec![("mac-c", "big")]);
+    }
+
+    /// The smallest single reserve that is enough, so the big one stays
+    /// free; and a set when no single one is enough (design: rep is a set).
+    #[test]
+    fn rep_is_the_smallest_node_or_else_a_set() {
+        let p = plan("big", &[("a", 30), ("b", 30)]);
+        let cands = vec![c("a", 35), c("b", 35), c("r-big", 40), c("r-fit", 26), c("r-small", 10)];
+        assert!(failover(&cat(), &pol(), &cands, &p).iter().all(|x| x.rep == vec!["r-fit".to_string()]));
+        let pair = vec![c("a", 35), c("b", 35), c("s1", 14), c("s2", 14), c("s3", 3)];
+        let f = failover(&cat(), &pol(), &pair, &p);
+        assert!(f.iter().all(|x| x.rep == vec!["s1".to_string(), "s2".to_string()]), "{f:?}");
+    }
+
+    /// Design test 1: determinism. The same candidates in any order give the
+    /// same failover, and calls repeat. Negative control: the answers are
+    /// not trivially empty.
+    #[test]
+    fn failover_is_deterministic() {
+        let p = plan("big", &[("mac-a", 30), ("mac-b", 30)]);
+        let base = vec![c("mac-a", 35), c("mac-b", 35), c("x", 13), c("y", 13), c("z", 13), c("w", 4)];
+        let want = failover(&cat(), &pol(), &base, &p);
+        assert!(want.iter().any(|x| !x.rep.is_empty() || x.fallback.is_some()));
+        let mut v = base.clone();
+        for k in 0..12 {
+            v.rotate_left(1);
+            if k % 3 == 0 {
+                v.reverse();
+            }
+            assert_eq!(failover(&cat(), &pol(), &v, &p), want);
+        }
+    }
+
+    /// Design test 5: failover coverage. Whenever a single node outside the
+    /// copy holds the model with the rest, `rep` is not empty, for every
+    /// member, over many random pools.
+    #[test]
+    fn a_member_with_a_possible_rep_always_gets_one() {
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..300 {
+            let n = 3 + rnd(6) as usize;
+            let cands: Vec<Candidate> = (0..n).map(|i| c(&format!("n{i}"), 4 + rnd(40))).collect();
+            let Some(p) = best_fit(&cat(), &cands, &pol()) else { continue };
+            if p.model_id != "big" {
+                continue;
+            }
+            for f in failover(&cat(), &pol(), &cands, &p) {
+                let rest: Vec<&Candidate> = cands.iter().filter(|c| p.contains(&c.node_id) && c.node_id != f.member).collect();
+                let single = cands.iter().filter(|r| !p.contains(&r.node_id)).any(|r| {
+                    let mut s = rest.clone();
+                    s.push(r);
+                    fit_model(cat().get("big").unwrap(), &by_budget(s), pol().max_members, 2).is_some()
+                });
+                if single {
+                    assert_eq!(f.rep.len(), 1, "{f:?}");
+                }
+                // A step-down only when no reserve set keeps the model.
+                assert!(f.rep.is_empty() || f.fallback.is_none(), "{f:?}");
+            }
+        }
     }
 }
 

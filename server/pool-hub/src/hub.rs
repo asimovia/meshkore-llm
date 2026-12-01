@@ -338,6 +338,17 @@ const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
 /// [`STRIKE_OUT_MAX`]; then it comes back on probation. A pool of dozens
 /// never needs a node that keeps breaking copies, and a pool that cannot
 /// fit the model without it keeps it: something serving beats nothing.
+/// The generation number a staging download reports under: real ones are
+/// numbered from the clock (`first_generation`), never 0.
+const STAGE_GENERATION: u64 = 0;
+/// Free disk a node must have beyond the model before it is asked to
+/// stage it: the node's own download makes room by deleting other models,
+/// which must never be the one it serves.
+const STAGE_DISK_MARGIN: u64 = 15 * hyverk_pool::GIB;
+/// A member with a warm reserve is replaced after this, not the full
+/// reconnect grace (design: failover under two minutes).
+const WARM_GRACE: Duration = Duration::from_secs(45);
+
 const STRIKE_WINDOW: Duration = Duration::from_secs(2 * 3600);
 const STRIKE_OUT_BASE: Duration = Duration::from_secs(30 * 60);
 const STRIKE_OUT_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -474,6 +485,13 @@ struct Inner {
     relay_known: crate::linkbook::RelayIds,
     /// When each node last broke a copy, inside [`STRIKE_WINDOW`] (POOL56).
     strikes: HashMap<String, Vec<Instant>>,
+    /// POOL59 phase 1: the model each node was asked to download ahead
+    /// (once per session), and its progress (done, total) as it reports.
+    staged: HashMap<String, (String, u64, u64)>,
+    /// Members of a serving copy whose `rep` already holds the copy's
+    /// model: their departure is repaired after `WARM_GRACE`, not the
+    /// full reconnect grace.
+    warm: std::collections::HashSet<String>,
     /// A hub that starts with no relay history (the first one that keeps it,
     /// or a lost volume) cannot tell the pool's nodes apart yet: the relay
     /// admits any endpoint until then, so that start does not cut live links.
@@ -877,6 +895,8 @@ impl PoolHub {
                 relay_open_until: (cfg_links_present && relay_known.is_empty()).then(|| now + RELAY_OPEN_START),
                 relay_known,
                 strikes: HashMap::new(),
+                staged: HashMap::new(),
+                warm: Default::default(),
                 active: HashMap::new(),
                 front_in_flight: 0,
                 traffic: Traffic::default(),
@@ -1024,6 +1044,9 @@ impl PoolHub {
             Departure::Closed => self.cfg.reconnect_grace,
             Departure::Silent => self.cfg.silent_grace,
         };
+        // A warm reserve takes its place soon (POOL59): waiting the full
+        // grace would keep the copy down for minutes for nothing.
+        let grace = if inner.warm.contains(node_id) { grace.min(WARM_GRACE) } else { grace };
         if in_cluster && !grace.is_zero() {
             if let Some(n) = inner.nodes.get_mut(node_id) {
                 n.away_since = Some(now);
@@ -1033,6 +1056,7 @@ impl PoolHub {
             return;
         }
         inner.nodes.remove(node_id);
+        inner.staged.remove(node_id);
         info!(node = %short(node_id), "Pool node left");
         self.reconcile(&mut inner, now);
     }
@@ -1097,6 +1121,24 @@ impl PoolHub {
                 n.ram_budget_bytes = ram_budget_bytes;
                 info!(node = %short(node_id), lending, budget_gib = gib(budget_bytes), ram_gib = gib(ram_budget_bytes.unwrap_or(0)), paused = n.paused.unwrap_or("no"), "Lending changed");
                 self.reconcile(&mut inner, now);
+            }
+            ToCoordinator::Engine { generation, state } if generation == STAGE_GENERATION => {
+                let Some(staged) = inner.staged.get_mut(node_id) else { return };
+                if let EngineState::Downloading { done_bytes, total_bytes } = &state {
+                    staged.1 = *done_bytes;
+                    staged.2 = *total_bytes;
+                }
+                // The node keeps one download per model: when it becomes
+                // the head of a forming copy of the model it was staging,
+                // its progress still comes under the staging number. Count
+                // it for that copy, or the copy would look stalled.
+                let model = staged.0.clone();
+                for g in inner.clusters.iter_mut().filter(|g| !g.serving && g.model.id == model && g.plan.head() == node_id) {
+                    g.last_progress = now;
+                    if matches!(state, EngineState::Downloading { .. }) {
+                        g.states.insert(node_id.to_string(), state.clone());
+                    }
+                }
             }
             ToCoordinator::Engine { generation, state } => {
                 // A head whose engine dies while one of its members is away
@@ -2060,6 +2102,13 @@ impl PoolHub {
                             inner.nodes.values().filter(|x| x.lending).count(),
                             struck_out_left(&inner.strikes, id, now),
                         )
+                        .map(|why| match inner.staged.get(id) {
+                            // POOL59: what it downloads ahead, for a failover.
+                            Some((m, done, total)) if *total > 0 && done >= total => format!("{why}; failover model {m} ready"),
+                            Some((m, done, total)) if *total > 0 => format!("{why}; staging {m} for a failover, {}%", done * 100 / total),
+                            Some((m, _, _)) => format!("{why}; staging {m} for a failover"),
+                            None => why,
+                        })
                     },
                 }
             })
@@ -2445,7 +2494,65 @@ impl PoolHub {
         }
         let live: std::collections::HashSet<u64> = inner.clusters.iter().map(|g| g.id).collect();
         inner.active.retain(|g, n| live.contains(g) || *n > 0);
+        self.stage_failovers(inner, &candidates);
         self.front_notify.notify_waiters();
+    }
+
+    /// POOL59 phase 1: for each member of each serving copy, what takes
+    /// over if it leaves (`placement::failover`), and download its files
+    /// there ahead. Only on nodes with room to spare (`STAGE_DISK_MARGIN`)
+    /// and outside any copy that is still forming, once per session.
+    /// Also marks the members whose reserve already holds the model
+    /// (`warm`), for the short grace.
+    fn stage_failovers(&self, inner: &mut Inner, candidates: &[Candidate]) {
+        let mut warm = std::collections::HashSet::new();
+        let mut want: Vec<(String, String)> = Vec::new();
+        for g in inner.clusters.iter().filter(|g| g.serving) {
+            for f in placement::failover(&self.catalog, &self.cfg.policy, candidates, &g.plan) {
+                let holds = |id: &str, model: &str| {
+                    inner.nodes.get(id).is_some_and(|n| n.hello.cached_models.iter().any(|m| m == model))
+                        || inner.staged.get(id).is_some_and(|(m, done, total)| m == model && *total > 0 && done >= total)
+                };
+                if !f.rep.is_empty() && f.rep.iter().all(|r| holds(r, &g.plan.model_id)) {
+                    warm.insert(f.member.clone());
+                }
+                for (node, model) in f.stage(&g.plan.model_id) {
+                    if !holds(node, model) && !want.iter().any(|(n, _)| n == node) {
+                        want.push((node.to_string(), model.to_string()));
+                    }
+                }
+            }
+        }
+        inner.warm = warm;
+        let forming: std::collections::HashSet<&str> = inner
+            .clusters
+            .iter()
+            .filter(|g| !g.serving)
+            .flat_map(|g| g.plan.members.iter().map(|m| m.node_id.as_str()))
+            .collect();
+        let mut send: Vec<(String, ModelSpec)> = Vec::new();
+        for (node, model_id) in want {
+            let Some(model) = self.catalog.get(&model_id) else { continue };
+            let Some(n) = inner.nodes.get(&node) else { continue };
+            if n.away_since.is_some() || forming.contains(node.as_str()) {
+                continue;
+            }
+            if inner.staged.get(&node).is_some_and(|(m, _, _)| *m == model_id) {
+                continue;
+            }
+            let free = n.hello.caps.as_ref().and_then(|c| c.disk_free_bytes).unwrap_or(0);
+            if free < model.weights_bytes() + STAGE_DISK_MARGIN {
+                continue;
+            }
+            send.push((node, model.clone()));
+        }
+        for (node, model) in send {
+            if let Some(n) = inner.nodes.get(&node) {
+                info!(node = %short(&node), model = %model.id, "Staging a failover model ahead (POOL59)");
+                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone() });
+                inner.staged.insert(node, (model.id.clone(), 0, 0));
+            }
+        }
     }
 
     fn start_generation(&self, inner: &mut Inner, plan: Plan, now: Instant) {
@@ -5584,6 +5691,68 @@ mod tests {
             assert_eq!(!in_copy(&hub), left_out, "b lends {b_budget}");
             assert_eq!(hub.status().state, PoolState::Serving);
         }
+    }
+
+    fn join_with_disk(hub: &PoolHub, name: &str, budget_gib: u64, disk_gib: u64) -> FakeNode {
+        let key = NodeKey::generate();
+        let (tx, rx) = unbounded_channel();
+        let mut h = hello(&key, "nonce-1", name, budget_gib);
+        h.caps = Some(hyverk_pool::protocol::HostCaps { disk_free_bytes: Some(disk_gib * GIB), ..Default::default() });
+        let session = hub.admit("nonce-1", h, None, tx).expect("admitted");
+        FakeNode { key, rx, session }
+    }
+
+    fn staged_model(msgs: &[ToNode]) -> Option<String> {
+        msgs.iter().find_map(|m| match m {
+            ToNode::Prefetch { generation, model } if *generation == STAGE_GENERATION => Some(model.id.clone()),
+            _ => None,
+        })
+    }
+
+    /// POOL59 phase 1: a reserve that can replace a member downloads the
+    /// copy's model ahead, once; when it reports the download complete, the
+    /// members it covers are warm and get the short grace. Negative
+    /// control: a reserve without disk to spare is never asked (its own
+    /// download would delete other models to make room).
+    #[test]
+    fn a_reserve_stages_the_copy_model_and_makes_its_members_warm() {
+        let hub = hub_with(pair_cfg());
+        let (head, worker, _gen) = serving_pair(&hub);
+        let mut spare = join_with_disk(&hub, "spare", 23, 500);
+        assert_eq!(staged_model(&spare.drain()).as_deref(), Some("mid"), "asked to stage the copy's model");
+        let _poke = join(&hub, "poke", 1);
+        assert_eq!(staged_model(&spare.drain()), None, "asked once");
+        assert!(hub.inner.lock().unwrap().warm.is_empty(), "not warm until downloaded");
+        let total = 40 * GIB;
+        hub.on_message(&spare.id(), ToCoordinator::Engine { generation: STAGE_GENERATION, state: EngineState::Downloading { done_bytes: total, total_bytes: total } });
+        let _poke2 = join(&hub, "poke2", 1);
+        let warm = hub.inner.lock().unwrap().warm.clone();
+        assert!(warm.contains(&head.id()) && warm.contains(&worker.id()), "{warm:?}");
+        assert!(hub.stats().nodes.iter().any(|n| n.why.as_deref().is_some_and(|w| w.contains("failover model mid ready"))));
+
+        let hub = hub_with(pair_cfg());
+        let _ = serving_pair(&hub);
+        let mut tight = join_with_disk(&hub, "tight", 23, 30);
+        assert_eq!(staged_model(&tight.drain()), None, "no disk to spare: never asked");
+    }
+
+    /// When no reserve keeps the model, the step-down is staged instead on
+    /// the machines that would run it. Negative control: no step-down
+    /// staging while a copy is still forming.
+    #[test]
+    fn without_a_rep_the_step_down_is_staged() {
+        let hub = hub_with(pair_cfg());
+        let _ = serving_pair(&hub);
+        let mut small = join_with_disk(&hub, "small-box", 10, 500);
+        assert_eq!(staged_model(&small.drain()).as_deref(), Some("small"), "the step-down model");
+
+        let hub = hub_with(pair_cfg());
+        let mut x = join(&hub, "x", 23);
+        let mut y = join(&hub, "y", 23);
+        x.drain();
+        y.drain();
+        let mut early = join_with_disk(&hub, "early", 10, 500);
+        assert_eq!(staged_model(&early.drain()), None, "nothing serves yet");
     }
 
     /// A machine outside every copy says why, in plain words; a member says nothing.
