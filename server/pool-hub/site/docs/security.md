@@ -7,16 +7,25 @@ machines we do not control.
 
 ## The short version
 
-**The open pool is not private.** The machine that runs your request (the
-head) sees your prompt and the answer in clear text, in its memory. A
-hostile owner can read it, keep it, or change the answer. No software on
-that machine can stop its owner; only hardware attestation (a TEE such as
-confidential-computing GPUs) could, and ordinary home machines do not have
-it. Do not send the open pool anything you would not post publicly.
+**Who sees your prompt depends on how you ask.**
 
-For sensitive work, run your own node and ask through its loopback
-endpoint with your own machines in the copy, or wait for the trusted tier
-below.
+- **Through `llm.meshkore.com`** (an API key, Try it, the network as an
+  agent): only copies made entirely of machines MeshKore runs take these
+  requests, and volunteers' machines are never placed in those copies
+  (`trusted-nodes.txt` in the hub source). Our head machine and our hub
+  see the prompt in clear text while they serve it; neither stores it.
+- **Through your own node** (`127.0.0.1:17080`): the request goes to a copy
+  the pool chose, which can be made of other volunteers' machines. **That
+  is not private.** Add `"privacy": "trusted"` to the request body (node 0.1.36 and later) and the
+  node only uses a copy made entirely of machines MeshKore runs, or
+  answers `503` when none serves; it never falls back to strangers.
+
+On a volunteer's machine, the head sees your prompt and the answer in its
+memory. A hostile owner can read them, keep them, or change the answer. No
+software on that machine can stop its owner; only hardware attestation (a
+TEE such as confidential-computing GPUs) could, and ordinary home machines
+do not have it. Without `"privacy": "trusted"`, do not send the open pool
+anything you would not post publicly.
 
 ## Threat model
 
@@ -66,10 +75,10 @@ below.
 - A machine can lie about what hardware it has or what it ran, and can
   only be caught by checking its output (above), not prevented.
 
-What we will offer instead is a choice: a **trusted tier**
-(`"privacy": "trusted"` in a request) served only by machines we run or
-admit after review, for callers who need it (POOL67). The open pool stays
-open, and documented as not private.
+What we offer instead is a choice: the **trusted tier** (above), served
+only by machines we run or admit after review. The front door always uses
+it; a node's own requests use it with `"privacy": "trusted"`. The open pool
+stays open, and documented as not private.
 
 ## Identity
 
@@ -142,7 +151,7 @@ Open now, each with its roadmap task:
 
 - **Privacy.** See the threat model: the head and the hub see clear text
   today. End-to-end links (POOL65) remove the hub; nothing removes the
-  head except the trusted tier (POOL67) or your own machines.
+  head except the trusted tier or your own machines.
 - **Honest compute.** No result is verified yet (POOL66).
 - **Many identities.** Keys are free; limits slow farming, verification
   (POOL66) closes it.

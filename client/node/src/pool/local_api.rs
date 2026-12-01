@@ -186,8 +186,9 @@ fn remote_client() -> &'static reqwest::Client {
 async fn proxy(State(rt): State<Arc<Runtime>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let path = uri.path();
     let accept = headers.get(header::ACCEPT).cloned();
+    let trusted = super::wants_trusted(&body);
     for attempt in 0..2 {
-        let route = match rt.route(attempt > 0).await {
+        let route = match rt.route_for(attempt > 0, trusted).await {
             Ok(r) => r,
             Err(e) => return route_failure(e),
         };

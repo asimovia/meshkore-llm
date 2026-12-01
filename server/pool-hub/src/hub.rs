@@ -1564,6 +1564,12 @@ impl PoolHub {
 
     /// Where a registered node should send its owner's request.
     pub fn route(&self, node_id: &str) -> Result<Route, RouteError> {
+        self.route_with(node_id, false)
+    }
+
+    /// [`Self::route`]; with `trusted_only`, only a copy made entirely of
+    /// trusted machines (pool-trust-and-balance B2, `"privacy": "trusted"`).
+    pub fn route_with(&self, node_id: &str, trusted_only: bool) -> Result<Route, RouteError> {
         let inner = self.inner.lock().unwrap();
         if !inner.nodes.contains_key(node_id) {
             return Err(RouteError::UnknownNode);
@@ -1576,6 +1582,7 @@ impl PoolHub {
             .clusters
             .iter()
             .filter(|g| g.serving && !g.draining && inner.nodes.contains_key(g.plan.head()))
+            .filter(|g| !trusted_only || self.all_trusted(g))
             .min_by(|a, b| {
                 let (la, lb) = (live_load(a, &inner.active), live_load(b, &inner.active));
                 la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal).then(b.model.rank.cmp(&a.model.rank))
@@ -5257,6 +5264,36 @@ mod tests {
         assert_eq!(left, vec![a.generation]);
         assert!(st.clusters.len() >= 2);
         assert!(hub.is_serving());
+    }
+
+    /// B2 (pool-trust-and-balance): a node's request marked
+    /// `"privacy": "trusted"` only goes to a copy made entirely of trusted
+    /// machines. Negative control: without the mark the same lookup takes
+    /// the strangers' copy, which is the only one serving.
+    #[test]
+    fn trusted_privacy_never_routes_to_strangers() {
+        let (t1, t2) = (NodeKey::generate(), NodeKey::generate());
+        let trusted: std::collections::HashSet<String> = [t1.node_id(), t2.node_id()].into_iter().collect();
+        let hub = hub_with(PoolConfig { trusted: Some(trusted.clone()), max_nodes_per_ip: 1000, ..pair_cfg() });
+        let admit = |key: &NodeKey, name: &str| {
+            let (tx, rx) = unbounded_channel();
+            let session = hub.admit("n", hello(key, "n", name, 23), None, tx).unwrap();
+            FakeNode { key: NodeKey::from_secret(&key.secret_bytes()).unwrap(), rx, session }
+        };
+        let (s1, s2) = (NodeKey::generate(), NodeKey::generate());
+        let mut strangers = vec![admit(&s1, "s1"), admit(&s2, "s2")];
+        serve_all(&hub, &mut strangers);
+        let asker = s1.node_id();
+        let open = hub.route_with(&asker, false).expect("the strangers' copy serves");
+        assert!(!trusted.contains(&open.head));
+        assert_eq!(hub.route_with(&asker, true), Err(RouteError::NotServing), "no trusted copy yet: refused, not sent to strangers");
+        let mut ours = vec![admit(&t1, "t1"), admit(&t2, "t2")];
+        serve_all(&hub, &mut ours);
+        for _ in 0..20 {
+            let r = hub.route_with(&asker, true).expect("a trusted copy serves");
+            assert!(trusted.contains(&r.head));
+        }
+        drop(strangers);
     }
 
     /// ESC-3 with SEC-1: the rolling repack stays inside each trust group.

@@ -280,7 +280,11 @@ async fn route(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Re
         Ok(n) => n,
         Err(r) => return r,
     };
-    match s.hub.route(&node) {
+    // `{"privacy": "trusted"}`: only a copy of trusted machines (B2).
+    let trusted_only = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .is_some_and(|v| v["privacy"].as_str() == Some(hyverk_pool::protocol::PRIVACY_TRUSTED));
+    match s.hub.route_with(&node, trusted_only) {
         Ok(r) => Json(r).into_response(),
         Err(RouteError::UnknownNode) => error(
             StatusCode::FORBIDDEN,

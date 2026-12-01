@@ -87,6 +87,8 @@ pub struct Runtime {
     pub remote_slots: Arc<Semaphore>,
     control_http: reqwest::Client,
     route: Mutex<Option<(Route, Instant)>>,
+    /// The same for requests marked `"privacy": "trusted"` (B2).
+    route_trusted: Mutex<Option<(Route, Instant)>>,
     api_forward: tokio::sync::Mutex<Option<(u64, String, link::Forwarder)>>,
     /// Cancelled by a signal or by the tray app's `POST /control/shutdown`.
     pub shutdown: CancellationToken,
@@ -197,14 +199,22 @@ impl Runtime {
     /// Where to send a request. Cached for a short time; `refresh` forces a
     /// new lookup after the cached head refused or vanished.
     pub async fn route(&self, refresh: bool) -> Result<Route, RouteFailure> {
+        self.route_for(refresh, false).await
+    }
+
+    /// [`Self::route`]; `trusted` asks the hub for a copy made only of
+    /// machines it trusts (pool-trust-and-balance B2) and never falls back
+    /// to another.
+    pub async fn route_for(&self, refresh: bool, trusted: bool) -> Result<Route, RouteFailure> {
+        let cache = if trusted { &self.route_trusted } else { &self.route };
         if !refresh {
-            if let Some((r, at)) = self.route.lock().unwrap().as_ref() {
+            if let Some((r, at)) = cache.lock().unwrap().as_ref() {
                 if at.elapsed() < ROUTE_TTL {
                     return Ok(r.clone());
                 }
             }
         }
-        let body = b"{}".to_vec();
+        let body = route_body(trusted);
         let signed = self.key.sign_request("POST", ROUTE_PATH, &body, unix_now());
         let resp = self
             .control_http
@@ -221,7 +231,7 @@ impl Runtime {
         match resp.status() {
             s if s.is_success() => {
                 let r: Route = resp.json().await.map_err(|e| RouteFailure::Coordinator(e.to_string()))?;
-                *self.route.lock().unwrap() = Some((r.clone(), Instant::now()));
+                *cache.lock().unwrap() = Some((r.clone(), Instant::now()));
                 Ok(r)
             }
             reqwest::StatusCode::SERVICE_UNAVAILABLE => {
@@ -237,6 +247,7 @@ impl Runtime {
 
     pub fn forget_route(&self) {
         *self.route.lock().unwrap() = None;
+        *self.route_trusted.lock().unwrap() = None;
     }
 
     /// Local address that reaches `route`'s head over API links. One
@@ -377,6 +388,7 @@ pub async fn run_pool_node(
             .timeout(Duration::from_secs(10))
             .build()?,
         route: Mutex::new(None),
+        route_trusted: Mutex::new(None),
         api_forward: tokio::sync::Mutex::new(None),
         shutdown: shutdown.clone(),
         updates: Default::default(),
@@ -520,5 +532,37 @@ mod tests {
         assert_eq!(paused(&s(true, true, false), &low), None, "Low Power Mode on mains keeps lending by default");
         assert_eq!(paused(&s(true, true, true), &low), Some("low_power"), "unless the owner asked");
         assert_eq!(paused(&s(true, false, true), &both), Some("low_power"), "battery allowed, low power not");
+    }
+}
+
+/// The body of a route lookup: `{}`, or `{"privacy":"trusted"}` (B2).
+fn route_body(trusted: bool) -> Vec<u8> {
+    if trusted {
+        format!("{{\"privacy\":\"{}\"}}", hyverk_pool::protocol::PRIVACY_TRUSTED).into_bytes()
+    } else {
+        b"{}".to_vec()
+    }
+}
+
+/// Whether a request body asks for `"privacy": "trusted"` (B2).
+pub fn wants_trusted(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v["privacy"].as_str() == Some(hyverk_pool::protocol::PRIVACY_TRUSTED))
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn privacy_trusted_is_read_and_sent() {
+        assert!(wants_trusted(br#"{"messages":[],"privacy":"trusted"}"#));
+        // Negative controls: absent, another value, not JSON.
+        assert!(!wants_trusted(br#"{"messages":[]}"#));
+        assert!(!wants_trusted(br#"{"privacy":"open"}"#));
+        assert!(!wants_trusted(b"privacy trusted"));
+        assert_eq!(route_body(true), br#"{"privacy":"trusted"}"#.to_vec());
+        assert_eq!(route_body(false), b"{}".to_vec());
     }
 }

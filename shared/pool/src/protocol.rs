@@ -34,6 +34,10 @@ pub const PROTOCOL_VERSION: u16 = 2;
 
 pub const WS_PATH: &str = "/pool/v1/ws";
 pub const LINK_PATH: &str = "/pool/v1/link";
+/// The `privacy` value of a request that may only run on a copy made
+/// entirely of machines the hub trusts (pool-trust-and-balance B2). Sent
+/// in the route lookup's body; the front door is trusted-only already.
+pub const PRIVACY_TRUSTED: &str = "trusted";
 pub const ROUTE_PATH: &str = "/pool/v1/route";
 /// A connected node lets another iroh endpoint use the hub's relay for a
 /// while (bake-offs of other engines on our machines). Signed like a route.
