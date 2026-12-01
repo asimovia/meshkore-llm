@@ -232,7 +232,9 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
                 return;
             }
         };
-        let _ = tx.send(event("started", serde_json::json!({}))).await;
+        // The cluster goes out as soon as the turn starts, so the page shows
+        // the model and its machines while the answer is still being read.
+        let _ = tx.send(event("started", serde_json::json!({ "cluster": cluster }))).await;
         // The slot and the link stay held until the answer is done.
         let _slot = slot;
         let _guard = guard;

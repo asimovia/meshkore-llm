@@ -18,6 +18,7 @@ const STYLE_CSS: &str = include_str!("../site/style.css");
 const LLMS_TXT: &str = include_str!("../site/llms.txt");
 const TRY_HTML: &str = include_str!("../site/try.html");
 const TRY_JS: &str = include_str!("../site/try.js");
+const TRY_CSS: &str = include_str!("../site/try.css");
 const GET_HTML: &str = include_str!("../site/get.html");
 const GET_JS: &str = include_str!("../site/get.js");
 const INSTALL_SH: &str = include_str!("../site/install.sh");
@@ -67,6 +68,7 @@ pub fn router() -> Router<AppState> {
         .route("/get.js", get(|| async { asset("text/javascript; charset=utf-8", GET_JS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
+        .route("/try.css", get(|| async { asset("text/css; charset=utf-8", TRY_CSS) }))
         .route("/llms.txt", get(|| async { asset("text/plain; charset=utf-8", LLMS_TXT) }))
         .route("/install.sh", get(|| async { owned("text/plain; charset=utf-8", INSTALL_SH_KEYED.as_str()) }))
         .route("/install.ps1", get(|| async { owned("text/plain; charset=utf-8", INSTALL_PS1_KEYED.as_str()) }))

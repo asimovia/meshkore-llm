@@ -1,0 +1,157 @@
+/* Try it, live layout (2026-12-01).
+ *
+ * Desktop: one screen. The question and the streaming answer on the left;
+ * on the right what is happening, the changing figures on top and the
+ * fixed facts of the copy below. Phones: one column, with a slim status
+ * strip that stays in view while the answer scrolls.
+ * Colours keep the site's meanings: amber output and speed, violet input,
+ * emerald serving, coral errors, teal controls. */
+
+.try-page { display: flex; flex-direction: column; min-height: 100dvh; }
+.try-page footer { margin-top: 0; }
+.try-page .foot-in { padding-top: 14px; padding-bottom: 16px; }
+
+.tl {
+  flex: 1;
+  width: 100%;
+  max-width: 1600px;
+  margin: 0 auto;
+  padding: 20px var(--gutter);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 400px);
+  gap: 20px;
+  min-height: 0;
+}
+.tl-main, .tl-side { display: flex; flex-direction: column; gap: 16px; min-height: 0; min-width: 0; }
+.tl-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 20px; }
+
+/* Question */
+.tl-ask-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 12px; }
+.tl-ask h1 { font-size: 20px; font-weight: 700; color: #fff; }
+.tl-ask-head p { font-size: 13px; color: var(--mut); }
+.tl-ask textarea {
+  width: 100%; background: var(--bg); color: var(--ink); border: 1px solid var(--line-2);
+  border-radius: 10px; padding: 12px; font: inherit; font-size: 15px; resize: vertical; min-height: 72px;
+}
+.tl-ask textarea:focus { outline: none; border-color: var(--teal); }
+.tl-ask-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
+.tl-ask button {
+  background: var(--amber); color: #1a1300; border: 0; padding: 10px 24px; border-radius: 10px;
+  font: 650 14px/1 var(--sans); cursor: pointer; min-width: 120px;
+}
+.tl-ask button:disabled { opacity: 0.55; cursor: progress; }
+.tl-ask .error { margin-top: 10px; color: var(--coral); }
+
+/* Answer: fills the rest of the column and scrolls on its own. */
+.tl-answer { flex: 1; min-height: 240px; display: flex; flex-direction: column; }
+#answer { flex: 1; overflow-y: auto; white-space: pre-wrap; font-size: 16px; line-height: 1.65; color: var(--ink); }
+#answer:empty::before { content: "The answer appears here as the model writes it."; color: var(--dim); }
+#answer.writing::after {
+  content: ""; display: inline-block; width: 8px; height: 1.1em; margin-left: 2px; vertical-align: text-bottom;
+  background: var(--amber); animation: tl-blink 1s steps(2) infinite;
+}
+
+/* Phase pill: one colour per phase. */
+.tl-pill {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+  font: 600 12px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase;
+  border: 1px solid var(--line-2); color: var(--mut);
+}
+.tl-pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+.tl-pill[data-phase="queued"] { color: var(--violet); border-color: rgba(156, 144, 216, 0.4); }
+.tl-pill[data-phase="queued"] i { background: var(--violet); animation: tl-pulse 1.2s ease-in-out infinite; }
+.tl-pill[data-phase="reading"] { color: var(--blue); border-color: rgba(91, 143, 214, 0.45); }
+.tl-pill[data-phase="reading"] i { background: var(--blue); animation: tl-pulse 0.9s ease-in-out infinite; }
+.tl-pill[data-phase="writing"] { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+.tl-pill[data-phase="writing"] i { background: var(--amber); animation: tl-pulse 0.6s ease-in-out infinite; }
+.tl-pill[data-phase="done"] { color: var(--emerald); border-color: rgba(52, 211, 153, 0.4); }
+.tl-pill[data-phase="done"] i { background: var(--emerald); }
+.tl-pill[data-phase="error"] { color: var(--coral); border-color: rgba(229, 138, 127, 0.45); }
+.tl-pill[data-phase="error"] i { background: var(--coral); }
+
+/* Live figures */
+.tl-live-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.tl-clock { font-size: 28px; color: #fff; letter-spacing: -0.01em; }
+.tl-phase-note { margin: 10px 0 14px; font-size: 13px; min-height: 1.5em; }
+.tl-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 16px; }
+.tl-metrics > div { display: flex; flex-direction: column; min-width: 0; }
+.tl-k { color: var(--dim); font: 500 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: 0.08em; }
+.tl-v { font-size: 30px; line-height: 1.15; margin-top: 4px; color: #fff; }
+.tl-v.t-out { color: var(--amber); }
+.tl-v.t-in { color: var(--violet); }
+.tl-u { color: var(--dim); font-size: 12px; }
+.tl-spark { display: block; width: 100%; height: 48px; margin-top: 14px; border-top: 1px solid var(--rule); padding-top: 6px; }
+.tl-spark polyline { fill: none; stroke: var(--amber); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+
+/* The machines of the copy, with a word travelling through them. */
+.tl-chain { display: flex; align-items: center; margin: 12px 0 10px; min-height: 44px; position: relative; }
+.tl-node {
+  flex: 0 0 auto; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 10px;
+  background: var(--card-2); border: 1px solid var(--line-2); color: var(--mut); font: 600 11px/1 var(--mono);
+}
+.tl-node.head { border-color: rgba(52, 211, 153, 0.5); color: var(--emerald); }
+.tl-link { flex: 1; height: 2px; min-width: 16px; background: var(--line-2); position: relative; overflow: hidden; }
+.tl-chain[data-on="1"] .tl-link::after {
+  content: ""; position: absolute; top: -2px; left: -12px; width: 12px; height: 6px; border-radius: 3px;
+  background: var(--amber); animation: tl-travel 0.9s linear infinite;
+}
+.tl-chain[data-on="1"] .tl-node { border-color: rgba(251, 191, 36, 0.45); }
+.tl-path-note { font-size: 12.5px; }
+
+/* Fixed facts */
+.tl-facts dl { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+.tl-facts dl > div { min-width: 0; }
+.tl-facts dl > div:first-child { grid-column: 1 / -1; }
+.tl-facts dt { color: var(--dim); font: 500 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: 0.08em; }
+.tl-facts dd { margin: 3px 0 0; color: var(--ink); font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+
+/* Phones: hidden until a question runs. */
+.tl-strip { display: none; }
+
+@keyframes tl-pulse { 50% { opacity: 0.35; } }
+@keyframes tl-blink { 50% { opacity: 0; } }
+@keyframes tl-travel { to { left: 100%; } }
+
+/* Desktop: the page is one screen; the answer scrolls inside its card. */
+@media (min-width: 1024px) and (min-height: 640px) {
+  .try-page { height: 100dvh; overflow: hidden; }
+  .tl { overflow: hidden; }
+  .tl-side { overflow-y: auto; }
+}
+
+/* Tablets and phones: one column, the live figures right under the answer. */
+@media (max-width: 1023px) {
+  .tl { grid-template-columns: minmax(0, 1fr); padding: 14px 16px 24px; gap: 14px; }
+  .tl-answer { min-height: 200px; }
+  .tl-strip:not(.hidden) {
+    display: flex; position: sticky; top: 0; z-index: 5; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 14px; background: rgba(10, 15, 24, 0.94); border: 1px solid var(--line-2); border-radius: 12px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); font-size: 13px;
+  }
+  .tl-strip .tl-pill { padding: 4px 10px; font-size: 11px; }
+}
+@media (max-width: 640px) {
+  .try-page header .actions a:not(:first-child) { display: none; }
+  .tl-card { padding: 16px; }
+  .tl-ask-head p { font-size: 12.5px; }
+  .tl-ask button { flex: 0 0 auto; }
+  .tl-clock { font-size: 24px; }
+  .tl-v { font-size: 24px; }
+  #answer { font-size: 15.5px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tl-pill i, #answer.writing::after, .tl-chain[data-on="1"] .tl-link::after { animation: none; }
+}
+
+/* Side panel fits one 14" screen (1512 x 900 css px) without scrolling. */
+.tl-side .tl-card { padding: 16px 18px; }
+.tl-side { gap: 12px; }
+.tl-clock { font-size: 26px; }
+.tl-v { font-size: 26px; }
+.tl-metrics { gap: 10px 16px; }
+.tl-phase-note { margin: 8px 0 10px; }
+.tl-spark { height: 40px; margin-top: 10px; }
+.tl-chain { margin: 8px 0 6px; min-height: 40px; }
+.tl-node { width: 40px; height: 40px; }
+.tl-facts dl { gap: 8px 16px; }

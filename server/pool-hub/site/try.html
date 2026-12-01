@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>Try it · MeshKore LLM</title>
-<meta name="description" content="Ask the MeshKore collaborative LLM one question and see which cluster answered, with which model, on how many machines.">
-<link rel="stylesheet" href="/style.css?v=2">
+<meta name="description" content="Ask the MeshKore collaborative LLM one question and watch it answer live: which model, on how many machines, how fast.">
+<link rel="stylesheet" href="/style.css?v=3">
+<link rel="stylesheet" href="/try.css?v=1">
 </head>
-<body>
+<body class="try-page">
 <header class="top">
   <div class="wrap top-in">
   <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
@@ -24,33 +25,75 @@
   </div>
 </header>
 
-<main class="wrap page">
-  <section class="try">
-    <p class="label">Demonstration</p>
-    <h2>Ask the pool one question</h2>
-    <p class="muted">A live test of the machines that are lending right now. It is not a service: 10 questions an hour per address, short answers, one at a time; when the pool is busy your question waits in line and goes first.
-      Nothing is stored. To use the model for real, <a href="/get">run a node</a> and call it on your own machine.</p>
-    <p class="muted">The model is the strongest one the lending machines can hold together, split over at least two machines: none of them could hold it alone. While fewer than two lend, this page cannot answer.</p>
-    <form id="try-form">
-      <textarea id="prompt" maxlength="2000" rows="4" placeholder="Summarize in two lines why sharing idle GPU memory makes sense." required></textarea>
-      <div class="try-actions">
-        <span id="count" class="muted">0 / 2000</span>
+<main class="tl">
+  <!-- Left: the question and the answer as it is written. -->
+  <section class="tl-main">
+    <form id="try-form" class="tl-card tl-ask">
+      <div class="tl-ask-head">
+        <h1>Ask the pool</h1>
+        <p class="muted">A live test of the machines lending right now: 10 questions an hour, short answers, nothing stored. <a href="/get">Run a node</a> to use it for real.</p>
+      </div>
+      <textarea id="prompt" maxlength="2000" rows="3" placeholder="Summarize in two lines why sharing idle GPU memory makes sense." required></textarea>
+      <div class="tl-ask-foot">
+        <span id="count" class="muted num">0 / 2000</span>
         <button id="send" type="submit">Ask</button>
       </div>
+      <p id="try-error" class="error hidden" role="alert"></p>
     </form>
-    <p id="try-error" class="error hidden"></p>
+
+    <!-- Phones: the live status stays in view while the answer scrolls. -->
+    <div class="tl-strip hidden" id="strip" aria-hidden="true">
+      <span class="tl-pill" data-phase="idle"><i></i><span class="s-phase">Ready</span></span>
+      <span class="num s-clock">0.0 s</span>
+      <span class="num t-out s-speed">– tok/s</span>
+    </div>
+
+    <article class="tl-card tl-answer">
+      <p class="label">Answer</p>
+      <div id="answer" aria-live="polite"></div>
+      <p id="cut" class="muted hidden">The answer was cut at the demo limit.</p>
+    </article>
   </section>
 
-  <section class="results hidden" id="results">
-    <article class="answer">
-      <p class="label">Answer <span id="speed" class="speed"></span></p>
-      <div id="answer"></div>
-    </article>
-    <article class="summary hidden" id="summary-card">
-      <p class="label">What just happened</p>
-      <dl id="summary"></dl>
-    </article>
-  </section>
+  <!-- Right: what is happening, live on top and fixed below. -->
+  <aside class="tl-side" aria-label="What is happening">
+    <section class="tl-card tl-live">
+      <div class="tl-live-head">
+        <span class="tl-pill" id="pill" data-phase="idle"><i></i><span id="phase">Ready</span></span>
+        <span class="num tl-clock" id="clock">0.0 s</span>
+      </div>
+      <p class="tl-phase-note muted" id="phase-note">Ask a question to start.</p>
+      <div class="tl-metrics">
+        <div><span class="tl-k">Speed</span><span class="tl-v num t-out" id="m-speed">–</span><span class="tl-u">tok/s</span></div>
+        <div><span class="tl-k">Words out</span><span class="tl-v num t-out" id="m-out">0</span><span class="tl-u">tokens</span></div>
+        <div><span class="tl-k">First word after</span><span class="tl-v num" id="m-ttft">–</span><span class="tl-u">s</span></div>
+        <div><span class="tl-k">Question in</span><span class="tl-v num t-in" id="m-in">–</span><span class="tl-u">tokens</span></div>
+      </div>
+      <svg class="tl-spark" id="spark" viewBox="0 0 300 48" preserveAspectRatio="none" aria-hidden="true">
+        <polyline id="spark-line" points="" />
+      </svg>
+    </section>
+
+    <section class="tl-card tl-path">
+      <p class="label">Each word crosses <span id="path-n">the</span> machines</p>
+      <div class="tl-chain" id="chain" data-on="0"></div>
+      <p class="muted tl-path-note">The model is split by layers: none of these machines could hold it alone.</p>
+    </section>
+
+    <section class="tl-card tl-facts">
+      <p class="label">The copy answering</p>
+      <dl id="facts">
+        <div><dt>Model</dt><dd id="f-model">–</dd></div>
+        <div><dt>Quantization</dt><dd id="f-quant">–</dd></div>
+        <div><dt>Parameters</dt><dd id="f-params">–</dd></div>
+        <div><dt>Machines</dt><dd id="f-machines">–</dd></div>
+        <div><dt>Hardware</dt><dd id="f-hw">–</dd></div>
+        <div><dt>Memory lent</dt><dd id="f-lent">–</dd></div>
+        <div><dt>Model in memory</dt><dd id="f-foot">–</dd></div>
+        <div><dt>Copy</dt><dd id="f-copy">–</dd></div>
+      </dl>
+    </section>
+  </aside>
 </main>
 
 <footer>
@@ -60,6 +103,6 @@
   <a href="https://github.com/asimovia/meshkore-llm">Source</a>
   </div>
 </footer>
-<script src="/try.js?v=3" defer></script>
+<script src="/try.js?v=4" defer></script>
 </body>
 </html>
