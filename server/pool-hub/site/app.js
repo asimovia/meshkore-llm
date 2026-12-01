@@ -303,8 +303,10 @@ function nodeStatus(n, clusters) {
     return { group: "standby", text: "loading" };
   }
   if (n.paused) return { group: "unavailable", text: PAUSE_TEXT[n.paused] || "paused" };
-  if (n.lending) return { group: "standby", text: "standby" };
-  return { group: "unavailable", text: "not lending" };
+  // The hub says why a machine sits outside every copy (`why`); older hubs
+  // do not, and the old labels stand.
+  if (n.lending) return { group: "standby", text: n.why || "standby", short: WHY_SHORT(n.why) || "standby" };
+  return { group: "unavailable", text: n.why || "not lending", short: n.why ? "collaboration off" : "not lending" };
 }
 
 /** "downloading model 36% (30.0 of 83.6 GB)", or without numbers when the
@@ -314,6 +316,17 @@ function downloadText(d) {
   const pct = Math.min(100, Math.floor((100 * d.done_bytes) / d.total_bytes));
   const gb = (b) => (b / 1e9).toFixed(1);
   return `downloading model ${pct}% (${gb(d.done_bytes)} of ${gb(d.total_bytes)} GB)`;
+}
+
+/** The table's short form of a hub reason; the full one is the tooltip. */
+function WHY_SHORT(why) {
+  if (!why) return null;
+  if (why.startsWith("reserve")) return "reserve";
+  if (why.startsWith("left out")) return why.replace(/^left out after breaking copies; /, "left out, ");
+  if (why.startsWith("waiting for more")) return "waiting for machines";
+  if (why.startsWith("waiting for a place")) return "waiting for a place";
+  if (why.startsWith("needs free disk")) return "needs disk";
+  return why;
 }
 
 const PAUSE_TEXT = { on_battery: "paused: on battery", low_power: "paused: low power", memory_pressure: "paused: memory" };
@@ -1111,6 +1124,8 @@ function boot() {
     const caps = n.caps || {};
     const items = [];
     const add = (k, v, cls) => items.push([k, v, cls]);
+    if (n.why) add("Why it waits", n.why, "txt");
+    add("Connected for", fmt.duration(n.online_secs), "txt");
     add("Chip / GPU", caps.gpu || hardwareText(n), "txt");
     add("CPU", caps.cpu ? `${caps.cpu}${caps.cpu_cores ? ` · ${caps.cpu_cores} cores` : ""}` : caps.cpu_cores ? `${caps.cpu_cores} cores` : "not reported", "txt");
     add("System", systemText(n), "txt");
@@ -1198,7 +1213,7 @@ function boot() {
       role.append(el("span", `chip-role ${n.role || "standby"}`, n.role || "standby"));
       const c = contribution(n);
       const state = td("st");
-      const short = st.text.replace(/^downloading model (\d+%).*$/, "downloading $1");
+      const short = st.short || st.text.replace(/^downloading model (\d+%).*$/, "downloading $1");
       const sp = el("span", `state ${st.group}`);
       sp.append(el("i"), document.createTextNode(short));
       if (short !== st.text) sp.title = st.text;

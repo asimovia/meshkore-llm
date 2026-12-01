@@ -729,6 +729,12 @@ pub struct NodeInfo {
     /// Its last update check (POOL43). Absent from nodes before 0.1.24.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
+    /// Why a machine outside every copy is there, in plain words: its
+    /// owner has collaboration off, it waits for more machines, it is the
+    /// reserve, or it is left out for a while after breaking copies. No
+    /// names, no addresses: only the pool's own view of the machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -2045,6 +2051,16 @@ impl PoolHub {
                         checked_secs_ago: now.duration_since(*at).as_secs(),
                         state: c.state.chars().take(120).collect(),
                     }),
+                    why: if member.is_some() {
+                        None
+                    } else {
+                        outside_reason(
+                            &NodeEntryView { lending: n.lending, paused: n.paused.is_some(), disk_short: n.disk_short.is_some() },
+                            inner.clusters.iter().any(|g| g.serving),
+                            inner.nodes.values().filter(|x| x.lending).count(),
+                            struck_out_left(&inner.strikes, id, now),
+                        )
+                    },
                 }
             })
             .collect();
@@ -3026,15 +3042,46 @@ fn strike(inner: &mut Inner, id: &str, now: Instant, why: &str) {
 
 /// Whether `id` broke copies often enough to stay out for now (POOL56).
 fn struck_out(strikes: &HashMap<String, Vec<Instant>>, id: &str, now: Instant) -> bool {
-    let Some(s) = strikes.get(id) else { return false };
+    struck_out_left(strikes, id, now).is_some()
+}
+
+/// How long a struck-out node stays out from `now`, or None when it is in.
+fn struck_out_left(strikes: &HashMap<String, Vec<Instant>>, id: &str, now: Instant) -> Option<Duration> {
+    let s = strikes.get(id)?;
     let recent: Vec<&Instant> = s.iter().filter(|t| now.saturating_duration_since(**t) < STRIKE_WINDOW).collect();
     if recent.len() < 2 {
-        return false;
+        return None;
     }
     let last = **recent.iter().max().unwrap();
     let doublings = (recent.len() - 2).min(8) as u32;
     let out = STRIKE_OUT_BASE.saturating_mul(1 << doublings).min(STRIKE_OUT_MAX);
-    now.saturating_duration_since(last) < out
+    out.checked_sub(now.saturating_duration_since(last)).filter(|d| !d.is_zero())
+}
+
+/// The plain-words reason a machine is outside every copy (see `NodeInfo::why`).
+fn outside_reason(n: &NodeEntryView, serving: bool, lenders: usize, left: Option<Duration>) -> Option<String> {
+    if !n.lending {
+        return Some(if n.paused { "paused by its owner's settings".into() } else { "collaboration is off on this machine".into() });
+    }
+    if let Some(d) = left {
+        return Some(format!("left out after breaking copies; back in {} min", d.as_secs().div_ceil(60)));
+    }
+    if n.disk_short {
+        return Some("needs free disk for the model".into());
+    }
+    if serving {
+        return Some("reserve: the running copy does not need it".into());
+    }
+    if lenders < 2 {
+        return Some("waiting for more machines".into());
+    }
+    Some("waiting for a place in the next copy".into())
+}
+
+struct NodeEntryView {
+    lending: bool,
+    paused: bool,
+    disk_short: bool,
 }
 
 /// The worker of `g` whose link most likely dropped when its head aborted
@@ -5537,6 +5584,30 @@ mod tests {
             assert_eq!(!in_copy(&hub), left_out, "b lends {b_budget}");
             assert_eq!(hub.status().state, PoolState::Serving);
         }
+    }
+
+    /// A machine outside every copy says why, in plain words; a member says nothing.
+    #[test]
+    fn a_machine_outside_the_copy_says_why() {
+        let hub = hub_with(pair_cfg());
+        let (head, _worker, _gen) = serving_pair(&hub);
+        let spare = join(&hub, "spare", 21);
+        let why = |hub: &PoolHub, id: &str| hub.stats().nodes.iter().find(|n| n.id == short(id)).and_then(|n| n.why.clone());
+        assert_eq!(why(&hub, &head.id()), None, "a member needs no reason");
+        assert_eq!(why(&hub, &spare.id()).as_deref(), Some("reserve: the running copy does not need it"));
+        hub.on_message(&spare.id(), ToCoordinator::Lending { lending: false, budget_bytes: 0, paused: None, ram_budget_bytes: None });
+        assert_eq!(why(&hub, &spare.id()).as_deref(), Some("collaboration is off on this machine"));
+    }
+
+    /// A struck-out node says how long it stays out.
+    #[test]
+    fn struck_out_left_counts_down() {
+        let now = Instant::now();
+        let mut strikes = HashMap::new();
+        strikes.insert("x".to_string(), vec![now - Duration::from_secs(60), now - Duration::from_secs(10)]);
+        let left = struck_out_left(&strikes, "x", now).expect("out");
+        assert!(left <= STRIKE_OUT_BASE && left > STRIKE_OUT_BASE - Duration::from_secs(11));
+        assert!(struck_out_left(&strikes, "x", now + STRIKE_OUT_BASE).is_none());
     }
 
     /// The node's last update check shows in the monitor.
