@@ -271,6 +271,11 @@ pub struct NodeCredit {
     /// it counts for that wallet, not for the node's own key.
     #[serde(default)]
     pub to_wallet: f64,
+    /// Credits from copies with machines the hub does not trust: their
+    /// heads' reports are not checked yet, so these cannot be spent until
+    /// a replay check confirms them (pool-trust-and-balance B3).
+    #[serde(default)]
+    pub pending: f64,
 }
 
 /// What a wallet holds beyond its own key's entries (POOL47).
@@ -330,6 +335,10 @@ pub struct Balance {
     /// `granted + earned + merged_in - merged_out - spent`; below zero
     /// after a last answer that cost more than was left.
     pub balance: i64,
+    /// Earned in copies whose work is not verified yet: shown, not
+    /// spendable, not in `balance` (B3).
+    #[serde(default)]
+    pub pending: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -639,7 +648,8 @@ impl Ledger {
         let spent = signed + book.map_or(0, |w| w.charged);
         let (merged_in, merged_out) = book.map_or((0, 0), |w| (w.merged_in, w.merged_out));
         let balance = (granted + earned + merged_in) as i64 - (merged_out + spent) as i64;
-        Balance { granted, earned, spent, merged_in, merged_out, balance }
+        let pending = data.nodes.get(pubkey).map_or(0.0, |n| n.pending).floor() as u64;
+        Balance { granted, earned, spent, merged_in, merged_out, balance, pending }
     }
 
     /// `tokens` produced by a cluster whose members held `shares` bytes
@@ -734,6 +744,28 @@ impl Ledger {
     /// it), plus merges in, minus merges out and what it spent.
     pub fn balance(&self, pubkey: &str) -> Balance {
         Self::balance_in(&self.state.lock().unwrap().0, pubkey)
+    }
+
+    /// Tokens served by a copy whose machines are not all trusted: each
+    /// member's share is recorded as pending, not earned (B3). Counted in
+    /// the machine's served tokens; never in a balance until checked.
+    pub fn credit_pending(&self, shares: &[(String, u64)], tokens: u64, requests: u64, unix_secs: u64) {
+        let total: u64 = shares.iter().map(|(_, b)| b).sum();
+        if (tokens == 0 && requests == 0) || total == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        for (node, bytes) in shares {
+            let share = tokens as f64 * *bytes as f64 / total as f64;
+            let row = day_row(&mut st.0, node, unix_secs);
+            row.served_tokens += tokens;
+            row.served_requests += requests;
+            note(&mut st.0, node, "served_pending", requests, tokens, share, unix_secs);
+            let c = st.0.nodes.entry(node.clone()).or_default();
+            c.pending += share;
+            c.tokens_served += tokens;
+        }
+        st.1 = true;
     }
 
     /// Seconds `nodes` were connected and lending. Kept in memory and
@@ -868,6 +900,21 @@ impl UsageMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B3: what an unchecked copy serves is pending: shown, never in the
+    /// balance. Negative control: the same tokens through `credit_at` are
+    /// earned and spendable.
+    #[test]
+    fn unchecked_copies_earn_pending_credits_only() {
+        let l = Ledger::open(None);
+        l.credit_pending(&[("aa".into(), 1), ("bb".into(), 1)], 1000, 1, 100);
+        let b = l.balance("aa");
+        assert_eq!((b.earned, b.pending, b.balance), (0, 500, 0));
+        assert_eq!(l.node("aa").tokens_served, 1000);
+        l.credit_at(&[("aa".into(), 1), ("bb".into(), 1)], 1000, 1, 200);
+        let b = l.balance("aa");
+        assert_eq!((b.earned, b.pending, b.balance), (500, 500, 500));
+    }
 
     /// pool-trust-and-balance A1: a machine's statement has one row per
     /// day, its latest activity, its lending time, and what its wallet

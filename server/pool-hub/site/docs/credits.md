@@ -57,6 +57,13 @@ Three places, all reading the same ledger on the hub:
   today), `days` (one row per UTC day, 30 days) and `recent` (latest
   activity).
 
+Credits earned in a copy that includes machines MeshKore does not run are
+shown as **pending**: that copy's head reports its own work, and nothing
+checks it yet. Pending credits are not in the balance and cannot be spent
+until the hub's replay check confirms them (coming; see
+[Security](security.md)). Copies of MeshKore's machines earn spendable
+credits at once.
+
 These pages are public, like the network monitor: anyone with the id sees
 the same numbers. They hold counts and tokens only, never what was asked or
 answered, and no name or address. The node id is the machine's public key;

@@ -100,6 +100,7 @@
       state = `${(v.machines || []).length} machine(s) earn into this wallet.`;
     }
     if (c.granted) state += ` Includes ${n(c.granted)} welcome credits.`;
+    if (c.pending) state += ` ${n(c.pending)} more credits wait for a check of the copy that earned them and are not spendable yet.`;
     set("state", state);
     chart(v.days || []);
 
@@ -112,12 +113,14 @@
     }
     for (const a of v.recent || []) {
       const tr = document.createElement("tr");
-      const cells = [ago(a.t), a.kind === "served" ? "Served" : "Asked", n(a.requests), n(a.tokens), (a.kind === "served" ? "+" : "−") + n(a.credits)];
+      const served = a.kind.startsWith("served");
+      const what = a.kind === "served_pending" ? "Served, pending check" : served ? "Served" : "Asked";
+      const cells = [ago(a.t), what, n(a.requests), n(a.tokens), (served ? "+" : "−") + n(a.credits)];
       cells.forEach((x, i) => {
         const td = document.createElement("td");
         td.textContent = x;
         if (i >= 2) td.className = "num";
-        if (i === 1 || i === 4) td.classList.add(a.kind);
+        if (i === 1 || i === 4) td.classList.add(served ? "served" : "asked");
         tr.append(td);
       });
       body.append(tr);

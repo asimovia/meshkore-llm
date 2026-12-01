@@ -1009,7 +1009,7 @@ mod tests {
         assert!(ask_to_chat(&json!([1])).is_err());
 
         let answer = json!({ "model": "m1", "choices": [{ "message": { "content": "hello" } }], "usage": { "prompt_tokens": 3, "completion_tokens": 1 } });
-        let b = Balance { granted: 10, earned: 0, spent: 4, merged_in: 0, merged_out: 0, balance: 6 };
+        let b = Balance { granted: 10, earned: 0, spent: 4, merged_in: 0, merged_out: 0, balance: 6, pending: 0 };
         let out = chat_to_ask(&answer, Some(&b)).unwrap();
         assert_eq!(out, json!({ "output": "hello", "model": "m1", "usage": { "prompt_tokens": 3, "completion_tokens": 1 }, "credits": { "balance": 6 } }));
         // Every path the card promises in `returns` is in the reply.

@@ -1274,7 +1274,15 @@ impl PoolHub {
                 // was credited by the earlier hub.
                 if !(first && g.id < first_gen) {
                     let shares: Vec<(String, u64)> = g.plan.members.iter().map(|m| (m.node_id.clone(), m.share_bytes)).collect();
-                    self.ledger.credit_at(&shares, crate::credits::earned_tokens(served, d_in, earn_prompt()), d_req, unix_now());
+                    let tokens = crate::credits::earned_tokens(served, d_in, earn_prompt());
+                    // A copy with machines the hub does not trust reports
+                    // its own work: pending until a replay check (B3).
+                    let checked = g.plan.members.iter().all(|m| self.cfg.trusted.as_ref().is_none_or(|t| t.contains(&m.node_id.to_ascii_lowercase())));
+                    if checked {
+                        self.ledger.credit_at(&shares, tokens, d_req, unix_now());
+                    } else {
+                        self.ledger.credit_pending(&shares, tokens, d_req, unix_now());
+                    }
                 }
                 // A head that holds requests does RPC round trips for every
                 // token. None at all for `hung_after` means its engine is
