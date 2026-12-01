@@ -239,3 +239,40 @@ mod tests {
         assert!(!summarize(Some(&opted_out)).pause_on_low_power);
     }
 }
+
+/// The menu's two balance lines from the node's `GET /balance` (the hub's
+/// public statement of this machine, pool-trust-and-balance A3):
+/// "Balance: 12,345 credits" and "Earned today: 678". `None` when the
+/// answer is not a statement (hub unreachable, machine not known yet).
+pub fn balance_lines(v: &Value) -> Option<(String, String)> {
+    let balance = v["credits"]["balance"].as_i64()?;
+    let today = v["totals"]["earned_today"].as_u64().unwrap_or(0);
+    Some((format!("Balance: {} credits", thousands(balance)), format!("Earned today: {}", thousands(today as i64))))
+}
+
+fn thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::*;
+
+    #[test]
+    fn balance_lines_read_the_statement() {
+        let v = serde_json::json!({"credits": {"balance": 1234567}, "totals": {"earned_today": 980}});
+        assert_eq!(balance_lines(&v), Some(("Balance: 1,234,567 credits".into(), "Earned today: 980".into())));
+        let neg = serde_json::json!({"credits": {"balance": -50}, "totals": {}});
+        assert_eq!(balance_lines(&neg).unwrap().0, "Balance: -50 credits");
+        // Negative control: an error from the hub is not a balance.
+        assert_eq!(balance_lines(&serde_json::json!({"error": "unknown id"})), None);
+    }
+}

@@ -67,6 +67,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .route("/v1/models", get(models))
         .route("/status", get(status))
         .route("/credits", get(credits))
+        .route("/balance", get(balance))
         .route("/network/ask", post(network_ask))
         .route("/control/settings", post(update_settings))
         .route("/control/shutdown", post(shutdown))
@@ -114,6 +115,18 @@ fn error_json(code: StatusCode, msg: &str) -> Response {
 /// to this machine's own `/v1/chat/completions` are free and not in it.
 async fn credits(State(rt): State<Arc<Runtime>>) -> Response {
     hub_signed(&rt, reqwest::Method::GET, "/pool/v1/credits", Vec::new()).await
+}
+
+/// `GET /balance`: this machine's public statement on the hub
+/// (`/pool/v1/balance/<node id>`): balance, earned today, 30 days, latest
+/// activity. What the app's menu shows (pool-trust-and-balance A3).
+async fn balance(State(rt): State<Arc<Runtime>>) -> Response {
+    hub_signed(&rt, reqwest::Method::GET, &format!("/pool/v1/balance/{}", rt.node_id), Vec::new()).await
+}
+
+/// This machine's balance page on the hub.
+fn dashboard_url(coordinator: &str, node_id: &str) -> String {
+    format!("{}/node/{node_id}", coordinator.trim_end_matches('/'))
 }
 
 /// `POST /network/ask`: ask the network as the MeshKore agent it is
@@ -261,6 +274,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
     let view = rt.view.read().unwrap().clone();
     Json(serde_json::json!({
         "node_id": rt.node_id,
+        "dashboard": dashboard_url(&rt.coordinator, &rt.node_id),
         "wallet": *rt.wallet.read().unwrap(),
         "name": rt.name,
         "version": crate::VERSION,
@@ -424,6 +438,12 @@ async fn update_settings(State(rt): State<Arc<Runtime>>, Json(change): Json<Sett
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_is_the_hub_page_of_this_node() {
+        assert_eq!(dashboard_url("https://llm.meshkore.com", "ab12"), "https://llm.meshkore.com/node/ab12");
+        assert_eq!(dashboard_url("https://llm.meshkore.com/", "ab12"), "https://llm.meshkore.com/node/ab12");
+    }
 
     #[test]
     fn loopback_authority_parsing() {

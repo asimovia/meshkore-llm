@@ -42,6 +42,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(25);
 const LOG_ROTATE_BYTES: u64 = 20 * 1024 * 1024;
 /// Polls an alert must last before it shows (about 9 s).
 const ALERT_POLLS: u32 = 3;
+/// Polls between two balance reads (about a minute).
+const BALANCE_EVERY_POLLS: u32 = 20;
 
 struct Items {
     menu: Menu<Wry>,
@@ -65,6 +67,11 @@ struct Items {
     pause_on_battery: CheckMenuItem<Wry>,
     pause_on_low_power: CheckMenuItem<Wry>,
     shares: Vec<(u8, CheckMenuItem<Wry>)>,
+    /// "Balance: N credits" and "Earned today: N" (pool-trust-and-balance A3).
+    balance: MenuItem<Wry>,
+    earned_today: MenuItem<Wry>,
+    /// This machine's page on the hub, from the node's `/status`.
+    my_dashboard: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -89,6 +96,26 @@ fn hub_url() -> String {
 
 async fn get_status() -> Option<Value> {
     http().get(format!("{API}/status")).send().await.ok()?.json().await.ok()
+}
+
+/// The node's `/balance`: it asks the hub, so it gets more time than a
+/// loopback status read.
+async fn get_balance() -> Option<Value> {
+    let r = http().get(format!("{API}/balance")).timeout(Duration::from_secs(15)).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    r.json().await.ok()
+}
+
+/// Balance lines in the menu; left as they were when the hub cannot be
+/// reached, so a short outage does not blank them.
+fn refresh_balance(app: &AppHandle, v: Option<&Value>) {
+    let items = app.state::<Items>();
+    if let Some((balance, today)) = v.and_then(status::balance_lines) {
+        let _ = items.balance.set_text(balance);
+        let _ = items.earned_today.set_text(today);
+    }
 }
 
 async fn post(path: &str, body: Value) -> bool {
@@ -187,6 +214,9 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
     } else {
         view.alert.clone()
     };
+    if let Some(url) = s.and_then(|s| s["dashboard"].as_str()).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+        *items.my_dashboard.lock().unwrap() = Some(url.to_string());
+    }
     if let Some(dir) = s.and_then(|s| s["disk"]["models_dir"].as_str()) {
         *items.models_dir.lock().unwrap() = Some(dir.to_string());
     }
@@ -325,6 +355,11 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                     }
                 }
             }
+            "my_dashboard" => {
+                // Nodes before 0.1.36 do not say their page: the monitor.
+                let url = app.state::<Items>().my_dashboard.lock().unwrap().clone().unwrap_or_else(hub_url);
+                let _ = app.opener().open_url(url, None::<&str>);
+            }
             "dashboard" => {
                 let _ = app.opener().open_url(hub_url(), None::<&str>);
             }
@@ -385,6 +420,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let login_on = app.autolaunch().is_enabled().unwrap_or(false);
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, login_on, None::<&str>)?;
     let dashboard = MenuItem::with_id(app, "dashboard", "Open pool dashboard", true, None::<&str>)?;
+    let balance = MenuItem::with_id(app, "balance", "Balance: …", false, None::<&str>)?;
+    let earned_today = MenuItem::with_id(app, "earned_today", "Earned today: …", false, None::<&str>)?;
+    let my_dashboard = MenuItem::with_id(app, "my_dashboard", "Open my dashboard", true, None::<&str>)?;
     let log = MenuItem::with_id(app, "log", "Show node log", true, None::<&str>)?;
     // The store build shows its version; the store updates it.
     let updates = MenuItem::with_id(
@@ -406,8 +444,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     if STORE {
         entries.push(&what);
     }
-    let (s1, s2, s3, s4) = (sep()?, sep()?, sep()?, sep()?);
+    let (s1, s2, s3, s4, s5) = (sep()?, sep()?, sep()?, sep()?, sep()?);
     entries.extend([&s1 as &dyn tauri::menu::IsMenuItem<Wry>, &pool, &s4]);
+    entries.extend([&balance as &dyn tauri::menu::IsMenuItem<Wry>, &earned_today, &my_dashboard, &s5]);
     entries.extend([&share_menu as &dyn tauri::menu::IsMenuItem<Wry>, &pause_on_battery, &pause_on_low_power, &s2, &dashboard, &log]);
     if !STORE {
         entries.push(&login);
@@ -439,6 +478,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         pause_on_battery,
         pause_on_low_power,
         shares,
+        balance,
+        earned_today,
+        my_dashboard: Mutex::new(None),
     });
     Ok(())
 }
@@ -541,8 +583,14 @@ fn main() {
                 // The only place a node is restarted: after its own crash,
                 // and when a node this app did not start goes away.
                 let mut silent = 0;
+                let mut polls: u32 = 0;
                 loop {
                     let s = get_status().await;
+                    // The balance once a minute, from the hub through the node.
+                    if s.is_some() && polls % BALANCE_EVERY_POLLS == 0 {
+                        refresh_balance(&app, get_balance().await.as_ref());
+                    }
+                    polls = polls.wrapping_add(1);
                     silent = if s.is_some() { 0 } else { silent + 1 };
                     if silent >= SILENT_POLLS && app.state::<Node>().child.lock().unwrap().is_none() {
                         silent = 0;
