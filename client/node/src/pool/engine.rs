@@ -626,6 +626,23 @@ mod tests {
         assert_eq!(value_after(&args, "--alias"), Some("qwen-test"), "clients see the catalog id, not the path");
     }
 
+    /// POOL68: the head's engine never runs at a log level that writes
+    /// requests (prompts, answers) to its log file, nor keeps prompts in a
+    /// file of its own. Negative control: the check finds a verbose flag
+    /// when one is there.
+    #[test]
+    fn head_engine_logs_no_request_content() {
+        let content_flags = |args: &[String]| {
+            args.iter().any(|a| matches!(a.as_str(), "-v" | "--verbose" | "--log-verbose" | "--verbose-prompt" | "--log-verbosity" | "-lv" | "--slot-save-path" | "--log-file"))
+        };
+        for n in [0, 2] {
+            assert!(!content_flags(&head_args(&head(n))), "head with {n} peers");
+        }
+        let mut bad = head_args(&head(0));
+        bad.push("--verbose".into());
+        assert!(content_flags(&bad));
+    }
+
     #[test]
     fn multi_node_head_names_rpc_devices_in_plan_order() {
         let args = head_args(&head(2));
