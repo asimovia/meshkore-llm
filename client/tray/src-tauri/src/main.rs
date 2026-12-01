@@ -52,9 +52,16 @@ struct Items {
     /// still connecting does not flash red.
     alert_state: Mutex<(Option<status::Alert>, Option<status::Alert>, u32)>,
     models_dir: Mutex<Option<String>>,
+    /// "MeshKore LLM: On" / "Off" / "Paused": the first thing the owner reads.
+    header: MenuItem<Wry>,
     this_machine: MenuItem<Wry>,
     pool: MenuItem<Wry>,
-    lend: CheckMenuItem<Wry>,
+    /// The main switch: "Turn Off" while on, "Turn On" while off.
+    power: MenuItem<Wry>,
+    /// Lending as the node last said, for the switch.
+    lending: AtomicBool,
+    /// The icon now shown (gray, blue, red), so it is set only on a change.
+    icon: Mutex<Option<IconState>>,
     pause_on_battery: CheckMenuItem<Wry>,
     pause_on_low_power: CheckMenuItem<Wry>,
     shares: Vec<(u8, CheckMenuItem<Wry>)>,
@@ -184,10 +191,27 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
         *items.models_dir.lock().unwrap() = Some(dir.to_string());
     }
     show_alert(app, &items, alert);
+    let paused = s.is_some_and(|s| s["paused"].is_string());
+    let _ = items.header.set_text(match (s.is_some(), view.lending, paused) {
+        (false, _, _) => "MeshKore LLM: starting",
+        (true, false, _) => "MeshKore LLM: Off",
+        (true, true, true) => "MeshKore LLM: Paused",
+        (true, true, false) => "MeshKore LLM: On",
+    });
     let _ = items.this_machine.set_text(view.this_machine);
     let _ = items.pool.set_text(view.pool);
-    let _ = items.lend.set_enabled(s.is_some());
-    let _ = items.lend.set_checked(view.lending);
+    items.lending.store(view.lending, Ordering::SeqCst);
+    let _ = items.power.set_enabled(s.is_some());
+    let _ = items.power.set_text(if view.lending { "Turn Off" } else { "Turn On" });
+    let problem = items.alert_state.lock().unwrap().0.as_ref().is_some_and(|a| a.level == status::Level::Problem);
+    let state = if problem {
+        IconState::Problem
+    } else if view.lending && !paused && s.is_some() {
+        IconState::On
+    } else {
+        IconState::Off
+    };
+    set_icon(app, &items, state);
     let _ = items.pause_on_battery.set_enabled(s.is_some());
     let _ = items.pause_on_battery.set_checked(view.pause_on_battery);
     let _ = items.pause_on_low_power.set_enabled(s.is_some());
@@ -227,22 +251,40 @@ fn show_alert(app: &AppHandle, items: &Items, alert: Option<status::Alert>) {
             let _ = items.menu.remove(&items.alert);
         }
     }
+    let _ = red;
     if let Some(tray) = app.tray_by_id("hyverk") {
-        let icon = if red { Image::from_bytes(include_bytes!("../icons/tray-alert.png")) } else { normal_icon() };
-        if let Ok(icon) = icon {
-            let _ = tray.set_icon(Some(icon));
-            let _ = tray.set_icon_as_template(cfg!(target_os = "macos") && !red);
-        }
         let _ = tray.set_tooltip(Some(want.as_ref().map(|a| format!("MeshKore LLM: {}", a.text.trim_start_matches("⚠ "))).unwrap_or_else(|| "MeshKore LLM".into())));
     }
     *shown = want;
 }
 
-fn normal_icon() -> tauri::Result<Image<'static>> {
-    #[cfg(target_os = "macos")]
-    return Image::from_bytes(include_bytes!("../icons/tray.png"));
-    #[cfg(not(target_os = "macos"))]
-    return Image::from_bytes(include_bytes!("../icons/tray-color.png"));
+/// The tray icon's colour (POOL58): pale gray while off or paused, blue
+/// while on, red when something keeps the machine out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IconState {
+    Off,
+    On,
+    Problem,
+}
+
+fn icon_image(state: IconState) -> tauri::Result<Image<'static>> {
+    Image::from_bytes(match state {
+        IconState::Off => include_bytes!("../icons/tray-off.png").as_slice(),
+        IconState::On => include_bytes!("../icons/tray-on.png").as_slice(),
+        IconState::Problem => include_bytes!("../icons/tray-alert.png").as_slice(),
+    })
+}
+
+fn set_icon(app: &AppHandle, items: &Items, state: IconState) {
+    let mut cur = items.icon.lock().unwrap();
+    if *cur == Some(state) {
+        return;
+    }
+    if let (Some(tray), Ok(img)) = (app.tray_by_id("hyverk"), icon_image(state)) {
+        let _ = tray.set_icon(Some(img));
+        let _ = tray.set_icon_as_template(false);
+        *cur = Some(state);
+    }
 }
 
 fn on_menu(app: &AppHandle, event: MenuEvent) {
@@ -251,8 +293,8 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
     tauri::async_runtime::spawn(async move {
         let items = app.state::<Items>();
         match id.as_str() {
-            "lend" => {
-                let on = items.lend.is_checked().unwrap_or(false);
+            "power" => {
+                let on = !items.lending.load(Ordering::SeqCst);
                 post("/control/settings", json!({ "lending": on })).await;
             }
             "pause_battery" => {
@@ -266,9 +308,6 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             "alert" => {
                 let kind = items.alert_state.lock().unwrap().0.as_ref().map(|a| a.kind);
                 match kind {
-                    Some(status::AlertKind::TurnOn) => {
-                        post("/control/settings", json!({ "lending": true })).await;
-                    }
                     Some(status::AlertKind::Disk) => {
                         // Where the models live: the owner sees what fills it.
                         let dir = items.models_dir.lock().unwrap().clone();
@@ -322,10 +361,10 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let alert = MenuItem::with_id(app, "alert", "", true, None::<&str>)?;
+    let header = MenuItem::with_id(app, "header", "MeshKore LLM: starting", false, None::<&str>)?;
     let this_machine = MenuItem::with_id(app, "this", "Starting the node", false, None::<&str>)?;
     let pool = MenuItem::with_id(app, "pool", "Pool: connecting", false, None::<&str>)?;
-    let lend_label = if STORE { "Collaborate on large models" } else { "Lend this computer" };
-    let lend = CheckMenuItem::with_id(app, "lend", lend_label, false, false, None::<&str>)?;
+    let power = MenuItem::with_id(app, "power", "Turn On", false, None::<&str>)?;
     // Store build: one plain line under the switch saying what it does.
     let what = MenuItem::with_id(
         app,
@@ -361,13 +400,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     // cannot write a LaunchAgent (SMAppService later, POOL52), and an MSIX
     // declares a startup task the owner turns on in Windows Settings
     // (POOL51).
-    let mut entries: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&this_machine, &pool];
-    let (s1, s2, s3) = (sep()?, sep()?, sep()?);
-    entries.push(&s1);
-    entries.push(&lend);
+    // The switch first (POOL58): what it is, what it is doing, and the one
+    // action that turns it on or off; then the pool; then the settings.
+    let mut entries: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&header, &this_machine, &power];
     if STORE {
         entries.push(&what);
     }
+    let (s1, s2, s3, s4) = (sep()?, sep()?, sep()?, sep()?);
+    entries.extend([&s1 as &dyn tauri::menu::IsMenuItem<Wry>, &pool, &s4]);
     entries.extend([&share_menu as &dyn tauri::menu::IsMenuItem<Wry>, &pause_on_battery, &pause_on_low_power, &s2, &dashboard, &log]);
     if !STORE {
         entries.push(&login);
@@ -375,10 +415,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     entries.extend([&updates as &dyn tauri::menu::IsMenuItem<Wry>, &s3, &quit]);
     let menu = Menu::with_items(app, &entries)?;
 
-    let icon = normal_icon()?;
+    let icon = icon_image(IconState::Off)?;
     TrayIconBuilder::with_id("hyverk")
         .icon(icon)
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_as_template(false)
         .tooltip("MeshKore LLM")
         .menu(&menu.clone())
         .show_menu_on_left_click(true)
@@ -390,9 +430,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         alert,
         alert_state: Mutex::new((None, None, 0)),
         models_dir: Mutex::new(None),
+        header,
         this_machine,
         pool,
-        lend,
+        power,
+        lending: AtomicBool::new(false),
+        icon: Mutex::new(Some(IconState::Off)),
         pause_on_battery,
         pause_on_low_power,
         shares,

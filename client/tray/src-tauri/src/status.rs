@@ -24,8 +24,6 @@ pub struct Alert {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Level {
-    /// The menu line only: a choice of the owner, such as lending off.
-    Notice,
     /// The menu line and a red icon: the machine cannot take part.
     Problem,
 }
@@ -33,7 +31,6 @@ pub enum Level {
 /// What clicking the alert line does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AlertKind {
-    TurnOn,
     Disk,
     Log,
     Network,
@@ -84,7 +81,7 @@ pub fn summarize(s: Option<&Value>) -> View {
             }
             Some("starting") => "Loading the model".into(),
             Some("ready") if STORE => format!("Collaborating, using {}", gb(budget)),
-            Some("ready") => format!("Lending {}", gb(budget)),
+            Some("ready") => format!("Lending {} to the pool", gb(budget)),
             Some("failed") => "Engine failed, see the node log".into(),
             _ if STORE => format!("Ready with {}, waiting for other machines", gb(budget)),
             _ => format!("Offering {}, waiting for the pool", gb(budget)),
@@ -135,10 +132,9 @@ fn alert_of(s: &Value, lending: bool) -> Option<Alert> {
     if lending && s["pool"].is_null() {
         return problem(AlertKind::Network, "⚠ Cannot reach the pool. Check the internet connection".into());
     }
-    if !lending {
-        let text = if STORE { "Collaboration is off. Click to turn it on" } else { "Lending is off. Click to turn it on" };
-        return Some(Alert { level: Level::Notice, kind: AlertKind::TurnOn, text: text.into() });
-    }
+    // Off is the owner's choice: the header says "Off" and the switch
+    // "Turn On"; no alert.
+    let _ = lending;
     None
 }
 
@@ -162,7 +158,7 @@ mod tests {
             "pool": { "state": "serving", "model_name": "Qwen3.6 35B", "nodes_lending": 2, "lent_bytes": 40_000_000_000u64 },
         });
         let v = summarize(Some(&s));
-        let want = if STORE { "Collaborating, using 18 GB" } else { "Lending 18 GB" };
+        let want = if STORE { "Collaborating, using 18 GB" } else { "Lending 18 GB to the pool" };
         assert_eq!(v.this_machine, want);
         assert_eq!(v.pool, "Pool: Qwen3.6 35B on 2 nodes");
         assert_eq!(v.share_pct, Some(75));
@@ -207,8 +203,7 @@ mod tests {
             "disk_short": { "needs_free_bytes": 1, "volume": "C:", "over_link": true } });
         assert_eq!(summarize(Some(&over_link)).alert, None, "serving over the link is not a fault");
         let off = json!({ "lending": false, "pool": { "state": "idle" } });
-        let a = summarize(Some(&off)).alert.expect("off");
-        assert_eq!((a.level, a.kind), (Level::Notice, AlertKind::TurnOn));
+        assert_eq!(summarize(Some(&off)).alert, None, "off is a choice, not an alert");
         let failed = json!({ "lending": true, "engine": { "state": { "state": "failed" } }, "pool": null });
         assert_eq!(summarize(Some(&failed)).alert.unwrap().kind, AlertKind::Log, "a failed engine comes first");
         let offline = json!({ "lending": true, "pool": null });

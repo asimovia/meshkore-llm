@@ -114,12 +114,44 @@ mod platform {
     use super::PowerState;
     use std::ffi::{c_char, c_void};
 
-    /// `kIOPSTimeRemainingUnlimited`: attached to an unlimited power source.
-    const UNLIMITED: f64 = -2.0;
-
     #[link(name = "IOKit", kind = "framework")]
     extern "C" {
-        fn IOPSGetTimeRemainingEstimate() -> f64;
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSGetProvidingPowerSourceType(blob: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringGetCString(s: *const c_void, buf: *mut c_char, len: isize, encoding: u32) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+
+    /// The source the Mac draws from, as `pmset -g batt` names it: "AC
+    /// Power", "Battery Power" or "UPS Power". POOL58: the time-remaining
+    /// estimate read before this was "unknown" (-1) for a while after the
+    /// cable went in, which counted as battery and kept lending paused.
+    fn providing() -> Option<String> {
+        // SAFETY: the blob is owned here and released once; the type string
+        // is borrowed from it (Get rule) and copied out before the release.
+        unsafe {
+            let blob = IOPSCopyPowerSourcesInfo();
+            if blob.is_null() {
+                return None;
+            }
+            let t = IOPSGetProvidingPowerSourceType(blob);
+            let mut buf = [0 as c_char; 64];
+            let ok = !t.is_null() && CFStringGetCString(t, buf.as_mut_ptr(), buf.len() as isize, UTF8) != 0;
+            let out = ok.then(|| std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
+            CFRelease(blob);
+            out
+        }
+    }
+
+    /// Only "Battery Power" is battery; a Mac without a battery, or one the
+    /// system cannot read, counts as mains power.
+    pub(super) fn is_battery(source: Option<&str>) -> bool {
+        source == Some("Battery Power")
     }
 
     #[link(name = "Foundation", kind = "framework")]
@@ -155,9 +187,7 @@ mod platform {
     }
 
     pub fn read() -> PowerState {
-        // SAFETY: plain IOKit query with no arguments.
-        let remaining = unsafe { IOPSGetTimeRemainingEstimate() };
-        PowerState { on_battery: remaining != UNLIMITED, low_power: low_power_mode() }
+        PowerState { on_battery: is_battery(providing().as_deref()), low_power: low_power_mode() }
     }
 }
 
@@ -217,6 +247,20 @@ mod tests {
 
     const AC: PowerState = PowerState { on_battery: false, low_power: false };
     const BATT: PowerState = PowerState { on_battery: true, low_power: false };
+
+    /// POOL58: only the battery source is battery; this Mac reads as it is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reads_the_providing_source() {
+        assert!(platform::is_battery(Some("Battery Power")));
+        assert!(!platform::is_battery(Some("AC Power")), "negative control");
+        assert!(!platform::is_battery(Some("UPS Power")));
+        assert!(!platform::is_battery(None), "no battery or no answer: mains");
+        let pmset = std::process::Command::new("pmset").args(["-g", "batt"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        if let Ok(out) = pmset {
+            assert_eq!(platform::read().on_battery, out.contains("'Battery Power'"), "agrees with pmset: {out}");
+        }
+    }
     const LOW: PowerState = PowerState { on_battery: false, low_power: true };
 
     #[test]
