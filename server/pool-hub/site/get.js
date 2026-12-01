@@ -12,7 +12,10 @@
       $("win-btn").classList.remove("hidden");
       $("win-none").classList.add("hidden");
       $("win-meta").classList.remove("hidden");
-      meta($("win-meta"), v.version, v.windows);
+      // The setup is not code-signed yet: Windows SmartScreen asks once
+      // ("More info", then "Run anyway"). A headless package has no menu.
+      const app = /-app$/.test(v.windows.kind || "");
+      meta($("win-meta"), v.version, v.windows, app ? "installer with the tray menu; Windows may ask to confirm it once (More info → Run anyway)" : "headless node, no tray menu");
     }
     const st = v.stores || {};
     if (st.mac_app_store) { $("mac-btn").href = st.mac_app_store; $("mac-btn").textContent = "Get it on the Mac App Store"; }
