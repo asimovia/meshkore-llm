@@ -2532,6 +2532,7 @@ impl PoolHub {
             let d = placement::decide_clusters_with(&self.catalog, &cands, &plans, upgrade_allowed, &policy, demand);
             let d = placement::ClusterDecision { keep: d.keep.into_iter().map(|k| idx[k]).collect(), start: d.start };
             let (d, draining) = roll_out(inner, &idx, d, &cands);
+            let d = self.make_before_break(inner, &idx, d, &cands);
             decision.keep.extend(d.keep);
             decision.start.extend(d.start);
             drain.extend(draining);
@@ -2581,6 +2582,67 @@ impl PoolHub {
     /// and outside any copy that is still forming, once per session.
     /// Also marks the members whose reserve already holds the model
     /// (`warm`), for the short grace.
+    /// POOL72: a change the planner chooses (not one a failure forces)
+    /// never tears down a serving copy for a copy that would first have to
+    /// download. A serving copy whose members are all still here is
+    /// replaced only when the new copy's head holds the model and every
+    /// worker holds it or fetches just its share (node 0.1.37 or later).
+    /// Until then the serving copy stays and the head stages the model.
+    fn make_before_break(
+        &self,
+        inner: &mut Inner,
+        idx: &[usize],
+        d: placement::ClusterDecision,
+        cands: &[Candidate],
+    ) -> placement::ClusterDecision {
+        let here = |id: &str| cands.iter().any(|c| c.node_id == id);
+        // Only a switch to another model: a new layout of the same model
+        // reads the same files.
+        let by_choice = idx.iter().filter(|i| !d.keep.contains(i)).any(|&i| {
+            let g = &inner.clusters[i];
+            g.serving
+                && g.plan.members.iter().all(|m| here(&m.node_id))
+                && d.start.iter().any(|p| p.model_id != g.model.id)
+        });
+        if !by_choice || d.start.is_empty() {
+            return d;
+        }
+        let holds = |inner: &Inner, node: &str, model: &str| {
+            inner.nodes.get(node).is_some_and(|n| n.hello.cached_models.iter().any(|m| m == model))
+                || inner.staged.get(node).is_some_and(|(m, done, total)| m == model && *total > 0 && done == total)
+        };
+        let shards = |inner: &Inner, node: &str| {
+            inner.nodes.get(node).is_some_and(|n| !hyverk_pool::release::is_newer("0.1.37", &n.hello.version))
+        };
+        let mut ready = true;
+        let mut stage: Vec<(String, String)> = Vec::new();
+        for plan in &d.start {
+            let model = &plan.model_id;
+            if !holds(inner, plan.head(), model) {
+                ready = false;
+                if !inner.staged.get(plan.head()).is_some_and(|(m, _, _)| m == model) {
+                    stage.push((plan.head().to_string(), model.clone()));
+                }
+            }
+            for m in plan.members.iter().skip(1) {
+                if !holds(inner, &m.node_id, model) && !shards(inner, &m.node_id) {
+                    ready = false;
+                }
+            }
+        }
+        if ready {
+            return d;
+        }
+        for (node, model_id) in stage {
+            if let (Some(n), Some(model)) = (inner.nodes.get(&node), self.catalog.get(&model_id)) {
+                info!(node = %short(&node), model = %model_id, "Keeping the serving copy; staging the next model first (POOL72)");
+                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone() });
+                inner.staged.insert(node, (model_id.clone(), 0, 0));
+            }
+        }
+        placement::ClusterDecision { keep: idx.to_vec(), start: Vec::new() }
+    }
+
     fn stage_failovers(&self, inner: &mut Inner, candidates: &[Candidate]) {
         let mut warm = std::collections::HashSet::new();
         let mut want: Vec<(String, String)> = Vec::new();
@@ -3999,6 +4061,49 @@ mod tests {
         assert!(hub.has_clusters(), "and the head is placed again");
     }
 
+    /// POOL72 make-before-break: with the fixed model fitting again, a
+    /// serving fallback stays until the new head holds the model, then
+    /// the switch happens. Negative control: a serving copy that lost a
+    /// member is replaced at once.
+    #[test]
+    fn a_serving_copy_waits_for_the_next_model_on_disk() {
+        let cfg = PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+            fallback_after: Some(Duration::ZERO),
+            upgrade_after: Duration::ZERO,
+            ..Default::default()
+        };
+        let hub = hub_with(cfg);
+        let mut nodes = vec![join(&hub, "a", 12), join(&hub, "b", 12)];
+        bring_up_all(&hub, &mut nodes);
+        let small = hub.status();
+        assert_eq!((small.state, small.model_id.as_deref()), (PoolState::Serving, Some("small")));
+        // A big machine joins: "mid" fits now, but nobody holds it.
+        nodes.push(join(&hub, "c", 40));
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        let st = hub.status();
+        assert_eq!((st.state, st.model_id.as_deref(), st.generation), (PoolState::Serving, Some("small"), small.generation), "kept");
+        let c = nodes[2].id();
+        let staged = hub.inner.lock().unwrap().staged.get(&c).map(|(m, _, _)| m.clone());
+        assert_eq!(staged.as_deref(), Some("mid"), "the next head stages the model");
+        // Staged: done == total. Workers are old nodes holding nothing, so
+        // they too must hold it; mark them as holding.
+        for n in &nodes {
+            hub.inner.lock().unwrap().nodes.get_mut(&n.id()).unwrap().hello.cached_models.push("mid".into());
+        }
+        hub.on_message(&c, ToCoordinator::Engine { generation: STAGE_GENERATION, state: EngineState::Downloading { done_bytes: 9, total_bytes: 9 } });
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "switched once on disk");
+        // Negative control: a copy that lost a member is not held.
+        let b = nodes.remove(1);
+        hub.disconnect(&b.id(), b.session);
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        assert_eq!(hub.status().state, PoolState::Serving, "replaced at once");
+    }
+
     /// POOL72 invariant, as a property: over random joins, departures and
     /// crashes, after the pool settles, whenever the lending machines can
     /// hold any copy the pool serves one. Negative control: without the
@@ -5409,8 +5514,18 @@ mod tests {
         assert!(hub.is_serving());
 
         drop(slot);
+        // POOL72: the upgrade also needs the model on disk.
+        hold(&hub, &nodes, "mid");
         hub.tick();
         assert_eq!(hub.status().model_id.as_deref(), Some("mid"));
+    }
+
+    /// Every node in `nodes` holds `model` on disk, as its hello would say.
+    fn hold(hub: &PoolHub, nodes: &[FakeNode], model: &str) {
+        let mut inner = hub.inner.lock().unwrap();
+        for n in nodes {
+            inner.nodes.get_mut(&n.id()).unwrap().hello.cached_models.push(model.into());
+        }
     }
 
     /// Audit ESC-3: with another copy to take new requests, the cluster to
