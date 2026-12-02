@@ -2860,6 +2860,15 @@ impl PoolHub {
                         worker_layers(plan, head_bytes(model), &m.node_id).expect("a member")
                     }
                 });
+                // Within the owner's disk cap, as for any staging: a node
+                // without room never fetches, and the switch waits
+                // (production, 2026-12-02: the PC with 21 GB free and a
+                // cap of 0 was sent a 6 GB share).
+                let need = if layers.is_some() { m.share_bytes } else { self.catalog.get(model).map_or(0, |s| s.weights_bytes()) };
+                if !inner.nodes.get(&m.node_id).is_some_and(|n| disk_room(n, need)) {
+                    info!(node = %short(&m.node_id), %model, need_gib = need / hyverk_pool::GIB, "Switch waits: no disk room on this member");
+                    continue;
+                }
                 stage.push((m.node_id.clone(), model.clone(), layers));
             }
         }
@@ -2996,8 +3005,8 @@ impl PoolHub {
             // A node that stages only its share needs room for that share.
             let share = shares.get(&(node.clone(), model_id.clone())).map(|(_, b)| *b).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
             let need = share.unwrap_or_else(|| model.weights_bytes());
-            let fits = match n.disk.as_ref().and_then(|d| d.limit_bytes.map(|l| l.saturating_sub(d.models_bytes))) {
-                Some(room) => room >= need,
+            let fits = match n.disk.as_ref().and_then(|d| d.limit_bytes) {
+                Some(_) => disk_room(n, need),
                 None => n.hello.caps.as_ref().and_then(|c| c.disk_free_bytes).unwrap_or(0) >= model.weights_bytes() + STAGE_DISK_MARGIN,
             };
             if !fits {
@@ -3526,6 +3535,16 @@ fn roll_out(
 /// once all of them listen.
 /// A cluster member came back on a new session: hand it the assignment it
 /// holds again, so it keeps the engine it is running (POOL27).
+/// Whether a node has room for `need` more bytes of models within its
+/// owner's disk cap. A node that reports no cap (older nodes) is not held
+/// back here.
+fn disk_room(n: &NodeEntry, need: u64) -> bool {
+    match n.disk.as_ref().and_then(|d| d.limit_bytes.map(|l| l.saturating_sub(d.models_bytes))) {
+        Some(room) => room >= need,
+        None => true,
+    }
+}
+
 fn resend_assignment(inner: &mut Inner, node_id: &str) {
     let Inner { nodes, clusters, .. } = inner;
     let Some(g) = clusters.iter_mut().find(|g| g.plan.members.iter().any(|m| m.node_id == node_id)) else { return };
@@ -4764,6 +4783,46 @@ mod tests {
         let _poke = join(&hub, "poke", 1);
         let first: Vec<String> = hub.inner.lock().unwrap().staged.values().map(|(m, _, _)| m.clone()).collect();
         assert!(!first.is_empty() && first.iter().all(|m| m == "big"), "{first:?}");
+    }
+
+    /// Production, 2026-12-02: make-before-break sent the PC a 6 GB share
+    /// although its disk cap left no room. A member without room is never
+    /// asked; the switch waits and the serving copy stays. Negative
+    /// control: with room, it is asked to stage.
+    #[test]
+    fn the_switch_never_stages_past_a_members_disk_cap() {
+        for room in [false, true] {
+            let cat = Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40), spec("big", 30, 60)]).unwrap();
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2),
+                fallback_after: Some(Duration::ZERO),
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let hub = Arc::new(PoolHub::new(cat, cfg));
+            let disk = |hub: &PoolHub, pc: &str| {
+                for (id, n) in hub.inner.lock().unwrap().nodes.iter_mut() {
+                    let limit = if id == pc && !room { 0 } else { 900 * GIB };
+                    n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(limit) });
+                    n.hello.cached_models = vec!["mid".into()];
+                }
+            };
+            let mut nodes = vec![join(&hub, "a", 24), join(&hub, "b", 24)];
+            disk(&hub, "");
+            hub.tick();
+            bring_up_all(&hub, &mut nodes);
+            nodes.push(join(&hub, "pc", 16));
+            let pc = nodes[2].id();
+            disk(&hub, &pc);
+            // What it was asked at admission, before its disk was known, is
+            // dropped: the test reads the decision with the cap in hand.
+            hub.inner.lock().unwrap().staged.remove(&pc);
+            hub.tick();
+            bring_up_all(&hub, &mut nodes);
+            assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "the serving copy stays");
+            let asked = hub.inner.lock().unwrap().staged.get(&pc).is_some_and(|(m, _, _)| m == "big");
+            assert_eq!(asked, room, "staged on the PC only with room");
+        }
     }
 
     /// Production, 2026-12-02: the head of the serving copy restarted into
