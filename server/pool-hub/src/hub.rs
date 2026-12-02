@@ -556,6 +556,10 @@ struct Inner {
     adopting: HashMap<u64, Adoption>,
     /// No new copy starts before this (POOL72, [`PoolConfig::boot_grace`]).
     boot_until: Instant,
+    /// What the staging last logged (POOL72): its plan, and why a node was
+    /// skipped, so the log says it once per change.
+    stage_plan_logged: Option<String>,
+    stage_skip_logged: HashMap<String, String>,
     /// The hub is stopping (set by [`PoolHub::begin_drain`]): placement is
     /// frozen and no node is told to stop its engine. Sessions close one by
     /// one as the hub goes; replanning on each close released live
@@ -938,6 +942,8 @@ impl PoolHub {
                 first_generation: first_generation(unix_now()),
                 adopting: HashMap::new(),
                 boot_until,
+                stage_plan_logged: None,
+                stage_skip_logged: HashMap::new(),
                 frozen: false,
                 leases: HashMap::new(),
                 lease_asks: HashMap::new(),
@@ -2822,6 +2828,11 @@ impl PoolHub {
                 .iter()
                 .filter(|m| m.rank < top)
                 .find_map(|m| placement::fit_model(m, &sorted, self.cfg.policy.max_members, floor).map(|p| (m.clone(), p)));
+            let key = fallback.as_ref().map(|(m, p)| format!("{} on {}", m.id, p.members.iter().map(|x| short(&x.node_id)).collect::<Vec<_>>().join(",")));
+            if key != inner.stage_plan_logged {
+                info!(plan = key.as_deref().unwrap_or("none fits"), "Small model plan to keep ready (POOL72)");
+                inner.stage_plan_logged = key;
+            }
             if let Some((model, plan)) = fallback {
                 for (i, m) in plan.members.iter().enumerate() {
                     // A reserve staging another model (the copy's, for a
@@ -2844,10 +2855,12 @@ impl PoolHub {
             .flat_map(|g| g.plan.members.iter().map(|m| m.node_id.as_str()))
             .collect();
         let mut send: Vec<(String, ModelSpec)> = Vec::new();
+        let mut skips: Vec<(String, String)> = Vec::new();
         for (node, model_id) in want {
             let Some(model) = self.catalog.get(&model_id) else { continue };
             let Some(n) = inner.nodes.get(&node) else { continue };
             if n.away_since.is_some() || forming.contains(node.as_str()) {
+                skips.push((node.clone(), format!("{model_id}: away or in a forming copy")));
                 continue;
             }
             if inner.staged.get(&node).is_some_and(|(m, _, _)| *m == model_id) {
@@ -2865,9 +2878,16 @@ impl PoolHub {
                 None => n.hello.caps.as_ref().and_then(|c| c.disk_free_bytes).unwrap_or(0) >= model.weights_bytes() + STAGE_DISK_MARGIN,
             };
             if !fits {
+                skips.push((node.clone(), format!("{model_id}: no room for {} GiB within its disk", need / hyverk_pool::GIB)));
                 continue;
             }
             send.push((node, model.clone()));
+        }
+        for (node, why) in skips {
+            if inner.stage_skip_logged.get(&node) != Some(&why) {
+                info!(node = %short(&node), %why, "Not staging on this node");
+                inner.stage_skip_logged.insert(node, why);
+            }
         }
         for (node, model) in send {
             if let Some(n) = inner.nodes.get(&node) {
