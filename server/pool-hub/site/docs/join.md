@@ -152,8 +152,8 @@ reserve, so the pool can fall back to it without a download. In the app,
 "Disk for models" sets a share of the whole disk in 5 % steps (each shows
 its GB), next to the free space and what each model needs. `max_disk_gb`
 in pool.toml does the same for a headless node; the app's choice wins.
-Whatever you choose, the system keeps the larger of 10 % of the disk and
-20 GB free. A cap below the smallest model shows in red and nothing
+Whatever you choose, the system keeps 10 % of the disk free, at least
+20 GB and at most 50 GB. A cap below the smallest model shows in red and nothing
 downloads. A worker never deletes the reserve to make room for a new
 model before the new copy serves: until then it receives its share over
 the link. Your machine's page (`/node/<id>`, "Open my dashboard" in the

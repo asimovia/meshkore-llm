@@ -775,13 +775,14 @@ impl ModelStore {
 /// The owner's cap on the disk the models take (POOL69): a share of the
 /// whole disk chosen in the app (5 % steps), else pool.toml's
 /// `max_disk_gb`, and in every case no more than what leaves the system
-/// its margin free: the larger of 10 % of the disk and 20 GB (operator,
-/// 2026-12-02), even on a machine given 90 %.
+/// its margin free: 10 % of the disk, at least 20 GB and at most 50 GB
+/// (operator, 2026-12-02), even on a machine given 90 %.
 static APP_PCT: AtomicU64 = AtomicU64::new(0);
 static FILE_LIMIT_GB: AtomicU64 = AtomicU64::new(0);
 const GB: u64 = 1_000_000_000;
-/// The least the system keeps free for itself, whatever the owner chose.
+/// What the system keeps free for itself, whatever the owner chose.
 const MARGIN_MIN: u64 = 20 * GB;
+const MARGIN_MAX: u64 = 50 * GB;
 
 pub fn set_app_disk_pct(pct: u8) {
     APP_PCT.store(u64::from(pct.min(90)), Ordering::Relaxed);
@@ -793,7 +794,7 @@ pub fn set_file_disk_limit_gb(gb: Option<u64>) {
 
 /// Free space the system keeps on a disk of `total` bytes.
 pub fn os_margin(total: u64) -> u64 {
-    (total / 10).max(MARGIN_MIN)
+    (total / 10).clamp(MARGIN_MIN, MARGIN_MAX)
 }
 
 /// Bytes the models may take in all: the owner's choice, bounded by the
@@ -1404,24 +1405,25 @@ mod tests {
     }
 
     /// The cap is the owner's share of the disk, never past the system's
-    /// margin: max(10 % of the disk, 20 GB) stays free (operator, 12-02).
+    /// margin: 10 % of the disk, between 20 and 50 GB (operator, 12-02).
     #[test]
     fn the_cap_keeps_the_system_margin() {
         let tb = 1_000 * GB;
-        assert_eq!(os_margin(tb), 100 * GB);
+        assert_eq!(os_margin(tb), 50 * GB, "never more than 50 GB");
+        assert_eq!(os_margin(300 * GB), 30 * GB);
         assert_eq!(os_margin(128 * GB), 20 * GB, "never less than 20 GB");
         // 1 TB, 5 %: 50 GB when the disk has room.
         assert_eq!(cap_of(5, 0, 0, 800 * GB, tb), 50 * GB);
         // 90 % on a dedicated machine: still bounded by the margin.
         assert_eq!(cap_of(90, 0, 0, 1_000 * GB, tb), 900 * GB);
-        assert_eq!(cap_of(90, 0, 84 * GB, 45 * GB, tb), 29 * GB, "used + free - margin");
+        assert_eq!(cap_of(90, 0, 84 * GB, 45 * GB, tb), 79 * GB, "used + free - margin");
         // No choice: the margin alone.
-        assert_eq!(cap_of(0, 0, 0, 500 * GB, tb), 400 * GB);
+        assert_eq!(cap_of(0, 0, 0, 500 * GB, tb), 450 * GB);
         // pool.toml when the app chose nothing; the app wins otherwise.
         assert_eq!(cap_of(0, 200, 0, 800 * GB, tb), 200 * GB);
         assert_eq!(cap_of(10, 200, 0, 800 * GB, tb), 100 * GB);
         // Negative control: a full disk leaves nothing, whatever the share.
-        assert_eq!(cap_of(90, 0, 0, 50 * GB, tb), 0);
+        assert_eq!(cap_of(90, 0, 0, 40 * GB, tb), 0);
     }
 
     /// A model that does not fit even without the old ones is reported to
