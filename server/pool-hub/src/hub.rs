@@ -122,6 +122,9 @@ pub struct PoolConfig {
     /// secret): orders to nodes that check them (0.1.37 and later) go
     /// signed. `None`: unsigned, for tests and private pools.
     pub order_key: Option<[u8; 32]>,
+    /// While set, only nodes whose id starts with one of these may restart
+    /// into an update (`HYVERK_UPDATE_ONLY`, comma separated): the canary.
+    pub update_only: Option<Vec<String>>,
     /// Where the credits ledger is kept (POOL37); `None`: memory only.
     pub credits_file: Option<std::path::PathBuf>,
     /// Where the link history is kept across restarts (ESC-2); `None`:
@@ -189,6 +192,7 @@ impl Default for PoolConfig {
             adopt_window: Duration::from_secs(45),
             boot_grace: Duration::ZERO,
             order_key: None,
+            update_only: None,
             credits_file: None,
             links_file: None,
             history_file: None,
@@ -252,6 +256,9 @@ impl PoolConfig {
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", Duration::from_secs(150)),
             boot_grace: secs("HYVERK_POOL_BOOT_GRACE_SECS", Duration::from_secs(90)),
             order_key: order_key_from_env(),
+            update_only: std::env::var("HYVERK_UPDATE_ONLY").ok().map(|v| {
+                v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| p.len() >= 8).collect::<Vec<_>>()
+            }),
             credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
             links_file: crate::linkbook::path_from_env(),
             history_file: crate::history::path_from_env(),
@@ -1171,7 +1178,13 @@ impl PoolHub {
                 }
             }
             ToCoordinator::UpdateLease { version } => {
-                let granted = update_lease(&mut inner, node_id, now);
+                // A canary release (POOL73): with HYVERK_UPDATE_ONLY set,
+                // only the machines it names get their turn; the others wait.
+                let allowed = self.cfg.update_only.as_ref().is_none_or(|only| only.iter().any(|p| node_id.starts_with(p.as_str())));
+                let granted = allowed && update_lease(&mut inner, node_id, now);
+                if !allowed {
+                    info!(node = %short(node_id), %version, "Update held: not in this release's canary list");
+                }
                 if granted {
                     info!(node = %short(node_id), %version, "Update restart allowed");
                 }
@@ -2557,7 +2570,9 @@ impl PoolHub {
                 free_ram_bytes: n.hello.caps.as_ref().and_then(|c| c.free_ram_bytes),
                 // Operator, 2026-12-02: a node without our patched engine
                 // heads only a model complete on its disk.
-                share_only_head: Some(n.hello.caps.as_ref().and_then(|c| c.share_only_head).unwrap_or(false)),
+                // Nodes before 0.1.37 do not say: they head as before until
+                // they update, so a release never strands a forming copy.
+                share_only_head: n.hello.caps.as_ref().and_then(|c| c.share_only_head),
                 preferred_head: PREFERRED_HEADS.contains(&n.hello.node_id),
                 cached_models: n.hello.cached_models.clone(),
                 away: n.away_since.is_some(),
@@ -4194,6 +4209,32 @@ mod tests {
         hub.tick();
         assert!(released(&h.drain(), gen), "window over: the old engine stops");
         assert!(hub.has_clusters(), "and the head is placed again");
+    }
+
+    /// A canary release: only the listed machine gets its update turn.
+    /// Negative control: without the list, the other one gets it too.
+    #[test]
+    fn a_canary_list_holds_every_other_update() {
+        for listed in [true, false] {
+            let key = NodeKey::generate();
+            let only = listed.then(|| vec![key.node_id()[..12].to_string()]);
+            let hub = hub_with(PoolConfig { update_only: only, ..pair_cfg() });
+            let (tx, rx) = unbounded_channel();
+            let session = hub.admit("n", hello(&key, "n", "canary", 23), None, tx).unwrap();
+            let mut canary = FakeNode { key, rx, session };
+            let mut other = join(&hub, "other", 23);
+            // Out of any copy: only the list decides.
+            hub.inner.lock().unwrap().clusters.clear();
+            let lease = |n: &mut FakeNode| {
+                n.drain();
+                hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "9.9.9".into() });
+                let granted = n.drain().iter().any(|m| matches!(m, ToNode::UpdateLease { granted: true, .. }));
+                hub.inner.lock().unwrap().leases.clear();
+                granted
+            };
+            assert!(lease(&mut canary), "listed {listed}");
+            assert_eq!(lease(&mut other), !listed, "listed {listed}");
+        }
     }
 
     /// Operator, 2026-12-02: a node without the patched engine never heads
