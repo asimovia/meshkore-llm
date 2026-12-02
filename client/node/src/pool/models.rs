@@ -574,9 +574,8 @@ impl ModelStore {
     }
 
     /// Remove every model folder except `keep`'s and one reserve (POOL69):
-    /// the biggest complete model smaller than `keep` that still fits the
-    /// owner's cap next to it, so the pool can step down to it without a
-    /// download. Call only once `keep` is verified on disk, or with a
+    /// the biggest other complete model that still fits the owner's cap
+    /// next to it, so the pool can switch to it without a download. Call only once `keep` is verified on disk, or with a
     /// `keep` the node serves over the link. Returns the folders removed.
     pub fn prune(&self, keep: &str) -> Vec<StoredModel> {
         let stored = stored_models(&self.dir);
@@ -842,14 +841,16 @@ fn usable_free(root: &Path) -> Option<u64> {
     Some(cap.saturating_sub(used))
 }
 
-/// The reserve kept next to `keep`: the biggest complete model smaller
-/// than it (any size when `keep` is not on disk) that fits the cap with it.
+/// The reserve kept next to `keep`: the biggest other complete model that
+/// fits the cap with it. Serving the main model, that is the smaller
+/// fallback; serving the fallback, it is the main model, so the pool goes
+/// back to it without a download (2026-12-02: a node serving the 35B
+/// deleted the 125B it would serve again).
 fn pick_reserve<'a>(stored: &'a [StoredModel], keep: &str, limit: Option<u64>) -> Option<&'a StoredModel> {
     let kept = stored.iter().find(|m| m.id == keep).map_or(0, |m| m.bytes);
     stored
         .iter()
         .filter(|m| m.id != keep && !m.partial && m.bytes > 0)
-        .filter(|m| kept == 0 || m.bytes < kept)
         .filter(|m| limit.is_none_or(|l| kept + m.bytes <= l))
         .max_by_key(|m| m.bytes)
 }
@@ -1222,9 +1223,9 @@ mod tests {
         assert!(dir.path().join("old-27b/m.gguf").is_file(), "reserve kept (POOL69)");
         assert!(dir.path().join("loose.gguf").is_file(), "loose files are not ours to remove");
         assert_eq!(disk_report(dir.path()).models.len(), 2);
-        // Negative control: a bigger model is never the reserve.
+        // Serving the smaller one keeps the bigger as its reserve.
         let removed: Vec<String> = store.prune("old-27b").into_iter().map(|m| m.id).collect();
-        assert_eq!(removed, vec!["new-35b".to_string()]);
+        assert!(removed.is_empty());
     }
 
     /// A model in `parts` files named like a llama.cpp split, served at
@@ -1314,7 +1315,8 @@ mod tests {
         b.files[1].urls.clear(); // no source for the shared part
         let paths = store.ensure_all(&b, |_, _| {}).await.unwrap();
         assert_eq!(paths[1], dir.path().join("qb/b-00002-of-00002.gguf"));
-        store.prune("qb");
+        // qa would stay as qb's reserve; removing it must keep the shared file.
+        store.remove_all_but("qb");
         assert!(!dir.path().join("qa").exists());
         assert_eq!(std::fs::read(&paths[1]).unwrap(), table);
 
@@ -1419,7 +1421,8 @@ mod tests {
         assert_eq!(pick_reserve(&stored, "big", None).map(|m| m.id.as_str()), Some("mid"));
         assert_eq!(pick_reserve(&stored, "big", Some(100)).map(|m| m.id.as_str()), Some("small"));
         assert!(pick_reserve(&stored, "big", Some(90)).is_none(), "nothing fits next to it");
-        assert!(pick_reserve(&stored, "small", None).is_none(), "never a bigger one");
+        assert_eq!(pick_reserve(&stored, "small", None).map(|m| m.id.as_str()), Some("big"), "serving the fallback keeps the main model");
+        assert_eq!(pick_reserve(&stored, "small", Some(50)).map(|m| m.id.as_str()), Some("mid"), "unless the cap says otherwise");
         assert_eq!(pick_reserve(&stored, "absent", None).map(|m| m.id.as_str()), Some("big"));
     }
 
