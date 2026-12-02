@@ -100,6 +100,7 @@ fi
 
 # Pins of the engines as shipped (signed): a packaged node runs them only
 # when they match, and never an engine found on PATH (POOL33).
+"$ROOT/scripts/check-engine-libs.sh" "$ENGINES"
 # Run the engine as shipped, signed: macOS checks the libraries it loads
 # only now (hardened runtime). It must start and see the GPU; 0.1.37's
 # first build passed --version unsigned and could not start signed.

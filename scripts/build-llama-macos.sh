@@ -27,15 +27,6 @@ if [ ! -x "$BIN/llama-server" ] || [ ! -x "$BIN/ggml-rpc-server" ]; then
   rm -rf "$SRC" && mv "$SRC.part" "$SRC"
 fi
 [ -x "$BIN/llama-server" ] || { echo "no llama-server in $BIN" >&2; exit 1; }
-# Everything the engines load must ship beside them: a library from
-# Homebrew or /usr/local would not load in the signed app (another Team ID)
-# and does not exist on the machines that run it (0.1.37's llama-server
-# linked Homebrew OpenSSL and could not start, 2026-12-02).
-for f in "$BIN"/llama-server "$BIN"/ggml-rpc-server "$BIN"/*.dylib; do
-  if otool -L "$f" | tail -n +2 | grep -qE '/opt/homebrew|/usr/local'; then
-    echo "$(basename "$f") links a library outside the bundle:" >&2
-    otool -L "$f" | grep -E '/opt/homebrew|/usr/local' >&2
-    exit 1
-  fi
-done
+# Everything the engines load must ship beside them.
+"$ROOT/scripts/check-engine-libs.sh" "$BIN"
 echo "$BIN"
