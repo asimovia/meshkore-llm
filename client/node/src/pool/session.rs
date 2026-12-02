@@ -223,7 +223,10 @@ impl Session {
         let task = tokio::spawn(async move {
             let store = me.store.clone();
             let m = model.clone();
-            let _ = tokio::task::spawn_blocking(move || store.make_room(&m, true)).await;
+            // A failover model staged ahead (generation 0, POOL59) never
+            // removes what is on disk; only a head about to serve may.
+            let may_remove = generation != 0;
+            let _ = tokio::task::spawn_blocking(move || store.make_room(&m, may_remove)).await;
             let r = me
                 .store
                 .ensure_all(&model, |done, total| {

@@ -2617,8 +2617,15 @@ impl PoolHub {
             if inner.staged.get(&node).is_some_and(|(m, _, _)| *m == model_id) {
                 continue;
             }
-            let free = n.hello.caps.as_ref().and_then(|c| c.disk_free_bytes).unwrap_or(0);
-            if free < model.weights_bytes() + STAGE_DISK_MARGIN {
+            // The staged fallback counts toward the owner's disk cap
+            // (POOL72): a node that reports its cap stages only within it,
+            // and a node it does not fit is no reserve. Older nodes: free
+            // space at join, with a margin.
+            let fits = match n.disk.as_ref().and_then(|d| d.limit_bytes.map(|l| l.saturating_sub(d.models_bytes))) {
+                Some(room) => room >= model.weights_bytes(),
+                None => n.hello.caps.as_ref().and_then(|c| c.disk_free_bytes).unwrap_or(0) >= model.weights_bytes() + STAGE_DISK_MARGIN,
+            };
+            if !fits {
                 continue;
             }
             send.push((node, model.clone()));
