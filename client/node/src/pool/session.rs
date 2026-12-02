@@ -492,6 +492,7 @@ impl Session {
                 ..super::host::caps(self.store.disk_free_bytes(), Some(self.rt.free_ram_bytes))
             }),
             wallet: self.rt.wallet.read().unwrap().clone(),
+            lease: super::update::held_lease(self.rt.state_dir.root()),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {

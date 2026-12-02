@@ -489,9 +489,36 @@ async fn download(http: &reqwest::Client, url: &str, to: &Path, sha256: &str, by
 /// [`DRAIN_WAIT`]) and the hub gave it the turn. Without an answer from the
 /// hub (an older hub, or no session), the node goes on a stagger of its own
 /// derived from its id, so a cluster's members still spread out.
+/// No restart for an update without the hub's turn (POOL75, I3), except
+/// when the hub has not answered for this long: then nothing serves and
+/// there is nothing to protect.
+const NO_HUB_GRACE: Duration = Duration::from_secs(24 * 3600);
+const LEASE_FILE: &str = "update-lease.json";
+
+/// The update turn this node holds, for its Hello (POOL75, S9): written
+/// when the hub grants it, removed once the node runs that version.
+pub fn held_lease(root: &Path) -> Option<hyverk_pool::protocol::HeldLease> {
+    let path = root.join(LEASE_FILE);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let version = v["version"].as_str()?.to_string();
+    if version == crate::VERSION {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let granted = v["granted_unix"].as_u64()?;
+    Some(hyverk_pool::protocol::HeldLease { version, age_secs: unix_now().saturating_sub(granted) })
+}
+
+fn record_lease(root: &Path, version: &str) {
+    let body = serde_json::json!({ "version": version, "granted_unix": unix_now() });
+    let tmp = root.join(format!("{LEASE_FILE}.tmp"));
+    if std::fs::write(&tmp, body.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, root.join(LEASE_FILE));
+    }
+}
+
 pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationToken) -> Result<(), String> {
-    let stagger = Duration::from_secs(u64::from_str_radix(&rt.node_id[..8], 16).unwrap_or(0) % 1800);
-    let started = tokio::time::Instant::now();
+    let mut heard_hub = tokio::time::Instant::now();
     let mut answers = rt.updates.lease.subscribe();
     loop {
         if shutdown.is_cancelled() {
@@ -509,9 +536,12 @@ pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationT
             None
         };
         match granted {
-            Some(true) => break,
-            Some(false) => {}
-            None if started.elapsed() >= stagger => break,
+            Some(true) => {
+                record_lease(rt.state_dir.root(), version);
+                break;
+            }
+            Some(false) => heard_hub = tokio::time::Instant::now(),
+            None if heard_hub.elapsed() >= NO_HUB_GRACE => break,
             None => {}
         }
         tokio::select! {
@@ -625,4 +655,21 @@ mod tests {
             assert!(j >= CHECK_EVERY - CHECK_JITTER && j < CHECK_EVERY + CHECK_JITTER);
         }
     }
+
+    /// POOL75 S9: a granted turn is kept on disk and reported in the Hello
+    /// until the node runs that version; then it is cleared. Negative
+    /// control: nothing granted, nothing reported.
+    #[test]
+    fn a_held_turn_is_reported_until_the_new_version_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(held_lease(dir.path()).is_none(), "negative control");
+        record_lease(dir.path(), "9.9.9");
+        let l = held_lease(dir.path()).expect("reported");
+        assert_eq!(l.version, "9.9.9");
+        assert!(l.age_secs < 5);
+        record_lease(dir.path(), crate::VERSION);
+        assert!(held_lease(dir.path()).is_none(), "running that version clears it");
+        assert!(!dir.path().join(LEASE_FILE).exists());
+    }
+
 }

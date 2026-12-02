@@ -268,6 +268,17 @@ pub struct Hello {
     /// host name, a user name or a path. Older nodes leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<HostCaps>,
+    /// An update turn this node holds (POOL75): the version it was granted
+    /// and how many seconds ago. A hub that restarted learns it back and
+    /// grants no second turn while this one runs. Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<HeldLease>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldLease {
+    pub version: String,
+    pub age_secs: u64,
 }
 
 /// See [`Hello::caps`]. Every field is optional: a node sends what it

@@ -56,24 +56,43 @@ async fn report(latest: Option<&str>, state: &str) {
 }
 
 /// Wait until the node says this machine may restart: its turn from the
-/// hub, and no request in flight. Without an answer from the node, a stagger
-/// of the app's own.
+/// hub (POOL75, I3). The app never restarts for an update without it, also
+/// when the owner pressed "Check for updates": a node that answers keeps
+/// it waiting, asking again. Only a node that cannot be reached at all
+/// lets the app go, after its own stagger: then this machine serves
+/// nothing and there is nothing to protect.
 async fn wait_for_turn(version: &str) {
-    let asked = match node_http(TURN_TIMEOUT) {
-        Some(c) => c
-            .post(format!("{}/control/update-turn", crate::API))
-            .json(&json!({ "version": version }))
-            .send()
-            .await
-            .map(|r| r.status().is_success()),
-        None => Ok(false),
-    };
-    match asked {
-        Ok(true) => eprintln!("Update {version}: the node gave this machine its turn"),
-        other => {
-            let wait = jitter(OWN_STAGGER_SECS);
-            eprintln!("Update {version}: no turn from the node ({other:?}); restarting in {}s", wait.as_secs());
-            tokio::time::sleep(wait).await;
+    loop {
+        let asked = match node_http(TURN_TIMEOUT) {
+            Some(c) => c
+                .post(format!("{}/control/update-turn", crate::API))
+                .json(&json!({ "version": version }))
+                .send()
+                .await
+                .map(|r| r.status().is_success()),
+            None => Ok(false),
+        };
+        match asked {
+            Ok(true) => {
+                eprintln!("Update {version}: the node gave this machine its turn");
+                return;
+            }
+            Ok(false) => {
+                // The node answered but holds the turn (or timed out waiting
+                // for the hub): ask again.
+                eprintln!("Update {version}: waiting for its turn");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            Err(e) if e.is_connect() => {
+                let wait = jitter(OWN_STAGGER_SECS);
+                eprintln!("Update {version}: the node is not running; restarting in {}s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                return;
+            }
+            Err(e) => {
+                eprintln!("Update {version}: no answer from the node ({e}); asking again");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
         }
     }
 }
@@ -104,10 +123,11 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
             return Err(e.to_string());
         }
     };
-    if unattended {
-        report(Some(&version), "waiting_for_turn").await;
-        wait_for_turn(&version).await;
-    }
+    // Unattended or pressed by the owner, the restart waits for this
+    // machine's turn (POOL75, I3).
+    let _ = unattended;
+    report(Some(&version), "waiting_for_turn").await;
+    wait_for_turn(&version).await;
     // `install` checks the signature again before it touches the app.
     if let Err(e) = update.install(&bytes) {
         report(Some(&version), &format!("error: {e}")).await;

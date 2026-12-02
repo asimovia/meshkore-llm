@@ -125,6 +125,12 @@ pub struct PoolConfig {
     /// While set, only nodes whose id starts with one of these may restart
     /// into an update (`HYVERK_UPDATE_ONLY`, comma separated): the canary.
     pub update_only: Option<Vec<String>>,
+    /// Machines updated last and never as canary (POOL75, the operator's
+    /// work Mac): id prefixes, `HYVERK_POOL_PROTECTED`.
+    pub protected: Vec<String>,
+    /// The operator accepts one reload of the only serving copy for this
+    /// release (`HYVERK_UPDATE_GAP_OK=1`): its members switch together.
+    pub update_gap_ok: bool,
     /// Where the credits ledger is kept (POOL37); `None`: memory only.
     pub credits_file: Option<std::path::PathBuf>,
     /// Where the link history is kept across restarts (ESC-2); `None`:
@@ -193,6 +199,8 @@ impl Default for PoolConfig {
             boot_grace: Duration::ZERO,
             order_key: None,
             update_only: None,
+            protected: Vec::new(),
+            update_gap_ok: false,
             credits_file: None,
             links_file: None,
             history_file: None,
@@ -256,8 +264,23 @@ impl PoolConfig {
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", Duration::from_secs(150)),
             boot_grace: secs("HYVERK_POOL_BOOT_GRACE_SECS", Duration::from_secs(90)),
             order_key: order_key_from_env(),
+            protected: std::env::var("HYVERK_POOL_PROTECTED")
+                .ok()
+                .map(|v| v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| p.len() >= 8).collect())
+                .unwrap_or_default(),
+            update_gap_ok: std::env::var("HYVERK_UPDATE_GAP_OK").as_deref() == Ok("1"),
             update_only: std::env::var("HYVERK_UPDATE_ONLY").ok().map(|v| {
-                v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| p.len() >= 8).collect::<Vec<_>>()
+                // Never the protected machine as canary (S5).
+                let protected: Vec<String> = std::env::var("HYVERK_POOL_PROTECTED")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .filter(|p| p.len() >= 8)
+                    .collect();
+                v.split(',')
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .filter(|p| p.len() >= 8 && !protected.iter().any(|q| p.starts_with(q.as_str()) || q.starts_with(p.as_str())))
+                    .collect::<Vec<_>>()
             }),
             credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
             links_file: crate::linkbook::path_from_env(),
@@ -560,6 +583,8 @@ struct Inner {
     /// skipped, so the log says it once per change.
     stage_plan_logged: Option<String>,
     stage_skip_logged: HashMap<String, String>,
+    /// Why each node's update is held, logged once per change (POOL75).
+    lease_hold_logged: HashMap<String, String>,
     /// The hub is stopping (set by [`PoolHub::begin_drain`]): placement is
     /// frozen and no node is told to stop its engine. Sessions close one by
     /// one as the hub goes; replanning on each close released live
@@ -944,6 +969,7 @@ impl PoolHub {
                 boot_until,
                 stage_plan_logged: None,
                 stage_skip_logged: HashMap::new(),
+                lease_hold_logged: HashMap::new(),
                 frozen: false,
                 leases: HashMap::new(),
                 lease_asks: HashMap::new(),
@@ -1078,6 +1104,13 @@ impl PoolHub {
             }
         }
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
+        // An update turn this node already holds, from before a hub restart
+        // (POOL75, S9): no second turn is granted while it runs.
+        if let Some(l) = entry.hello.lease.as_ref().filter(|l| l.age_secs < LEASE_ACTIVE.as_secs()) {
+            let at = now.checked_sub(Duration::from_secs(l.age_secs)).unwrap_or(now);
+            inner.leases.insert(node_id.clone(), at);
+            info!(node = %short(&node_id), version = %l.version, age_secs = l.age_secs, "Update turn learned back from the node");
+        }
         if let Some(old) = inner.nodes.insert(node_id.clone(), entry) {
             info!(node = %short(&node_id), old_session = old.session, "Node reconnected; old session replaced");
             // Always hand the role back, also when the new session arrives
@@ -1187,9 +1220,19 @@ impl PoolHub {
                 // A canary release (POOL73): with HYVERK_UPDATE_ONLY set,
                 // only the machines it names get their turn; the others wait.
                 let allowed = self.cfg.update_only.as_ref().is_none_or(|only| only.iter().any(|p| node_id.starts_with(p.as_str())));
-                let granted = allowed && update_lease(&mut inner, node_id, now);
-                if !allowed {
-                    info!(node = %short(node_id), %version, "Update held: not in this release's canary list");
+                let decision = if allowed {
+                    let cfg = self.cfg.clone();
+                    let trusted = |id: &str| self.is_trusted(id);
+                    update_lease(&mut inner, &cfg, &trusted, node_id, &version, now)
+                } else {
+                    LeaseDecision::Hold("not in this release's canary list".into())
+                };
+                let granted = decision == LeaseDecision::Grant;
+                if let LeaseDecision::Hold(why) = &decision {
+                    if inner.lease_hold_logged.get(node_id) != Some(why) {
+                        info!(node = %short(node_id), %version, %why, "Update held");
+                        inner.lease_hold_logged.insert(node_id.to_string(), why.clone());
+                    }
                 }
                 if granted {
                     info!(node = %short(node_id), %version, "Update restart allowed");
@@ -3136,40 +3179,91 @@ fn candidate_fingerprint(candidates: &[Candidate]) -> u64 {
 /// is stopping, and never while a machine it shares a cluster with is away,
 /// came back or was let go itself in the last [`LEASE_SPACING`]: a cluster
 /// loses one member at a time, and the others keep serving (operator rule).
-fn update_lease(inner: &mut Inner, node_id: &str, now: Instant) -> bool {
+/// What the update controller decided for a node asking its turn (POOL75).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseDecision {
+    Grant,
+    /// Held, with the reason the operator sees.
+    Hold(String),
+}
+
+/// How long a granted turn counts as in progress: the node restarts and
+/// rejoins within it, or the hub treats it as gone.
+const LEASE_ACTIVE: Duration = Duration::from_secs(15 * 60);
+/// An ask is "waiting" this long after it was last made.
+const ASK_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// The update controller (POOL75, phase 1 for 0.1.38):
+/// - one disruptive turn at a time per trust group; the members of one
+///   serving copy switching together count as one turn;
+/// - order: a machine in no serving copy first, the head of a copy last,
+///   the protected machine after everyone, then who asked first;
+/// - a member of the only serving copy restarts only if another copy
+///   serves, or the operator approved a gap for this release (gap_ok);
+///   otherwise it waits, and the reason says so;
+/// - never mid-request, unless it has asked for LEASE_MAX_WAIT.
+fn decide_lease(inner: &Inner, cfg: &PoolConfig, trusted: &dyn Fn(&str) -> bool, node_id: &str, version: &str, now: Instant) -> LeaseDecision {
+    let hold = |r: &str| LeaseDecision::Hold(r.to_string());
     if inner.frozen || !inner.nodes.contains_key(node_id) {
-        return false;
+        return hold("the hub is stopping or does not know this machine");
     }
-    let mates: std::collections::HashSet<&str> = inner
-        .clusters
-        .iter()
-        .filter(|g| g.plan.contains(node_id))
-        .flat_map(|g| g.plan.members.iter().map(|m| m.node_id.as_str()))
-        .filter(|m| *m != node_id)
-        .collect();
-    let busy = mates.iter().any(|m| {
-        let recent = |t: Instant| now.duration_since(t) < LEASE_SPACING;
-        inner.leases.get(*m).copied().is_some_and(recent)
-            || inner.nodes.get(*m).is_none_or(|n| n.away_since.is_some() || recent(n.joined))
+    let group = trusted(node_id);
+    let protected = |id: &str| cfg.protected.iter().any(|p| id.starts_with(p.as_str()));
+    let serving_copy = |id: &str| inner.clusters.iter().find(|g| g.serving && g.plan.contains(id));
+    let mine = serving_copy(node_id);
+    // The protected machine is never the first of a release (S5).
+    if protected(node_id) && !inner.nodes.iter().any(|(id, n)| id != node_id && trusted(id) == group && n.hello.version == version) {
+        return hold("the protected machine updates only after another machine runs this version");
+    }
+    // A turn in progress in this trust group: another machine restarting,
+    // unless it is a mate of the same copy switching together.
+    let in_progress = inner.leases.iter().any(|(id, t)| {
+        id != node_id && now.duration_since(*t) < LEASE_ACTIVE && trusted(id) == group && {
+            let same_copy = mine.is_some_and(|g| g.plan.contains(id));
+            !(same_copy && cfg.update_gap_ok)
+        }
     });
-    if busy {
-        return false;
+    if in_progress {
+        return hold("another machine of this group is restarting into the update");
     }
-    // Never mid-request: a cluster it is in has front-door requests in
-    // flight. A node that has asked for [`LEASE_MAX_WAIT`] goes anyway.
-    let asked = *inner.lease_asks.entry(node_id.to_string()).or_insert(now);
-    let serving = inner
-        .clusters
-        .iter()
-        .filter(|g| g.plan.contains(node_id))
-        .any(|g| inner.active.get(&g.id).copied().unwrap_or(0) > 0);
-    if serving && now.duration_since(asked) < LEASE_MAX_WAIT {
-        return false;
+    // The order: anyone waiting with a better key goes first.
+    let key = |id: &str| {
+        let copy = serving_copy(id);
+        (protected(id), copy.is_some(), copy.is_some_and(|g| g.plan.head() == id), inner.lease_asks.get(id).copied())
+    };
+    let me = key(node_id);
+    let ahead = inner.lease_asks.iter().any(|(id, at)| {
+        id != node_id && now.duration_since(*at) < ASK_FRESH && trusted(id) == group && inner.nodes.contains_key(id) && {
+            let k = key(id);
+            (k.0, k.1, k.2) < (me.0, me.1, me.2)
+        }
+    });
+    if ahead {
+        return hold("a machine ahead in the order goes first");
     }
-    inner.lease_asks.remove(node_id);
-    inner.leases.retain(|_, t| now.duration_since(*t) < LEASE_SPACING);
-    inner.leases.insert(node_id.to_string(), now);
-    true
+    if let Some(g) = mine {
+        let another = inner.clusters.iter().any(|o| o.id != g.id && o.serving && !o.plan.contains(node_id) && trusted(o.plan.head()) == group);
+        if !another && !cfg.update_gap_ok {
+            return hold("it is in the only serving copy: waiting for another copy or the operator's approval of one reload (HYVERK_UPDATE_GAP_OK)");
+        }
+        let busy = inner.active.get(&g.id).copied().unwrap_or(0) > 0;
+        let asked = inner.lease_asks.get(node_id).copied().unwrap_or(now);
+        if busy && now.duration_since(asked) < LEASE_MAX_WAIT {
+            return hold("its copy has requests in flight");
+        }
+    }
+    LeaseDecision::Grant
+}
+
+fn update_lease(inner: &mut Inner, cfg: &PoolConfig, trusted: &dyn Fn(&str) -> bool, node_id: &str, version: &str, now: Instant) -> LeaseDecision {
+    inner.lease_asks.entry(node_id.to_string()).or_insert(now);
+    let d = decide_lease(inner, cfg, trusted, node_id, version, now);
+    if d == LeaseDecision::Grant {
+        inner.lease_asks.remove(node_id);
+        inner.leases.retain(|_, t| now.duration_since(*t) < LEASE_ACTIVE);
+        inner.leases.insert(node_id.to_string(), now);
+    }
+    d
 }
 
 /// Give up on adopting `generation`: every member that reported it stops
@@ -3705,6 +3799,7 @@ mod tests {
             // Test nodes run the patched engine: they may head any model
             // (a stock node is tested apart).
             caps: Some(hyverk_pool::protocol::HostCaps { share_only_head: Some(true), ..Default::default() }),
+            lease: None,
             wallet: None,
             protocol: PROTOCOL_VERSION,
             node_id: key.node_id(),
@@ -4310,6 +4405,81 @@ mod tests {
         hub.tick();
         assert!(released(&h.drain(), gen), "window over: the old engine stops");
         assert!(hub.has_clusters(), "and the head is placed again");
+    }
+
+    /// POOL75 S4: two machines outside any copy ask at once: one turn at a
+    /// time. S11: a turn that never completes expires and frees the next.
+    /// Negative control: without the expiry the second waits.
+    #[test]
+    fn one_update_turn_at_a_time_and_a_stuck_one_expires() {
+        let hub = hub_with(pair_cfg());
+        let _pair = serving_pair(&hub);
+        let mut a = join(&hub, "a", 1);
+        let mut b = join(&hub, "b", 1);
+        let ask = |n: &mut FakeNode| {
+            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.38".into() });
+            lease(n)
+        };
+        assert_eq!(ask(&mut a), Some(true));
+        assert_eq!(ask(&mut b), Some(false), "a is restarting");
+        hub.inner.lock().unwrap().leases.insert(a.id(), Instant::now() - LEASE_ACTIVE + Duration::from_secs(5));
+        assert_eq!(ask(&mut b), Some(false), "negative control: not expired yet");
+        hub.inner.lock().unwrap().leases.insert(a.id(), Instant::now() - LEASE_ACTIVE - Duration::from_secs(1));
+        assert_eq!(ask(&mut b), Some(true), "a's turn expired");
+    }
+
+    /// POOL75 S5: the protected machine is never the first of a release and
+    /// never in the canary list; once another machine runs the version, it
+    /// may go. Negative control: an unprotected machine may go first.
+    #[test]
+    fn the_protected_machine_updates_last() {
+        let key = NodeKey::generate();
+        let id = key.node_id();
+        let hub = hub_with(PoolConfig { protected: vec![id[..12].to_string()], ..pair_cfg() });
+        let (tx, rx) = unbounded_channel();
+        let session = hub.admit("n", hello(&key, "n", "work-mac", 23), None, tx).unwrap();
+        let mut work = FakeNode { key, rx, session };
+        let mut other = join(&hub, "other", 23);
+        hub.inner.lock().unwrap().clusters.clear();
+        let ask = |n: &mut FakeNode| {
+            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.38".into() });
+            let g = lease(n);
+            hub.inner.lock().unwrap().leases.clear();
+            g
+        };
+        assert_eq!(ask(&mut work), Some(false), "never first");
+        assert_eq!(ask(&mut other), Some(true), "negative control: another goes first");
+        hub.inner.lock().unwrap().nodes.get_mut(&other.id()).unwrap().hello.version = "0.1.38".into();
+        assert_eq!(ask(&mut work), Some(true), "after another runs it");
+        // The canary list drops a protected prefix (from_env).
+        std::env::set_var("HYVERK_POOL_PROTECTED", &id[..12]);
+        std::env::set_var("HYVERK_UPDATE_ONLY", format!("{},{}", &id[..12], &other.id()[..12]));
+        std::env::set_var("HYVERK_ALLOW_UNSIGNED_ORDERS", "1");
+        let cfg = PoolConfig::from_env();
+        std::env::remove_var("HYVERK_POOL_PROTECTED");
+        std::env::remove_var("HYVERK_UPDATE_ONLY");
+        assert_eq!(cfg.update_only, Some(vec![other.id()[..12].to_string()]));
+    }
+
+    /// POOL75 S9: a hub that restarts mid-rollout learns the outstanding
+    /// turn back from the node's Hello and grants no second one. Negative
+    /// control: a Hello without it leaves the hub free to grant.
+    #[test]
+    fn a_turn_survives_a_hub_restart() {
+        for held in [true, false] {
+            let hub = hub_with(pair_cfg());
+            let key = NodeKey::generate();
+            let (tx, _rx) = unbounded_channel();
+            let mut h = hello(&key, "n", "restarting", 23);
+            if held {
+                h.lease = Some(hyverk_pool::protocol::HeldLease { version: "0.1.38".into(), age_secs: 30 });
+            }
+            hub.admit("n", h, None, tx).unwrap();
+            let mut b = join(&hub, "b", 23);
+            hub.inner.lock().unwrap().clusters.clear();
+            hub.on_message(&b.id(), ToCoordinator::UpdateLease { version: "0.1.38".into() });
+            assert_eq!(lease(&mut b), Some(!held), "held {held}");
+        }
     }
 
     /// A canary release: only the listed machine gets its update turn.
@@ -6098,29 +6268,28 @@ mod tests {
     /// lets no one go.
     #[test]
     fn one_member_of_a_cluster_restarts_at_a_time() {
-        let hub = hub_with(pair_cfg());
-        let (mut head, mut worker, _gen) = serving_pair(&hub);
-        let mut spare = join(&hub, "spare", 23);
-        let ask = |n: &mut FakeNode| {
-            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.22".into() });
-            lease(n)
-        };
-        // Fresh joins count as "just came back": nobody in the cluster goes yet.
-        assert_eq!(ask(&mut head), Some(false), "a mate joined a moment ago");
-        assert_eq!(ask(&mut spare), Some(true), "not in a cluster: free to go");
-        let long_ago = Instant::now() - LEASE_SPACING - Duration::from_secs(1);
-        for n in hub.inner.lock().unwrap().nodes.values_mut() {
-            n.joined = long_ago;
+        // POOL75, S2: members of the only serving copy wait for another copy
+        // or the operator's approval of one reload; a machine in no copy goes
+        // first. With the approval the copy switches together: its members
+        // all get their turn while any other machine waits. A stopping hub
+        // lets no one go.
+        for gap_ok in [false, true] {
+            let hub = hub_with(PoolConfig { update_gap_ok: gap_ok, ..pair_cfg() });
+            let (mut head, mut worker, _gen) = serving_pair(&hub);
+            let mut spare = join(&hub, "spare", 23);
+            let ask = |n: &mut FakeNode| {
+                hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.38".into() });
+                lease(n)
+            };
+            assert_eq!(ask(&mut spare), Some(true), "in no copy: it goes first");
+            assert_eq!(ask(&mut worker), Some(false), "the spare is restarting: one turn at a time");
+            hub.inner.lock().unwrap().leases.clear();
+            assert_eq!(ask(&mut worker), Some(gap_ok), "the only serving copy: only with gap_ok");
+            assert_eq!(ask(&mut head), Some(gap_ok), "with gap_ok its mates switch together");
+            hub.inner.lock().unwrap().leases.clear();
+            hub.begin_drain();
+            assert_eq!(ask(&mut spare), Some(false), "a stopping hub lets no one go");
         }
-        assert_eq!(ask(&mut head), Some(true));
-        assert_eq!(ask(&mut worker), Some(false), "its head was just let go");
-        // Negative control: once the spacing has passed, the worker goes too.
-        hub.inner.lock().unwrap().leases.insert(head.id(), long_ago);
-        assert_eq!(ask(&mut worker), Some(true));
-
-        hub.inner.lock().unwrap().leases.clear();
-        hub.begin_drain();
-        assert_eq!(ask(&mut spare), Some(false), "a stopping hub lets no one go");
     }
 
     /// A worker that reports Stopped (it cancelled its own assignment) is
@@ -6191,14 +6360,10 @@ mod tests {
     /// once.
     #[test]
     fn an_update_turn_waits_for_requests_in_flight() {
-        let hub = hub_with(pair_cfg());
+        let hub = hub_with(PoolConfig { update_gap_ok: true, ..pair_cfg() });
         let (mut head, _worker, gen) = serving_pair(&hub);
-        let long_ago = Instant::now() - LEASE_SPACING - Duration::from_secs(1);
-        for n in hub.inner.lock().unwrap().nodes.values_mut() {
-            n.joined = long_ago;
-        }
         let ask = |n: &mut FakeNode| {
-            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.24".into() });
+            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.38".into() });
             lease(n)
         };
         let slot = hub.reserve_front_slot_on(gen);
