@@ -2765,28 +2765,44 @@ impl PoolHub {
             inner.nodes.get(node).is_some_and(|n| !hyverk_pool::release::is_newer("0.1.37", &n.hello.version))
         };
         let mut ready = true;
-        let mut stage: Vec<(String, String)> = Vec::new();
+        // Each member that does not hold the model stages its part first:
+        // its share when it can hold only its share (0.1.37+), else the
+        // whole file. The switch waits until all are on disk, so the
+        // serving copy is never released for one that still downloads.
+        let mut stage: Vec<(String, String, Option<hyverk_pool::protocol::WorkerLayers>)> = Vec::new();
+        let head_bytes = |id: &str| self.catalog.get(id).map_or(0, |m| m.head_bytes);
         for plan in &d.start {
             let model = &plan.model_id;
-            if !holds(inner, plan.head(), model) {
+            for (i, m) in plan.members.iter().enumerate() {
+                if holds(inner, &m.node_id, model) {
+                    continue;
+                }
                 ready = false;
-                if !inner.staged.get(plan.head()).is_some_and(|(m, _, _)| m == model) {
-                    stage.push((plan.head().to_string(), model.clone()));
+                if inner.staged.get(&m.node_id).is_some_and(|(sm, _, _)| sm == model) {
+                    continue;
                 }
-            }
-            for m in plan.members.iter().skip(1) {
-                if !holds(inner, &m.node_id, model) && !shards(inner, &m.node_id) {
-                    ready = false;
-                }
+                let share_only = if i == 0 {
+                    inner.nodes.get(&m.node_id).and_then(|n| n.hello.caps.as_ref()).and_then(|c| c.share_only_head) == Some(true)
+                } else {
+                    shards(inner, &m.node_id)
+                };
+                let layers = share_only.then(|| {
+                    if i == 0 {
+                        head_layers(plan, head_bytes(model))
+                    } else {
+                        worker_layers(plan, head_bytes(model), &m.node_id).expect("a member")
+                    }
+                });
+                stage.push((m.node_id.clone(), model.clone(), layers));
             }
         }
         if ready {
             return d;
         }
-        for (node, model_id) in stage {
+        for (node, model_id, layers) in stage {
             if let (Some(n), Some(model)) = (inner.nodes.get(&node), self.catalog.get(&model_id)) {
-                info!(node = %short(&node), model = %model_id, "Keeping the serving copy; staging the next model first (POOL72)");
-                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers: None });
+                info!(node = %short(&node), model = %model_id, share_only = layers.is_some(), "Keeping the serving copy; staging the next model first (POOL72)");
+                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers });
                 inner.staged.insert(node, (model_id.clone(), 0, 0));
             }
         }
@@ -2818,7 +2834,16 @@ impl PoolHub {
         // serve the next smaller one holds its share of it, so a step-down
         // loads from disk. 0.1.37+ nodes stage only their share.
         let mut shares: HashMap<String, (hyverk_pool::protocol::WorkerLayers, u64)> = HashMap::new();
-        if let Some(top) = inner.clusters.iter().filter(|g| g.serving).map(|g| g.model.rank).max() {
+        // Only while a copy serves the main model: serving the fallback, the
+        // model to keep ready is the main one (make-before-break stages it).
+        let main = self.cfg.policy.fixed_model.clone();
+        if let Some(top) = inner
+            .clusters
+            .iter()
+            .filter(|g| g.serving && main.as_deref().is_none_or(|f| g.model.id == f))
+            .map(|g| g.model.rank)
+            .max()
+        {
             let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
             sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
             let floor = self.cfg.policy.floor().max(2);
@@ -4411,6 +4436,42 @@ mod tests {
         hub.tick();
         bring_up_all(&hub, &mut nodes);
         assert_eq!(hub.status().state, PoolState::Serving, "replaced at once");
+    }
+
+    /// POOL72 make-before-break with shares: every member of the next copy
+    /// stages its share (with its place in the split) and the switch waits
+    /// until all are on disk; then it happens. Negative control: with one
+    /// member still staging, the serving copy stays.
+    #[test]
+    fn the_switch_waits_for_every_members_share() {
+        let cfg = PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+            fallback_after: Some(Duration::ZERO),
+            upgrade_after: Duration::ZERO,
+            ..Default::default()
+        };
+        let hub = hub_with(cfg);
+        let mut nodes = vec![join(&hub, "a", 12), join(&hub, "b", 12)];
+        bring_up_all(&hub, &mut nodes);
+        let small = hub.status();
+        assert_eq!(small.model_id.as_deref(), Some("small"));
+        nodes.push(join(&hub, "c", 40));
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        let staged = hub.inner.lock().unwrap().staged.clone();
+        let mid_members: Vec<String> = staged.iter().filter(|(_, (m, _, _))| m == "mid").map(|(n, _)| n.clone()).collect();
+        assert!(mid_members.len() >= 2, "every member of the next copy stages: {staged:?}");
+        let done = |hub: &PoolHub, id: &str| hub.on_message(id, ToCoordinator::Engine { generation: STAGE_GENERATION, state: EngineState::Downloading { done_bytes: 9, total_bytes: 9 } });
+        for id in &mid_members[..mid_members.len() - 1] {
+            done(&hub, id);
+        }
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        assert_eq!(hub.status().generation, small.generation, "negative control: one share missing, the copy stays");
+        done(&hub, &mid_members[mid_members.len() - 1]);
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "all shares on disk: switched");
     }
 
     /// POOL72 invariant, as a property: over random joins, departures and
