@@ -12,6 +12,7 @@
 pub mod budget;
 pub mod catalog;
 pub mod identity;
+pub mod order;
 pub mod placement;
 pub mod protocol;
 pub mod release;

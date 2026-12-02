@@ -69,6 +69,11 @@ pub enum ToNode {
     /// the workers, instead of after them (POOL41). The head's role follows
     /// once the workers are ready. Older nodes ignore it.
     Prefetch { generation: u64, model: ModelSpec },
+    /// Any of the orders above, signed by the hub (POOL73): `body` is a
+    /// [`crate::order::SignedOrder`] as JSON, `sig` its Ed25519 signature
+    /// with the hub's key, hex. A node with the hub key built in acts on
+    /// orders only in this form. Older nodes ignore it.
+    Signed { body: String, sig: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

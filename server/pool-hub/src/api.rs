@@ -383,6 +383,10 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
 
     let (tx, mut rx) = unbounded_channel::<ToNode>();
     let node_id = hello.node_id.clone();
+    // POOL73: orders to a node that checks them go signed, bound to this
+    // session's challenge and numbered.
+    let order_key = hub.order_key_for(&hello.version);
+    let (order_node, order_session) = (node_id.clone(), nonce.clone());
     let wallet = hello.wallet.clone();
     let session_id = match hub.admit(&nonce, hello, ip, tx) {
         Ok(s) => s,
@@ -396,7 +400,24 @@ async fn session(socket: WebSocket, s: AppState, ip: Option<IpAddr>) {
     crate::agent::welcome_node(&hub, &node_id, wallet.as_deref(), ip);
 
     let writer = tokio::spawn(async move {
+        let mut counter = 0u64;
         while let Some(msg) = rx.recv().await {
+            let msg = match order_key {
+                Some(key) if hyverk_pool::order::must_be_signed(&msg) => {
+                    counter += 1;
+                    hyverk_pool::order::sign(
+                        &key,
+                        &hyverk_pool::order::SignedOrder {
+                            node_id: order_node.clone(),
+                            session: order_session.clone(),
+                            counter,
+                            expires: crate::hub::unix_now() + hyverk_pool::order::ORDER_TTL_SECS,
+                            order: msg,
+                        },
+                    )
+                }
+                _ => msg,
+            };
             // A node that does not read its control socket must not grow
             // the hub's memory without bound (audit ESC-7): past the cap,
             // the session ends and the node reconnects.

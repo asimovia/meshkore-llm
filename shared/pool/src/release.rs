@@ -23,6 +23,10 @@ pub const SIGNATURE_URL: &str = "https://data.meshkore.com/downloads/node/manife
 /// operator generates it (`hyverk-node release keygen`).
 pub const RELEASE_KEY_HEX: &str = trim_ascii(include_str!("../release-key.pub"));
 
+pub const fn trim(s: &str) -> &str {
+    trim_ascii(s)
+}
+
 const fn trim_ascii(s: &str) -> &str {
     let b = s.as_bytes();
     let (mut start, mut end) = (0, b.len());

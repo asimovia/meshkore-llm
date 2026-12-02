@@ -204,10 +204,13 @@ impl Session {
     /// the hub as this generation's download. A failure is only logged: the
     /// role, when it comes, fetches again and reports it.
     fn prefetch(self: &Arc<Self>, generation: u64, model: hyverk_pool::catalog::ModelSpec, events: Events) {
-        if !self.catalog.get(&model.id).is_some_and(|m| m.same_files(&model)) {
+        let Some(own) = self.catalog.get(&model.id).filter(|m| m.same_files(&model)) else {
             warn!(model = %model.id, "Prefetch of a model this node does not know; ignored");
             return;
-        }
+        };
+        // This node's own sources, never the hub's (POOL73).
+        let mut model = model;
+        model.files = own.files.clone();
         let mut slot = self.prefetch.lock().unwrap();
         if let Some((id, h)) = slot.as_ref() {
             if *id == model.id && !h.is_finished() {
@@ -295,6 +298,8 @@ impl Session {
             }
             other => return Err(format!("expected challenge, got {other:?}")),
         };
+        let hub_key_set = hyverk_pool::order::HUB_KEY_HEX.len() == 64;
+        let mut last_order = 0u64;
 
         let direct = if self.direct {
             let host = match &self.advertise_host {
@@ -452,6 +457,28 @@ impl Session {
                         Some(Err(e)) => break Err(e.to_string()),
                     };
                     let Ok(msg) = serde_json::from_str::<ToNode>(&text) else { continue };
+                    // POOL73: with the hub's key built in, orders count only
+                    // when signed by it, for this node and this session.
+                    let msg = match msg {
+                        ToNode::Signed { body, sig } if hub_key_set => {
+                            match hyverk_pool::order::open(&body, &sig, hyverk_pool::order::HUB_KEY_HEX, &self.rt.node_id, &nonce, last_order, super::unix_now()) {
+                                Ok(o) => {
+                                    last_order = o.counter;
+                                    o.order
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "Refused an order from the hub connection");
+                                    continue;
+                                }
+                            }
+                        }
+                        ToNode::Signed { .. } => continue,
+                        m if hub_key_set && hyverk_pool::order::must_be_signed(&m) => {
+                            warn!("Refused an unsigned order");
+                            continue;
+                        }
+                        m => m,
+                    };
                     match msg {
                         ToNode::Assign(a) => {
                             // The hub handing back what this node already runs,
@@ -500,7 +527,7 @@ impl Session {
                         ToNode::UpdateLease { granted, .. } => self.rt.updates.on_lease(granted),
                         ToNode::Prefetch { generation, model } => self.prefetch(generation, model, ev_tx.clone()),
                         ToNode::Reject { reason } => break Err(format!("rejected: {reason}")),
-                        ToNode::Challenge { .. } | ToNode::Welcome { .. } => {}
+                        ToNode::Challenge { .. } | ToNode::Welcome { .. } | ToNode::Signed { .. } => {}
                     }
                 }
             }
@@ -671,11 +698,16 @@ impl Session {
         let bins = self.binaries.as_ref().ok_or("engine binaries missing")?;
         // The hub names the model; the node only runs files it knows from
         // its own catalog, so a hub cannot push arbitrary URLs.
-        match self.catalog.get(&a.model.id) {
+        let own_files = match self.catalog.get(&a.model.id) {
             // Same bytes; the hub's release may size it differently.
-            Some(m) if m.same_files(&a.model) => {}
+            Some(m) if m.same_files(&a.model) => m.files.clone(),
             _ => return Err(format!("model {} is not in this node's catalog", a.model.id)),
-        }
+        };
+        // Sources from this node's own catalog, never the hub's copy
+        // (POOL73): the hub names a model, it never names a URL.
+        let mut a = a.clone();
+        a.model.files = own_files;
+        let a = &a;
         let device = self
             .device
             .clone()

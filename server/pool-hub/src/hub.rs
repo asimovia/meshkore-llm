@@ -118,6 +118,10 @@ pub struct PoolConfig {
     /// serving copy that comes back late must find its copy waiting, not
     /// replaced by a plan made without it. Zero in tests.
     pub boot_grace: Duration,
+    /// The hub's order key (POOL73), from `HYVERK_HUB_ORDER_KEY` (hex
+    /// secret): orders to nodes that check them (0.1.37 and later) go
+    /// signed. `None`: unsigned, for tests and private pools.
+    pub order_key: Option<[u8; 32]>,
     /// Where the credits ledger is kept (POOL37); `None`: memory only.
     pub credits_file: Option<std::path::PathBuf>,
     /// Where the link history is kept across restarts (ESC-2); `None`:
@@ -169,6 +173,7 @@ impl Default for PoolConfig {
             trusted: None,
             adopt_window: Duration::from_secs(45),
             boot_grace: Duration::ZERO,
+            order_key: None,
             credits_file: None,
             links_file: None,
             history_file: None,
@@ -231,6 +236,7 @@ impl PoolConfig {
             // copy starts for the first 90 s.
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", Duration::from_secs(150)),
             boot_grace: secs("HYVERK_POOL_BOOT_GRACE_SECS", Duration::from_secs(90)),
+            order_key: order_key_from_env(),
             credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
             links_file: crate::linkbook::path_from_env(),
             history_file: crate::history::path_from_env(),
@@ -937,6 +943,12 @@ impl PoolHub {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    /// The key that signs orders to a node at `version` (POOL73), when
+    /// the hub has one and the node checks signatures.
+    pub fn order_key_for(&self, version: &str) -> Option<[u8; 32]> {
+        self.cfg.order_key.filter(|_| !hyverk_pool::release::is_newer("0.1.37", version))
     }
 
     pub fn challenge(&self) -> ToNode {
@@ -3215,6 +3227,27 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
 /// part and, when it lends RAM, its RAM part (POOL28).
 /// The head's entry is its layers only: the `head_bytes` the model keeps
 /// on the head's CPU are part of its share but not of the layer split.
+/// The hub's order key from `HYVERK_HUB_ORDER_KEY` (POOL73). A hub
+/// without it would send unsigned orders that every 0.1.37+ node refuses,
+/// leaving the pool unable to place anything: it does not start, unless
+/// `HYVERK_ALLOW_UNSIGNED_ORDERS=1` says so on purpose (a private pool).
+fn order_key_from_env() -> Option<[u8; 32]> {
+    let key = std::env::var("HYVERK_HUB_ORDER_KEY")
+        .ok()
+        .and_then(|h| hex::decode(h.trim()).ok())
+        .and_then(|b| <[u8; 32]>::try_from(b).ok());
+    if key.is_none() && !cfg!(test) && std::env::var("HYVERK_ALLOW_UNSIGNED_ORDERS").as_deref() != Ok("1") {
+        panic!("HYVERK_HUB_ORDER_KEY is missing or malformed: nodes 0.1.37+ refuse unsigned orders (set HYVERK_ALLOW_UNSIGNED_ORDERS=1 only for a private pool)");
+    }
+    if let Some(k) = &key {
+        let public = hyverk_pool::release::public_hex(k);
+        if public != hyverk_pool::order::HUB_KEY_HEX {
+            panic!("HYVERK_HUB_ORDER_KEY is not the key nodes trust ({})", hyverk_pool::order::HUB_KEY_HEX);
+        }
+    }
+    key
+}
+
 /// Where `node` sits in its head's split (POOL71): the same split the head
 /// gets, and the index of the worker's first device in it.
 fn worker_layers(plan: &Plan, head_bytes: u64, node: &str) -> Option<hyverk_pool::protocol::WorkerLayers> {
