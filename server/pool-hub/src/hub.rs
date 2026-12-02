@@ -557,6 +557,9 @@ struct Inner {
     /// POOL59 phase 1: the model each node was asked to download ahead
     /// (once per session), and its progress (done, total) as it reports.
     staged: HashMap<String, (String, u64, u64)>,
+    /// Models each node finished staging (POOL72): with `staged` (the one in
+    /// flight) the hub knows what is on its disk for each plan.
+    staged_done: HashMap<String, std::collections::HashSet<String>>,
     /// Members of a serving copy whose `rep` already holds the copy's
     /// model: their departure is repaired after `WARM_GRACE`, not the
     /// full reconnect grace.
@@ -991,6 +994,7 @@ impl PoolHub {
                 relay_known,
                 strikes: HashMap::new(),
                 staged: HashMap::new(),
+                staged_done: HashMap::new(),
                 warm: Default::default(),
                 active: HashMap::new(),
                 front_in_flight: 0,
@@ -1259,6 +1263,11 @@ impl PoolHub {
                     staged.1 = *done_bytes;
                     staged.2 = *total_bytes;
                 }
+                if staged.2 > 0 && staged.1 >= staged.2 {
+                    let m = staged.0.clone();
+                    inner.staged_done.entry(node_id.to_string()).or_default().insert(m);
+                }
+                let Some(staged) = inner.staged.get(node_id) else { return };
                 // The node keeps one download per model: when it becomes
                 // the head of a forming copy of the model it was staging,
                 // its progress still comes under the staging number. Count
@@ -2216,11 +2225,13 @@ impl PoolHub {
                     let full = inner.nodes.keys().find(|k| short(k) == v.id).cloned();
                     let t = full.as_ref().and_then(|k| inner.nodes.get(k)).and_then(|n| n.telemetry.clone());
                     let staged = full.as_ref().and_then(|k| inner.staged.get(k)).map(|(m, d, t)| serde_json::json!({"model": m, "done_bytes": d, "total_bytes": t}));
+                    let staged_done: Vec<String> = full.as_ref().and_then(|k| inner.staged_done.get(k)).map(|d| d.iter().cloned().collect()).unwrap_or_default();
                     let cached = full.as_ref().and_then(|k| inner.nodes.get(k)).map(|n| n.hello.cached_models.clone());
                     serde_json::json!({
                         "node": v,
                         "node_id": full,
                         "staged": staged,
+                        "staged_done": staged_done,
                         "cached_models": cached,
                         "telemetry": t.as_ref().map(|(t, _)| t),
                         "telemetry_secs_ago": t.map(|(_, at)| Instant::now().duration_since(at).as_secs()),
@@ -2330,6 +2341,11 @@ impl PoolHub {
                         )
                         .map(|why| match inner.staged.get(id) {
                             // POOL59: what it downloads ahead, for a failover.
+                            _ if inner.staged_done.get(id).is_some_and(|d| !d.is_empty()) => {
+                                let mut d: Vec<&String> = inner.staged_done.get(id).into_iter().flatten().collect();
+                                d.sort();
+                                format!("{why}; failover model {} ready", d.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", "))
+                            }
                             Some((m, done, total)) if *total > 0 && done >= total => format!("{why}; failover model {m} ready"),
                             Some((m, done, total)) if *total > 0 => format!("{why}; staging {m} for a failover, {}%", done * 100 / total),
                             Some((m, _, _)) => format!("{why}; staging {m} for a failover"),
@@ -2551,8 +2567,8 @@ impl PoolHub {
                 // What it staged and finished counts as on its disk.
                 cached_models: {
                     let mut c = n.hello.cached_models.clone();
-                    if let Some((m, done, total)) = inner.staged.get(&n.hello.node_id) {
-                        if *total > 0 && done >= total && !c.contains(m) {
+                    for m in inner.staged_done.get(&n.hello.node_id).into_iter().flatten() {
+                        if !c.contains(m) {
                             c.push(m.clone());
                         }
                     }
@@ -2639,8 +2655,8 @@ impl PoolHub {
                 // What it staged and finished counts as on its disk.
                 cached_models: {
                     let mut c = n.hello.cached_models.clone();
-                    if let Some((m, done, total)) = inner.staged.get(&n.hello.node_id) {
-                        if *total > 0 && done >= total && !c.contains(m) {
+                    for m in inner.staged_done.get(&n.hello.node_id).into_iter().flatten() {
+                        if !c.contains(m) {
                             c.push(m.clone());
                         }
                     }
@@ -2802,7 +2818,7 @@ impl PoolHub {
         }
         let holds = |inner: &Inner, node: &str, model: &str| {
             inner.nodes.get(node).is_some_and(|n| n.hello.cached_models.iter().any(|m| m == model))
-                || inner.staged.get(node).is_some_and(|(m, done, total)| m == model && *total > 0 && done == total)
+                || inner.staged_done.get(node).is_some_and(|d| d.contains(model))
         };
         let shards = |inner: &Inner, node: &str| {
             inner.nodes.get(node).is_some_and(|n| !hyverk_pool::release::is_newer("0.1.37", &n.hello.version))
@@ -2859,7 +2875,7 @@ impl PoolHub {
             for f in placement::failover(&self.catalog, &self.cfg.policy, candidates, &g.plan) {
                 let holds = |id: &str, model: &str| {
                     inner.nodes.get(id).is_some_and(|n| n.hello.cached_models.iter().any(|m| m == model))
-                        || inner.staged.get(id).is_some_and(|(m, done, total)| m == model && *total > 0 && done >= total)
+                        || inner.staged_done.get(id).is_some_and(|d| d.contains(model))
                 };
                 if !f.rep.is_empty() && f.rep.iter().all(|r| holds(r, &g.plan.model_id)) {
                     warm.insert(f.member.clone());
@@ -2872,47 +2888,62 @@ impl PoolHub {
             }
         }
         inner.warm = warm;
-        // The small model is always ready (operator, 2026-12-02): while a
-        // copy serves a larger model, every machine of the plan that would
-        // serve the next smaller one holds its share of it, so a step-down
-        // loads from disk. 0.1.37+ nodes stage only their share.
-        let mut shares: HashMap<String, (hyverk_pool::protocol::WorkerLayers, u64)> = HashMap::new();
-        // Only while a copy serves the main model: serving the fallback, the
-        // model to keep ready is the main one (make-before-break stages it).
-        let main = self.cfg.policy.fixed_model.clone();
-        if let Some(top) = inner
-            .clusters
-            .iter()
-            .filter(|g| g.serving && main.as_deref().is_none_or(|f| g.model.id == f))
-            .map(|g| g.model.rank)
-            .max()
-        {
-            let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
-            sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
-            let floor = self.cfg.policy.floor().max(2);
-            let fallback = self
-                .catalog
-                .ranked()
-                .iter()
-                .filter(|m| m.rank < top)
-                .find_map(|m| placement::fit_model(m, &sorted, self.cfg.policy.max_members, floor).map(|p| (m.clone(), p)));
-            let key = fallback.as_ref().map(|(m, p)| format!("{} on {}", m.id, p.members.iter().map(|x| short(&x.node_id)).collect::<Vec<_>>().join(",")));
-            if key != inner.stage_plan_logged {
-                info!(plan = key.as_deref().unwrap_or("none fits"), "Small model plan to keep ready (POOL72)");
-                inner.stage_plan_logged = key;
+        // Both models always ready (operator, 2026-12-02): every machine of
+        // the plan that would serve the main model, and of the plan that
+        // would serve the fallback, holds its share of each on disk, so a
+        // switch either way loads from disk. Each plan is the planner's own
+        // for that model on the machines lending now. 0.1.37+ nodes stage
+        // only their share; one model at a time per node.
+        let mut shares: HashMap<(String, String), (hyverk_pool::protocol::WorkerLayers, u64)> = HashMap::new();
+        let mut plans: Vec<(ModelSpec, Plan)> = Vec::new();
+        if let Some(main_id) = self.cfg.policy.fixed_model.clone() {
+            let plan_for = |m: &ModelSpec| {
+                let policy = Policy { fixed_model: Some(m.id.clone()), step_down: false, ..self.cfg.policy.clone() };
+                placement::decide_clusters_with(&self.catalog, candidates, &[], true, &policy, placement::Demand::default()).start.into_iter().next()
+            };
+            if let Some(main) = self.catalog.get(&main_id).cloned() {
+                if let Some(p) = plan_for(&main) {
+                    plans.push((main.clone(), p));
+                }
+                let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
+                sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+                let floor = self.cfg.policy.floor().max(2);
+                let fallback = self
+                    .catalog
+                    .ranked()
+                    .iter()
+                    .filter(|m| m.rank < main.rank)
+                    .find(|m| placement::fit_model(m, &sorted, self.cfg.policy.max_members, floor).is_some())
+                    .cloned();
+                if let Some(f) = fallback {
+                    if let Some(p) = plan_for(&f) {
+                        plans.push((f, p));
+                    }
+                }
             }
-            if let Some((model, plan)) = fallback {
-                for (i, m) in plan.members.iter().enumerate() {
-                    // A reserve staging another model (the copy's, for a
-                    // takeover) keeps it: one staging per node.
-                    if inner.staged.get(&m.node_id).is_some_and(|(sm, _, _)| sm != &model.id) {
-                        continue;
-                    }
-                    let l = if i == 0 { head_layers(&plan, model.head_bytes) } else { worker_layers(&plan, model.head_bytes, &m.node_id).expect("a member") };
-                    shares.insert(m.node_id.clone(), (l, m.share_bytes));
-                    if !want.iter().any(|(n, _)| n == &m.node_id) {
-                        want.push((m.node_id.clone(), model.id.clone()));
-                    }
+        }
+        let key = (!plans.is_empty()).then(|| {
+            plans
+                .iter()
+                .map(|(m, p)| format!("{} on {}", m.id, p.members.iter().map(|x| short(&x.node_id)).collect::<Vec<_>>().join(",")))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        });
+        if key != inner.stage_plan_logged {
+            info!(plans = key.as_deref().unwrap_or("none fits"), "Plans kept ready on disk (POOL72)");
+            inner.stage_plan_logged = key;
+        }
+        let serving_with = |id: &str, model: &str| inner.clusters.iter().any(|g| g.serving && g.model.id == model && g.plan.contains(id));
+        for (model, plan) in &plans {
+            for (i, m) in plan.members.iter().enumerate() {
+                // A member of a copy serving this model already holds its part.
+                if serving_with(&m.node_id, &model.id) {
+                    continue;
+                }
+                let l = if i == 0 { head_layers(plan, model.head_bytes) } else { worker_layers(plan, model.head_bytes, &m.node_id).expect("a member") };
+                shares.insert((m.node_id.clone(), model.id.clone()), (l, m.share_bytes));
+                if !want.iter().any(|(n, mm)| n == &m.node_id && mm == &model.id) {
+                    want.push((m.node_id.clone(), model.id.clone()));
                 }
             }
         }
@@ -2931,7 +2962,14 @@ impl PoolHub {
                 skips.push((node.clone(), format!("{model_id}: away or in a forming copy")));
                 continue;
             }
-            if inner.staged.get(&node).is_some_and(|(m, _, _)| *m == model_id) {
+            if inner.staged_done.get(&node).is_some_and(|d| d.contains(&model_id)) {
+                continue;
+            }
+            // One staging in flight per node: the next model after it.
+            if inner.staged.get(&node).is_some_and(|(m, done, total)| *m == model_id || !(*total > 0 && done >= total)) {
+                continue;
+            }
+            if send.iter().any(|(n, _)| n == &node) {
                 continue;
             }
             // The staged fallback counts toward the owner's disk cap
@@ -2939,7 +2977,7 @@ impl PoolHub {
             // and a node it does not fit is no reserve. Older nodes: free
             // space at join, with a margin.
             // A node that stages only its share needs room for that share.
-            let share = shares.get(&node).map(|(_, b)| *b).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
+            let share = shares.get(&(node.clone(), model_id.clone())).map(|(_, b)| *b).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
             let need = share.unwrap_or_else(|| model.weights_bytes());
             let fits = match n.disk.as_ref().and_then(|d| d.limit_bytes.map(|l| l.saturating_sub(d.models_bytes))) {
                 Some(room) => room >= need,
@@ -2960,7 +2998,7 @@ impl PoolHub {
         for (node, model) in send {
             if let Some(n) = inner.nodes.get(&node) {
                 info!(node = %short(&node), model = %model.id, "Staging a failover model ahead (POOL59)");
-                let layers = shares.get(&node).map(|(l, _)| l.clone()).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
+                let layers = shares.get(&(node.clone(), model.id.clone())).map(|(l, _)| l.clone()).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
                 let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers });
                 inner.staged.insert(node, (model.id.clone(), 0, 0));
             }
@@ -4558,7 +4596,7 @@ mod tests {
                 })
                 .collect();
             if staged {
-                assert!(asked.len() == 2 && asked.iter().all(|(m, l)| m == "small" && *l), "{asked:?}");
+                assert!(asked.len() == 2 && asked.iter().all(|(m, _)| m == "small") && asked.iter().any(|(_, l)| *l), "{asked:?}");
             } else {
                 assert!(asked.iter().all(|(m, _)| m != "small"), "negative control: {asked:?}");
             }
@@ -4642,6 +4680,181 @@ mod tests {
         hub.tick();
         bring_up_all(&hub, &mut nodes);
         assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "all shares on disk: switched");
+    }
+
+    /// Nodes that answer every staging at once, as if their share were
+    /// already fetched, and every assignment (POOL75 simulations).
+    fn settle_with_staging(hub: &Arc<PoolHub>, nodes: &mut [FakeNode]) {
+        for _ in 0..4 {
+            let mut heads = Vec::new();
+            for n in nodes.iter_mut() {
+                for m in n.drain() {
+                    match m {
+                        ToNode::Prefetch { generation, .. } if generation == STAGE_GENERATION => hub.on_message(
+                            &n.id(),
+                            ToCoordinator::Engine { generation, state: EngineState::Downloading { done_bytes: 9, total_bytes: 9 } },
+                        ),
+                        ToNode::Assign(a) => match a.role {
+                            Role::Worker { .. } => hub.on_message(&n.id(), ToCoordinator::Engine { generation: a.generation, state: EngineState::Ready }),
+                            Role::Head { .. } => heads.push((n.id(), a.generation)),
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            for (h, g) in heads {
+                hub.on_message(&h, ToCoordinator::Engine { generation: g, state: EngineState::Ready });
+            }
+            hub.tick();
+        }
+    }
+
+    /// Operator, 2026-12-02: a switch between models loads only from disk.
+    /// Three machines serve the main model; both models are staged by
+    /// shares. One machine lends less: the pool steps down to the fallback,
+    /// every member of which already holds it. It lends again: the pool
+    /// climbs back, make before break, every member holding the main model.
+    /// Negative control: without the staging answered, the climb back holds
+    /// the fallback (it never switches to a model not on disk).
+    #[test]
+    fn a_switch_between_models_loads_only_from_disk() {
+        for staged in [true, false] {
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+                fallback_after: Some(Duration::ZERO),
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let hub = hub_with(cfg);
+            let mut nodes = vec![join(&hub, "a", 16), join(&hub, "b", 16), join(&hub, "c", 16)];
+            for n in hub.inner.lock().unwrap().nodes.values_mut() {
+                n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(500 * GIB), limit_bytes: Some(500 * GIB) });
+                n.hello.cached_models = vec!["mid".into()];
+            }
+            hub.tick();
+            settle_with_staging(&hub, &mut nodes);
+            assert_eq!(hub.status().model_id.as_deref(), Some("mid"));
+            let holds = |hub: &PoolHub, model: &str| {
+                let inner = hub.inner.lock().unwrap();
+                inner.clusters.iter().filter(|g| g.model.id == model).all(|g| {
+                    g.plan.members.iter().all(|m| {
+                        inner.staged_done.get(&m.node_id).is_some_and(|d| d.contains(model))
+                            || inner.nodes.get(&m.node_id).is_some_and(|n| n.hello.cached_models.iter().any(|c| c == model))
+                    })
+                })
+            };
+            // One machine lends less: mid no longer fits.
+            let c = nodes[2].id();
+            hub.on_message(&c, ToCoordinator::Lending { lending: true, budget_bytes: 2 * GIB, paused: None, ram_budget_bytes: None });
+            if staged {
+                settle_with_staging(&hub, &mut nodes);
+            } else {
+                hub.tick();
+                bring_up_all(&hub, &mut nodes);
+                hub.tick();
+                bring_up_all(&hub, &mut nodes);
+            }
+            let down = hub.status();
+            assert_eq!(down.state, PoolState::Serving, "it keeps serving");
+            assert_eq!(down.model_id.as_deref(), Some("small"));
+            if staged {
+                assert!(holds(&hub, "small"), "stepped down from disk");
+            }
+            // It lends again: back to mid, only once every member holds it.
+            for n in hub.inner.lock().unwrap().nodes.values_mut() {
+                n.hello.cached_models.clear();
+            }
+            hub.on_message(&c, ToCoordinator::Lending { lending: true, budget_bytes: 16 * GIB, paused: None, ram_budget_bytes: None });
+            if staged {
+                settle_with_staging(&hub, &mut nodes);
+                assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "climbed back");
+                assert!(holds(&hub, "mid"), "from disk");
+            } else {
+                hub.tick();
+                bring_up_all(&hub, &mut nodes);
+                assert_eq!(hub.status().model_id.as_deref(), Some("small"), "negative control: not on disk, the fallback stays");
+            }
+        }
+    }
+
+    /// Operator acceptance for 0.1.38: autonomous with 2–4 machines. Random
+    /// joins, departures, crashes and memory changes; nodes answer their
+    /// staging. After the pool settles at each step, a copy serves whenever
+    /// one fits. Negative control: without the fallback, some step leaves a
+    /// fitting copy unserved.
+    #[test]
+    fn autonomous_with_two_to_four_machines() {
+        let run = |fallback: Option<Duration>, seed: u64| -> usize {
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+                fallback_after: fallback,
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let policy = cfg.policy.clone();
+            let hub = hub_with(cfg);
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut next = |m: u64| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (rng >> 33) % m
+            };
+            let mut nodes: Vec<FakeNode> = Vec::new();
+            let mut violations = 0;
+            for step in 0..60 {
+                match next(4) {
+                    0 if nodes.len() < 4 => {
+                        let gib = [8, 12, 16, 20, 24][next(5) as usize];
+                        nodes.push(join(&hub, &format!("n{step}"), gib));
+                        if let Some(n) = hub.inner.lock().unwrap().nodes.get_mut(&nodes.last().unwrap().id()) {
+                            n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(500 * GIB), limit_bytes: Some(500 * GIB) });
+                        }
+                    }
+                    1 if nodes.len() > 2 => {
+                        let n = nodes.remove(next(nodes.len() as u64) as usize);
+                        hub.disconnect(&n.id(), n.session);
+                    }
+                    2 => {
+                        if let Some(gen) = hub.status().generation {
+                            let members: Vec<String> =
+                                hub.inner.lock().unwrap().clusters.iter().flat_map(|g| g.plan.members.iter().map(|m| m.node_id.clone())).collect();
+                            if let Some(id) = members.get(next(members.len().max(1) as u64) as usize) {
+                                hub.on_message(id, ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "crash".into() } });
+                            }
+                        }
+                    }
+                    3 if !nodes.is_empty() => {
+                        let i = next(nodes.len() as u64) as usize;
+                        let gib = [4, 8, 12, 16, 24][next(5) as usize];
+                        hub.on_message(&nodes[i].id(), ToCoordinator::Lending { lending: true, budget_bytes: gib * GIB, paused: None, ram_budget_bytes: None });
+                    }
+                    _ => {}
+                }
+                settle_with_staging(&hub, &mut nodes);
+                let fits = {
+                    let inner = hub.inner.lock().unwrap();
+                    let now = Instant::now();
+                    let cands: Vec<Candidate> = inner
+                        .nodes
+                        .values()
+                        .filter(|n| n.lending && n.away_since.is_none())
+                        .filter(|n| !inner.benched_until.get(&n.hello.node_id).is_some_and(|t| *t > now))
+                        .map(|n| Candidate { node_id: n.hello.node_id.clone(), budget_bytes: n.budget_bytes, accel_bytes: n.budget_bytes, ..Default::default() })
+                        .collect();
+                    !placement::decide_clusters_with(&hub.catalog, &cands, &[], true, &policy.clone().with_step_down(true), placement::Demand::default())
+                        .start
+                        .is_empty()
+                };
+                if fits && hub.status().state != PoolState::Serving {
+                    violations += 1;
+                }
+            }
+            violations
+        };
+        for seed in 0..30 {
+            assert_eq!(run(Some(Duration::ZERO), seed), 0, "seed {seed}");
+        }
+        let without: usize = (0..30).map(|seed| run(None, seed)).sum();
+        assert!(without > 0, "negative control: without the fallback some step leaves a fitting copy unserved");
     }
 
     /// POOL72 invariant, as a property: over random joins, departures and
@@ -6666,8 +6879,10 @@ mod tests {
         let mut y = join(&hub, "y", 23);
         x.drain();
         y.drain();
+        // Both models are kept ready even before anything serves (operator,
+        // 2026-12-02): a machine in the small model's plan stages it.
         let mut early = join_with_disk(&hub, "early", 10, 500);
-        assert_eq!(staged_model(&early.drain()), None, "nothing serves yet");
+        assert_eq!(staged_model(&early.drain()).as_deref(), Some("small"), "before anything serves too");
     }
 
     /// A machine outside every copy says why, in plain words; a member says nothing.
