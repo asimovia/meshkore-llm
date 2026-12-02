@@ -685,7 +685,7 @@ impl Session {
         };
 
         match &a.role {
-            Role::Worker { mem_limit_bytes, ram_bytes, head_peer } => {
+            Role::Worker { mem_limit_bytes, ram_bytes, head_peer, layers } => {
                 let ram_budget = self.rt.ram_budget_bytes();
                 check_worker_share(*mem_limit_bytes, *ram_bytes, budget, ram_budget)?;
                 // The worker holds the model file too, from the same catalog
@@ -713,7 +713,22 @@ impl Session {
                         .map_err(|e| e.to_string())?;
                     let remote = super::seed::Remote::new(http, self.store.shard_dir(&a.model), &files);
                     info!(model = %a.model.id, "Worker share from the mirror, only the tensors this machine gets (POOL71)");
-                    *self.seeder.lock().unwrap() = Some((a.generation, Arc::new(Seeder::remote(remote, llama_cache.join("rpc")))));
+                    let seeder = Arc::new(Seeder::remote(remote, llama_cache.join("rpc")));
+                    // Fetch this worker's layers now, in parallel, so the
+                    // copy forms as fast as with the whole file on disk; the
+                    // head's requests then hit what is already here.
+                    if let (Some(l), Some(n_layer)) = (layers, super::seed::layer_count(&files)) {
+                        let mine = super::seed::layers_for(&l.split_bytes, n_layer, l.first_device as usize, l.devices as usize);
+                        let hashes = super::seed::tensors_of_layers(&files, &mine, n_layer);
+                        info!(layers = mine.len(), tensors = hashes.len(), "Prefetching this worker's layers");
+                        let started = std::time::Instant::now();
+                        let got = tokio::select! {
+                            _ = cancel.cancelled() => return Ok(None),
+                            got = seeder.prefetch(hashes, |done, total| report(EngineState::Downloading { done_bytes: done, total_bytes: total })) => got,
+                        };
+                        info!(gib = got as f64 / GIB as f64, secs = started.elapsed().as_secs(), "Worker layers on disk");
+                    }
+                    *self.seeder.lock().unwrap() = Some((a.generation, seeder));
                     true
                 } else {
                     let room = self.direct || self.store.make_room(&a.model, false);
@@ -938,8 +953,8 @@ fn link_activity(meters: &[(String, Arc<super::link::LinkMeter>)]) -> u64 {
 fn same_but_head_peer(a: &Assignment, b: &Assignment) -> bool {
     match (&a.role, &b.role) {
         (
-            Role::Worker { mem_limit_bytes: m1, ram_bytes: r1, head_peer: p1 },
-            Role::Worker { mem_limit_bytes: m2, ram_bytes: r2, head_peer: p2 },
+            Role::Worker { mem_limit_bytes: m1, ram_bytes: r1, head_peer: p1, .. },
+            Role::Worker { mem_limit_bytes: m2, ram_bytes: r2, head_peer: p2, .. },
         ) => a.generation == b.generation && a.model == b.model && m1 == m2 && r1 == r2 && p1 != p2,
         _ => false,
     }
@@ -1082,7 +1097,7 @@ mod tests {
         let role = if head {
             Role::Head { peers: vec![], split_bytes: vec![1] }
         } else {
-            Role::Worker { mem_limit_bytes: 1, ram_bytes: 0, head_peer: None }
+            Role::Worker { mem_limit_bytes: 1, ram_bytes: 0, head_peer: None, layers: None }
         };
         Assignment { generation: 7, model, role }
     }
@@ -1150,7 +1165,7 @@ mod tests {
         let w = |g: u64, mem: u64, peer: &str| Assignment {
             generation: g,
             model: m.clone(),
-            role: Role::Worker { mem_limit_bytes: mem, ram_bytes: 0, head_peer: Some(peer.into()) },
+            role: Role::Worker { mem_limit_bytes: mem, ram_bytes: 0, head_peer: Some(peer.into()), layers: None },
         };
         assert!(same_but_head_peer(&w(1, 5, "a"), &w(1, 5, "b")));
         assert!(!same_but_head_peer(&w(1, 5, "a"), &w(1, 6, "b")));

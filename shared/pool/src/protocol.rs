@@ -305,6 +305,17 @@ pub struct Assignment {
     pub role: Role,
 }
 
+/// A worker's place in its head's split (POOL71).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLayers {
+    /// The head's `split_bytes`: one entry per device, the head's first.
+    pub split_bytes: Vec<u64>,
+    /// Index of this worker's first device in it.
+    pub first_device: u32,
+    /// Devices this worker exposes (2 with a RAM share).
+    pub devices: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Role {
@@ -320,6 +331,11 @@ pub enum Role {
         /// from that node only.
         #[serde(default)]
         head_peer: Option<String>,
+        /// The head's split and where this worker sits in it (POOL71), so
+        /// it fetches the layers it will get before the head asks. Older
+        /// hubs leave it out; older nodes ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layers: Option<WorkerLayers>,
     },
     /// Load the model, spread it across the local device and `peers`, and
     /// answer requests. The head picks its own engine key and never shares it.
@@ -687,11 +703,11 @@ mod tests {
         let two = RpcPeer { devices: 2, ..peer };
         assert!(serde_json::to_string(&two).unwrap().contains("\"devices\":2"));
 
-        let worker = Role::Worker { mem_limit_bytes: 5, ram_bytes: 0, head_peer: None };
+        let worker = Role::Worker { mem_limit_bytes: 5, ram_bytes: 0, head_peer: None, layers: None };
         assert!(!serde_json::to_string(&worker).unwrap().contains("ram_bytes"));
         let old = r#"{"role":"worker","mem_limit_bytes":5}"#;
         assert_eq!(serde_json::from_str::<Role>(old).unwrap(), worker);
-        let ram = Role::Worker { mem_limit_bytes: 5, ram_bytes: 3, head_peer: None };
+        let ram = Role::Worker { mem_limit_bytes: 5, ram_bytes: 3, head_peer: None, layers: None };
         assert_eq!(serde_json::from_str::<Role>(&serde_json::to_string(&ram).unwrap()).unwrap(), ram);
 
         let lending = ToCoordinator::Lending { lending: true, budget_bytes: 1, paused: None, ram_budget_bytes: Some(0) };

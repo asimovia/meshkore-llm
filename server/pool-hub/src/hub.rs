@@ -2654,7 +2654,7 @@ impl PoolHub {
                 let _ = n.tx.send(ToNode::Assign(Assignment {
                     generation: id,
                     model: model.clone(),
-                    role: Role::Worker { mem_limit_bytes: m.share_bytes, ram_bytes: m.ram_bytes, head_peer: head_peer.clone() },
+                    role: Role::Worker { mem_limit_bytes: m.share_bytes, ram_bytes: m.ram_bytes, head_peer: head_peer.clone(), layers: worker_layers(&plan, model.head_bytes, &m.node_id) },
                 }));
             }
         }
@@ -3098,7 +3098,7 @@ fn resend_assignment(inner: &mut Inner, node_id: &str) {
         let _ = n.tx.send(ToNode::Assign(Assignment {
             generation: g.id,
             model: g.model.clone(),
-            role: Role::Worker { mem_limit_bytes: m.share_bytes, ram_bytes: m.ram_bytes, head_peer },
+            role: Role::Worker { mem_limit_bytes: m.share_bytes, ram_bytes: m.ram_bytes, head_peer, layers: worker_layers(&g.plan, g.model.head_bytes, node_id) },
         }));
     }
 }
@@ -3146,6 +3146,24 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
 /// part and, when it lends RAM, its RAM part (POOL28).
 /// The head's entry is its layers only: the `head_bytes` the model keeps
 /// on the head's CPU are part of its share but not of the layer split.
+/// Where `node` sits in its head's split (POOL71): the same split the head
+/// gets, and the index of the worker's first device in it.
+fn worker_layers(plan: &Plan, head_bytes: u64, node: &str) -> Option<hyverk_pool::protocol::WorkerLayers> {
+    let mut device = 1u32;
+    for m in plan.members.iter().skip(1) {
+        let devices = if m.ram_bytes > 0 { 2 } else { 1 };
+        if m.node_id == node {
+            return Some(hyverk_pool::protocol::WorkerLayers {
+                split_bytes: split_per_device(plan, head_bytes),
+                first_device: device,
+                devices,
+            });
+        }
+        device += devices;
+    }
+    None
+}
+
 fn split_per_device(plan: &Plan, head_bytes: u64) -> Vec<u64> {
     let mut split = Vec::with_capacity(plan.members.len() * 2);
     for (i, m) in plan.members.iter().enumerate() {
@@ -3877,7 +3895,7 @@ mod tests {
             let worker = Assignment {
                 generation: 7,
                 model: model.clone(),
-                role: Role::Worker { mem_limit_bytes: 15 * GIB, ram_bytes: 5 * GIB, head_peer: None },
+                role: Role::Worker { mem_limit_bytes: 15 * GIB, ram_bytes: 5 * GIB, head_peer: None, layers: None },
             };
             let a = Adoption {
                 since: Instant::now(),

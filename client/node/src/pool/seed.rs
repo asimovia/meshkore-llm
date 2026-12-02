@@ -179,6 +179,11 @@ fn bad(msg: &str) -> io::Error {
 
 /// Byte ranges (absolute file offset, size) of every tensor above `min`.
 pub fn tensor_ranges(path: &Path, min: u64) -> io::Result<Vec<(u64, u64)>> {
+    Ok(tensor_infos(path, min)?.into_iter().map(|(_, s, l)| (s, l)).collect())
+}
+
+/// Name and byte range of every tensor above `min`.
+pub fn tensor_infos(path: &Path, min: u64) -> io::Result<Vec<(String, u64, u64)>> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut g = Gguf { r: BufReader::new(file) };
@@ -204,7 +209,7 @@ pub fn tensor_ranges(path: &Path, min: u64) -> io::Result<Vec<(u64, u64)>> {
     }
     let mut infos = Vec::with_capacity(n_tensors.min(1 << 16) as usize);
     for _ in 0..n_tensors {
-        let _name = g.string()?;
+        let name = g.string()?;
         let n_dims = g.u32()?;
         if n_dims > 8 {
             return Err(bad("tensor with more than 8 dims"));
@@ -215,12 +220,12 @@ pub fn tensor_ranges(path: &Path, min: u64) -> io::Result<Vec<(u64, u64)>> {
         }
         let ty = g.u32()?;
         let offset = g.u64()?;
-        infos.push((elems, ty, offset));
+        infos.push((name, elems, ty, offset));
     }
     let pos = g.r.stream_position()?;
     let data_start = pos.div_ceil(alignment) * alignment;
     let mut out = Vec::new();
-    for (elems, ty, offset) in infos {
+    for (name, elems, ty, offset) in infos {
         let Some((blck, size)) = type_traits(ty) else { continue };
         if elems % blck != 0 {
             continue;
@@ -228,7 +233,7 @@ pub fn tensor_ranges(path: &Path, min: u64) -> io::Result<Vec<(u64, u64)>> {
         let bytes = elems / blck * size;
         let start = data_start + offset;
         if bytes > min && start + bytes <= file_len {
-            out.push((start, bytes));
+            out.push((name, start, bytes));
         }
     }
     Ok(out)
@@ -338,6 +343,10 @@ pub struct ShardEntry {
     pub n: u64,
     /// SHA-256 of the tensor bytes, lower-case hex.
     pub s: String,
+    /// Tensor name (`blk.12.ffn_up_exps.weight`): which layer it is, so a
+    /// worker can fetch its layers before the head asks.
+    #[serde(default)]
+    pub t: String,
 }
 
 /// The shard index of a local GGUF: every tensor above the RPC hash
@@ -348,7 +357,7 @@ pub fn build_shard_index(path: &Path, file: &str) -> io::Result<ShardIndex> {
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; 8 << 20];
     let mut tensors = Vec::new();
-    for (start, len) in tensor_ranges(path, HASH_THRESHOLD)? {
+    for (name, start, len) in tensor_infos(path, HASH_THRESHOLD)? {
         f.seek(SeekFrom::Start(start))?;
         let (mut h, mut sha) = (FNV_OFFSET, Sha256::new());
         let mut left = len;
@@ -359,9 +368,64 @@ pub fn build_shard_index(path: &Path, file: &str) -> io::Result<ShardIndex> {
             sha.update(&buf[..n]);
             left -= n as u64;
         }
-        tensors.push(ShardEntry { h: format!("{h:016x}"), o: start, n: len, s: hex::encode(sha.finalize()) });
+        tensors.push(ShardEntry { h: format!("{h:016x}"), o: start, n: len, s: hex::encode(sha.finalize()), t: name });
     }
     Ok(ShardIndex { file: file.to_string(), bytes, tensors })
+}
+
+/// The layers devices `first..first + devices` get from llama.cpp's split
+/// (b12606, `llama_model::load_tensors`, every layer offloaded): with the
+/// `-ts` values made cumulative and normalized, layer `il` of
+/// `0..=n_layer` (`n_layer` is the output layer) goes to the first device
+/// whose cumulative share exceeds `il / (n_layer + 1)`. `split_bytes` are
+/// the head's, turned into `-ts` values the way the head does (MiB, at
+/// least 1).
+pub fn layers_for(split_bytes: &[u64], n_layer: u32, first: usize, devices: usize) -> Vec<u32> {
+    const MIB: u64 = 1 << 20;
+    let ts: Vec<f64> = split_bytes.iter().map(|b| (b / MIB).max(1) as f64).collect();
+    let total: f64 = ts.iter().sum();
+    let mut acc = 0.0;
+    let cum: Vec<f64> = ts
+        .iter()
+        .map(|t| {
+            acc += t;
+            acc / total
+        })
+        .collect();
+    let act = f64::from(n_layer) + 1.0;
+    (0..=n_layer)
+        .filter(|&il| {
+            let x = (f64::from(il) / act) as f32 as f64;
+            let dev = cum.iter().position(|&c| (c as f32 as f64) > x).unwrap_or(cum.len() - 1);
+            (first..first + devices).contains(&dev)
+        })
+        .collect()
+}
+
+/// The tensors of `layers` in `files`' indexes: `blk.<il>.*`, and the
+/// output tensors when the output layer (`n_layer`) is among them.
+pub fn tensors_of_layers(files: &[(String, ShardIndex)], layers: &[u32], n_layer: u32) -> Vec<u64> {
+    files
+        .iter()
+        .flat_map(|(_, idx)| idx.tensors.iter())
+        .filter(|t| {
+            match t.t.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<u32>().ok()) {
+                Some(il) => layers.contains(&il),
+                None => t.t.starts_with("output") && layers.contains(&n_layer),
+            }
+        })
+        .filter_map(|t| u64::from_str_radix(&t.h, 16).ok())
+        .collect()
+}
+
+/// Layers in the indexes: one more than the highest `blk.<n>`.
+pub fn layer_count(files: &[(String, ShardIndex)]) -> Option<u32> {
+    files
+        .iter()
+        .flat_map(|(_, idx)| idx.tensors.iter())
+        .filter_map(|t| t.t.strip_prefix("blk.")?.split('.').next()?.parse::<u32>().ok())
+        .max()
+        .map(|m| m + 1)
 }
 
 /// Where a worker fetches the tensors it does not hold (POOL71).
@@ -525,6 +589,29 @@ impl Seeder {
             std::fs::copy(&stored, &dst)?;
         }
         Ok(Some(dst))
+    }
+
+    /// Fetch `hashes` before the head asks (POOL71), a few at a time;
+    /// `progress(done, total)` in bytes. A tensor that fails is left for
+    /// the head's request, which fetches it again or sends it.
+    pub async fn prefetch(self: &Arc<Self>, hashes: Vec<u64>, progress: impl Fn(u64, u64)) -> u64 {
+        use futures_util::StreamExt;
+        let Some(remote) = self.remote.as_ref() else { return 0 };
+        let total: u64 = hashes.iter().filter_map(|h| remote.len_of(*h)).sum();
+        let mut done = 0u64;
+        progress(0, total);
+        let mut fetches = futures_util::stream::iter(hashes.into_iter().map(|h| async move {
+            (h, remote.stored(h).await)
+        }))
+        .buffer_unordered(4);
+        while let Some((h, r)) = fetches.next().await {
+            match r {
+                Ok(_) => done += remote.len_of(h).unwrap_or(0),
+                Err(e) => warn!(hash = %format!("{h:016x}"), error = %e, "Prefetching a tensor failed; the head's request fetches it"),
+            }
+            progress(done, total);
+        }
+        done
     }
 
     /// The file and byte range holding the tensor with this hash.
@@ -834,6 +921,41 @@ mod tests {
             assert!(shard.join(format!("{first:016x}")).is_file(), "kept for the next start");
             assert_eq!(seeder.seed_any(0xdead).await.unwrap(), None, "an unknown hash is a miss");
         }
+    }
+
+
+    /// POOL71: a worker computes its layers the way llama.cpp splits them.
+    /// Three devices at 50/25/25 of a 48-layer model (49 with the output):
+    /// the head gets layers 0..24, the first worker 25..36, the last the
+    /// rest and the output. Negative control: other devices get none of
+    /// a worker's layers.
+    #[test]
+    fn a_worker_knows_its_layers_from_the_split() {
+        let g = 1u64 << 30;
+        let split = [20 * g, 10 * g, 10 * g];
+        let head = layers_for(&split, 48, 0, 1);
+        let w1 = layers_for(&split, 48, 1, 1);
+        let w2 = layers_for(&split, 48, 2, 1);
+        assert_eq!(head.first(), Some(&0));
+        assert_eq!(*head.last().unwrap() + 1, *w1.first().unwrap(), "contiguous");
+        assert_eq!(*w1.last().unwrap() + 1, *w2.first().unwrap(), "contiguous");
+        assert_eq!(w2.last(), Some(&48), "the last device holds the output");
+        assert_eq!(head.len() + w1.len() + w2.len(), 49, "every layer once");
+        assert!((24..=25).contains(&head.len()) && (12..=13).contains(&w1.len()));
+        assert!(w1.iter().all(|l| !head.contains(l) && !w2.contains(l)));
+        let idx = ShardIndex {
+            file: "f".into(),
+            bytes: 1,
+            tensors: vec![
+                ShardEntry { h: "01".into(), o: 0, n: 1, s: String::new(), t: format!("blk.{}.ffn.weight", w1[0]) },
+                ShardEntry { h: "02".into(), o: 0, n: 1, s: String::new(), t: "blk.0.ffn.weight".into() },
+                ShardEntry { h: "03".into(), o: 0, n: 1, s: String::new(), t: "output.weight".into() },
+            ],
+        };
+        let files = vec![("u".to_string(), idx)];
+        assert_eq!(tensors_of_layers(&files, &w1, 48), vec![1]);
+        assert_eq!(tensors_of_layers(&files, &w2, 48), vec![3], "the output goes with the last device");
+        assert_eq!(layer_count(&files), Some(w1[0] + 1), "one more than the highest blk");
     }
 
 }
