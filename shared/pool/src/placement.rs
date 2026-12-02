@@ -412,6 +412,30 @@ pub fn decide_clusters_with(
 ) -> ClusterDecision {
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+    // A step-down never downloads when something on disk can serve
+    // (POOL72, operator 2026-12-02: the Q6 on disk beats downloading the
+    // Q8). The strongest model that fits on the machines already holding
+    // it wins, and only those machines take part.
+    let mut cached_target: Option<&ModelSpec> = None;
+    if let Some(id) = policy.fixed_model.as_deref().filter(|_| policy.step_down) {
+        let fixed_fits = catalog.get(id).is_some_and(|m| fit_model(m, &sorted, policy.max_members, policy.floor()).is_some());
+        if !fixed_fits {
+            if let Some((m, holders)) = catalog.ranked().iter().find_map(|m| {
+                let holders: Vec<&Candidate> = sorted.iter().copied().filter(|c| c.cached_models.contains(&m.id)).collect();
+                fit_model(m, &holders, policy.max_members, policy.floor()).map(|_| (m, holders))
+            }) {
+                cached_target = Some(m);
+                sorted = holders;
+            } else {
+                // Next best: a model one machine holds (it becomes head;
+                // the others take their share over the link).
+                cached_target = catalog.ranked().iter().find(|m| {
+                    sorted.iter().any(|c| c.cached_models.contains(&m.id))
+                        && fit_model(m, &sorted, policy.max_members, policy.floor()).is_some()
+                });
+            }
+        }
+    }
     // Spread: one copy on every lending machine, as many as the cap allows.
     let spread_floor = sorted.len().min(policy.max_members);
     let spread_policy;
@@ -432,6 +456,7 @@ pub fn decide_clusters_with(
         // serve something).
         // `step_down` is set by the hub once the fixed model has not fitted
         // for a while, so a machine reconnecting does not trigger it.
+        Some(_) if cached_target.is_some() => cached_target,
         Some(id) if policy.step_down => {
             catalog.get(id).filter(fits_once).or_else(|| catalog.ranked().iter().find(fits_once))
         }
@@ -1290,6 +1315,26 @@ mod tests {
         assert!(decide_clusters(&catalog(), &two, &[], true, &fixed("mid").with_min_members(2)).start.is_empty());
         assert!(!pol.fixed_fits(&catalog(), &two));
         assert!(pol.fixed_fits(&catalog(), &back));
+    }
+
+    /// POOL72: a step-down takes a model already on disk when one can
+    /// serve, on the machines that hold it, instead of downloading a
+    /// stronger one. Negative control: with nothing cached it takes the
+    /// strongest that fits, as before.
+    #[test]
+    fn a_step_down_prefers_what_is_on_disk() {
+        let pol = fixed("big").with_min_members(2).with_step_down(true);
+        let cached = |id: &str, gib, models: &[&str]| Candidate { cached_models: models.iter().map(|m| m.to_string()).collect(), ..node(id, gib) };
+        let nodes = [cached("a", 24, &["small"]), cached("b", 24, &["small"]), node("c", 24)];
+        let d = decide_clusters(&catalog(), &nodes, &[], true, &pol);
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(d.start[0].model_id, "small", "on disk beats a download of mid");
+        assert!(d.start[0].members.iter().all(|m| m.node_id != "c"), "only the machines that hold it");
+        // One machine holds it: still no download for the head.
+        let one = [cached("a", 24, &["small"]), node("b", 24), node("c", 24)];
+        assert_eq!(decide_clusters(&catalog(), &one, &[], true, &pol).start[0].model_id, "small");
+        let bare = [node("a", 24), node("b", 24), node("c", 24)];
+        assert_eq!(decide_clusters(&catalog(), &bare, &[], true, &pol).start[0].model_id, "mid", "negative control");
     }
 
     /// Audit ESC-1: one replan of a pool that is already placed must not
