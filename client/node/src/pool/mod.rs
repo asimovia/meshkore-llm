@@ -425,6 +425,7 @@ pub async fn run_pool_node(
         }
         _ => Catalog::builtin(),
     });
+    let _ = session::STARTED.set(std::time::Instant::now());
     models::set_file_disk_limit_gb(pool.max_disk_gb);
     models::set_needs(&catalog);
     models::set_app_disk_pct(rt.settings.borrow().disk_pct);

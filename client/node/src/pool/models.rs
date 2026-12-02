@@ -767,6 +767,22 @@ fn set_short(v: Option<hyverk_pool::protocol::DiskShort>) {
 }
 
 impl ModelStore {
+    /// Every model folder for the telemetry (POOL73): complete when every
+    /// file of the catalog entry is here and checked, plus the shard
+    /// tensors a worker keeps.
+    pub fn models_on_disk(&self, catalog: &Catalog) -> Vec<hyverk_pool::protocol::ModelOnDisk> {
+        stored_models(&self.dir)
+            .into_iter()
+            .map(|m| {
+                let shard_tensors = std::fs::read_dir(self.dir.join(&m.id).join("shard"))
+                    .map(|d| d.filter_map(Result::ok).filter(|e| !e.file_name().to_string_lossy().ends_with(".part")).count() as u64)
+                    .unwrap_or(0);
+                let complete = !m.partial && catalog.get(&m.id).is_some_and(|spec| self.room_for(spec).0 == 0);
+                hyverk_pool::protocol::ModelOnDisk { id: m.id, bytes: m.bytes, complete, shard_tensors }
+            })
+            .collect()
+    }
+
     /// What the models take and what is free, for the hub (POOL69).
     pub fn disk_use(&self) -> hyverk_pool::protocol::DiskUse {
         hyverk_pool::protocol::DiskUse {

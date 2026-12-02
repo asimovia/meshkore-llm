@@ -64,6 +64,26 @@ fn reply(status: StatusCode, body: Value) -> Response {
     r
 }
 
+/// `GET /pool/v1/admin/nodes` (POOL73): every node with all it reports,
+/// engine log included. Bearer `HYVERK_ADMIN_TOKEN`; without that
+/// variable the view is off.
+pub const ADMIN_PATH: &str = "/pool/v1/admin/nodes";
+
+pub async fn admin_nodes(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let want = std::env::var("HYVERK_ADMIN_TOKEN").ok().filter(|t| t.len() >= 24);
+    let got = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let ok = match (want, got) {
+        (Some(w), Some(g)) => w.len() == g.len() && w.bytes().zip(g.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0,
+        _ => false,
+    };
+    if !ok {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "admin view: bearer token required"}));
+    }
+    let mut r = reply(StatusCode::OK, s.hub.admin_nodes());
+    r.headers_mut().remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    r
+}
+
 pub async fn balance(State(s): State<AppState>, Path(raw): Path<String>) -> Response {
     let Some((id, wallet)) = resolve(&s, &raw) else {
         return reply(
@@ -91,6 +111,7 @@ pub async fn balance(State(s): State<AppState>, Path(raw): Path<String>) -> Resp
                 "connected_secs": n.online_secs,
                 "version": n.version,
                 "disk": n.disk,
+                "telemetry": s.hub.telemetry_of(node, true).map(|(t, ago)| json!({"report": t, "secs_ago": ago})),
                 "earned": earned.credits.floor() as u64,
                 "tokens_served": earned.tokens_served,
             }),

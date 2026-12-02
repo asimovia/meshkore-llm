@@ -85,6 +85,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/models", get(crate::front::models))
         .route("/pool/v1/credits", get(crate::front::credits))
         .route(crate::balance::PATH, get(crate::balance::balance))
+        .route(crate::balance::ADMIN_PATH, get(crate::balance::admin_nodes))
         .route("/pool/v1/credits/merge", post(crate::agent::merge))
         .route("/pool/v1/agent", get(crate::agent::presence))
         .route("/pool/v1/status", get(status))

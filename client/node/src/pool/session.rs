@@ -46,6 +46,48 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Three missed pings (30 s) and the hub drops the node and replans its
 /// cluster (POOL19). The prior art waited 60 s and saw requests hang.
 const PING_EVERY: Duration = Duration::from_secs(10);
+/// A telemetry report every sixth ping: once a minute (POOL73).
+const TELEMETRY_EVERY_PINGS: u64 = 6;
+
+/// When this process started, for the telemetry's uptime.
+pub(super) static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// `line` without colour codes and with the home folder written `~`, so a
+/// report carries no user name (POOL73).
+fn scrub(line: &str, home: Option<&str>) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            while let Some(&n) = chars.peek() {
+                chars.next();
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    let out = match home.filter(|h| h.len() > 1) {
+        Some(h) => out.replace(h, "~"),
+        None => out,
+    };
+    out.chars().take(200).collect()
+}
+
+/// The last `n` lines of `path`, read from its end.
+fn tail(path: &std::path::Path, n: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(16 * 1024)));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
+}
 /// Nothing from the hub for this long, not even a pong, and the node drops
 /// the session and reconnects (INT-6). A silent cut (wifi, sleep, a NAT
 /// that forgot the flow) otherwise looks connected until TCP gives up,
@@ -167,6 +209,34 @@ struct Up {
 
 impl Session {
     /// Tell the hub whether the disk holds the assigned model (POOL41).
+    /// The minute report (POOL73): memory, models on disk, state, the
+    /// engine log's last lines. Counts and states only.
+    fn telemetry(&self) -> hyverk_pool::protocol::Telemetry {
+        let started = *STARTED.get_or_init(std::time::Instant::now);
+        let view = self.rt.view.read().unwrap().clone();
+        let state = match (&view.role, &view.state) {
+            (Some(role), Some(st)) => Some(format!("{role}: {}", engine_state_word(st))),
+            (None, _) if self.rt.paused().is_some() => Some(format!("paused ({})", self.rt.paused().unwrap_or(""))),
+            _ => Some("waiting for a place in a copy".into()),
+        };
+        let logs = self.rt.state_dir.logs();
+        let newest = ["engine-head.log", "engine-worker.log"]
+            .iter()
+            .map(|f| logs.join(f))
+            .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
+            .max_by_key(|(t, _)| *t)
+            .map(|(_, p)| p);
+        let home = dirs::home_dir().map(|h| h.to_string_lossy().to_string());
+        let engine_log = newest.map(|p| tail(&p, 20).iter().map(|l| scrub(l, home.as_deref())).collect()).unwrap_or_default();
+        hyverk_pool::protocol::Telemetry {
+            free_ram_bytes: super::host::free_ram_bytes(),
+            models: self.store.models_on_disk(&self.catalog),
+            state,
+            engine_log,
+            uptime_secs: started.elapsed().as_secs(),
+        }
+    }
+
     fn tell_disk(&self) {
         if let Some(tx) = self.rt.updates.to_hub.lock().unwrap().as_ref() {
             let _ = tx.send(ToCoordinator::DiskShort { short: super::models::disk_short(), disk: Some(self.store.disk_use()) });
@@ -363,6 +433,7 @@ impl Session {
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
         let mut heard = tokio::time::Instant::now();
+        let mut pings = 0u64;
         // Messages other parts of the node send the hub (update leases).
         let (hub_tx, mut hub_rx) = unbounded_channel::<ToCoordinator>();
         *self.rt.updates.to_hub.lock().unwrap() = Some(hub_tx);
@@ -382,6 +453,14 @@ impl Session {
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Vec::new())).await.is_err() {
                         break Err("ping failed".into());
+                    }
+                    // A report every minute for remote diagnosis (POOL73).
+                    pings += 1;
+                    if pings % TELEMETRY_EVERY_PINGS == 1 {
+                        let t = self.telemetry();
+                        if send(&mut sink, &ToCoordinator::Telemetry(t)).await.is_err() {
+                            break Err("telemetry send failed".into());
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(heard + pong_timeout()) => {
@@ -1089,6 +1168,16 @@ where
     sink.send(Message::Text(text)).await.map_err(|e| e.to_string())
 }
 
+fn engine_state_word(s: &EngineState) -> String {
+    match s {
+        EngineState::Downloading { done_bytes, total_bytes } => {
+            format!("downloading {}%", done_bytes.saturating_mul(100) / (*total_bytes).max(1))
+        }
+        EngineState::Failed { .. } => "failed".into(),
+        other => format!("{other:?}").split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase(),
+    }
+}
+
 /// The signed shard index of every file of `model` (POOL71), from next to
 /// each file on our mirror. `None` when any is missing or fails its
 /// signature: the worker then falls back to the whole file.
@@ -1207,4 +1296,20 @@ mod tests {
         assert!(!same_but_head_peer(&w(1, 5, "a"), &w(2, 5, "b")));
         assert!(!same_but_head_peer(&w(1, 5, "a"), &w(1, 5, "a")));
     }
+
+    /// POOL73: a telemetry line carries no colour codes and no user name.
+    /// Negative control: a line without either is unchanged.
+    #[test]
+    fn telemetry_lines_carry_no_home_path() {
+        let l = "\u{1b}[32m INFO\u{1b}[0m loading model '/Users/alice/.hyverk/models/x.gguf'";
+        assert_eq!(scrub(l, Some("/Users/alice")), " INFO loading model '~/.hyverk/models/x.gguf'");
+        assert_eq!(scrub("srv  update_slots: all slots are idle", Some("/Users/alice")), "srv  update_slots: all slots are idle");
+        assert_eq!(scrub(&"x".repeat(500), None).len(), 200);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("e.log");
+        std::fs::write(&p, (0..50).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        let t = tail(&p, 20);
+        assert_eq!((t.len(), t[0].as_str(), t[19].as_str()), (20, "line 30", "line 49"));
+    }
+
 }

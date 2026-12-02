@@ -78,6 +78,16 @@
       row("Models on disk", gb(d.models_bytes) + (d.limit_bytes ? ` of ${gb(d.limit_bytes)} allowed` : ""));
       if (d.free_bytes != null) row("Disk free", gb(d.free_bytes));
     }
+    const t = m.telemetry && m.telemetry.report;
+    if (t) {
+      if (t.state) row("Says", t.state);
+      row("Memory free", `${(t.free_ram_bytes / 1e9).toFixed(1)} GB`);
+      for (const md of t.models || []) {
+        const what = md.complete ? "complete, checked" : md.shard_tensors ? `${n(md.shard_tensors)} tensors of its share` : "partial";
+        row(md.id, `${(md.bytes / 1e9).toFixed(1)} GB, ${what}`);
+      }
+      row("Report", `${ago(Date.now() / 1000 - m.telemetry.secs_ago)}`);
+    }
     if (m.version) row("App", m.version);
     box.append(head, dl);
     return box;

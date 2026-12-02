@@ -149,6 +149,39 @@ The hub names a model by catalog id. Each node checks it against its own
 built-in catalog and only runs files it knows, with size and sha256
 checked. A hub cannot make a node download or run an arbitrary file.
 
+## What the hub can make your machine do
+
+The hub talks to your node over one TLS connection to llm.meshkore.com,
+opened by the node. From node 0.1.37, every order on it is signed with the
+hub's key (built into the node), names your machine and that connection,
+carries a counter and expires after five minutes. Anything unsigned,
+signed with another key, for another machine, repeated or late is refused.
+Someone who reaches your connection cannot order anything.
+
+The complete list of orders:
+
+| Order | What your node does | Limits |
+|---|---|---|
+| Assign | Serve a share of a model, as head or worker | The model must be in the catalog built into your node, file by file (name, size, sha256). The hub names a model, never a file or a URL |
+| Prefetch | Download a catalog model ahead of time | From data.meshkore.com only, checked by sha256, within your disk cap. A download staged ahead never removes what is on disk |
+| Release | Stop the engine of a copy and free its memory | |
+| Link | Accept a link from another member of your copy | Only from that copy's head, for that copy |
+| Update lease | Restart into an update you already downloaded and verified | Updates come only signed with the release key (see below) |
+
+There is nothing else: no shell, no command, no path, no URL, no
+executable. The engines (llama.cpp) ship inside the signed app and its
+signed updates, pinned by sha256; the node never installs other software.
+Your settings (memory, disk, pause, on or off) are yours: the hub cannot
+change them.
+
+What your node tells the hub, once a minute and on each change: version,
+state and why, role and copy, memory lent and free, disk used, cap and
+free, the models and shard pieces on disk and whether they were checked,
+download progress, tokens per second, uptime, operating system and
+accelerator, and the engine log's last lines with your home folder written
+`~`. Never a prompt, an answer or your files. Your machine's page shows all
+of it except the log lines, which only the operators see.
+
 ## Updates
 
 The code is public; the signing keys are not. Anyone can read how a release

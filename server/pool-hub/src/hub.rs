@@ -400,6 +400,10 @@ struct NodeEntry {
     disk_short: Option<hyverk_pool::protocol::DiskShort>,
     /// What the models take on its disk and what is free (POOL69).
     disk: Option<hyverk_pool::protocol::DiskUse>,
+    /// Its last minute report (POOL73), and when it came.
+    telemetry: Option<(hyverk_pool::protocol::Telemetry, Instant)>,
+    /// Download rate: last (bytes, when) and a smoothed bytes per second.
+    dl_rate: Option<(u64, Instant, f64)>,
 }
 
 /// How a node's control session ended.
@@ -803,6 +807,16 @@ pub struct NodeCreditInfo {
 pub struct DownloadInfo {
     pub done_bytes: u64,
     pub total_bytes: u64,
+    /// Bytes per second over the last reports, and the time left at that
+    /// rate (POOL73). Zero and absent until two reports are in.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub bytes_per_sec: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1024,6 +1038,8 @@ impl PoolHub {
             update_check: None,
             disk_short: None,
             disk: None,
+            telemetry: None,
+            dl_rate: None,
             away_grace: Duration::ZERO,
         };
         if let Some(id) = entry.p2p_id.clone() {
@@ -1178,7 +1194,22 @@ impl PoolHub {
                     }
                 }
             }
+            ToCoordinator::Telemetry(t) => {
+                if let Some(n) = inner.nodes.get_mut(node_id) {
+                    n.telemetry = Some((t.sanitized(), now));
+                }
+            }
             ToCoordinator::Engine { generation, state } => {
+                if let (EngineState::Downloading { done_bytes, .. }, Some(n)) = (&state, inner.nodes.get_mut(node_id)) {
+                    n.dl_rate = Some(match n.dl_rate {
+                        Some((b, at, r)) if *done_bytes >= b && now.duration_since(at) >= Duration::from_secs(2) => {
+                            let inst = (*done_bytes - b) as f64 / now.duration_since(at).as_secs_f64();
+                            (*done_bytes, now, if r > 0.0 { 0.7 * r + 0.3 * inst } else { inst })
+                        }
+                        Some(keep) if *done_bytes >= keep.0 => keep,
+                        _ => (*done_bytes, now, 0.0),
+                    });
+                }
                 // A head whose engine dies while one of its members is away
                 // or has just come back died of that member, not of its own
                 // fault: benching it would leave a two-machine pool without
@@ -2083,6 +2114,42 @@ impl PoolHub {
             .collect()
     }
 
+    /// A node's last minute report (POOL73) and its age in seconds.
+    /// `public` leaves out the engine log, which only the admin view shows.
+    pub fn telemetry_of(&self, node_id: &str, public: bool) -> Option<(hyverk_pool::protocol::Telemetry, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let n = inner.nodes.get(node_id)?;
+        let (t, at) = n.telemetry.clone()?;
+        let mut t = t;
+        if public {
+            t.engine_log.clear();
+        }
+        Some((t, Instant::now().duration_since(at).as_secs()))
+    }
+
+    /// Every node with everything it reports, for the operator (POOL73).
+    pub fn admin_nodes(&self) -> serde_json::Value {
+        let stats = self.stats();
+        let nodes: Vec<serde_json::Value> = {
+            let inner = self.inner.lock().unwrap();
+            stats
+                .nodes
+                .iter()
+                .map(|v| {
+                    let full = inner.nodes.keys().find(|k| short(k) == v.id).cloned();
+                    let t = full.as_ref().and_then(|k| inner.nodes.get(k)).and_then(|n| n.telemetry.clone());
+                    serde_json::json!({
+                        "node": v,
+                        "node_id": full,
+                        "telemetry": t.as_ref().map(|(t, _)| t),
+                        "telemetry_secs_ago": t.map(|(_, at)| Instant::now().duration_since(at).as_secs()),
+                    })
+                })
+                .collect()
+        };
+        serde_json::json!({ "nodes": nodes, "clusters": stats.clusters })
+    }
+
     pub fn stats(&self) -> PoolStats {
         let now = Instant::now();
         let inner = self.inner.lock().unwrap();
@@ -2151,7 +2218,13 @@ impl PoolHub {
                     },
                     download: member.and_then(|(g, _)| match g.states.get(id) {
                         Some(EngineState::Downloading { done_bytes, total_bytes }) => {
-                            Some(DownloadInfo { done_bytes: *done_bytes, total_bytes: *total_bytes })
+                            let bps = n.dl_rate.map_or(0.0, |r| r.2);
+                            Some(DownloadInfo {
+                                done_bytes: *done_bytes,
+                                total_bytes: *total_bytes,
+                                bytes_per_sec: bps as u64,
+                                eta_secs: (bps > 0.0).then(|| (total_bytes.saturating_sub(*done_bytes) as f64 / bps) as u64),
+                            })
                         }
                         _ => None,
                     }),
@@ -5969,7 +6042,7 @@ mod tests {
         let worker = if in_gen(&x.drain(), gen).is_some() { x.id() } else { y.drain(); y.id() };
         hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Downloading { done_bytes: 30, total_bytes: 84 } });
         let d = hub.stats().nodes.iter().find(|n| n.id == short(&worker)).and_then(|n| n.download);
-        assert_eq!(d, Some(DownloadInfo { done_bytes: 30, total_bytes: 84 }));
+        assert_eq!(d.map(|d| (d.done_bytes, d.total_bytes)), Some((30, 84)));
         hub.on_message(&worker, ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
         assert!(hub.stats().nodes.iter().all(|n| n.download.is_none()));
     }

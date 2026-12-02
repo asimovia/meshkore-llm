@@ -110,6 +110,8 @@ pub enum ToCoordinator {
     /// A struct variant: an internally tagged enum cannot serialize a
     /// newtype variant holding an `Option` (0.1.29 dropped every session
     /// on its first such message, 2026-11-26).
+    /// Every minute (POOL73). Older hubs ignore it.
+    Telemetry(Telemetry),
     DiskShort {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         short: Option<DiskShort>,
@@ -119,6 +121,53 @@ pub enum ToCoordinator {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disk: Option<DiskUse>,
     },
+}
+
+/// What a node reports every minute for remote diagnosis (POOL73): no
+/// prompt, no answer, no personal data (home paths are written `~`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Telemetry {
+    /// System memory free now.
+    pub free_ram_bytes: u64,
+    /// Every model folder on disk.
+    pub models: Vec<ModelOnDisk>,
+    /// What the node says it is doing, in a few words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The engine log's last lines (llama.cpp writes no request content at
+    /// the level the node runs it, POOL68), at most 20 of 200 characters.
+    #[serde(default)]
+    pub engine_log: Vec<String>,
+    /// Seconds since the node started.
+    pub uptime_secs: u64,
+}
+
+impl Telemetry {
+    /// Bounded as the hub keeps it: 20 log lines of 200 characters, 32
+    /// models, short ids and state.
+    pub fn sanitized(mut self) -> Self {
+        let clip = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+        let skip = self.engine_log.len().saturating_sub(20);
+        self.engine_log = self.engine_log.iter().skip(skip).map(|l| clip(l, 200)).collect();
+        self.models.truncate(32);
+        for m in &mut self.models {
+            m.id = clip(&m.id, 64);
+        }
+        self.state = self.state.map(|s| clip(&s, 120));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelOnDisk {
+    pub id: String,
+    pub bytes: u64,
+    /// Every file of it is on disk and was checked against the catalog's
+    /// sha256.
+    pub complete: bool,
+    /// Tensors this machine keeps for its share only (POOL71), each checked
+    /// against the signed index when fetched.
+    pub shard_tensors: u64,
 }
 
 /// The disk that holds a node's models, in bytes (POOL69).
