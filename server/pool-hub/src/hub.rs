@@ -2871,6 +2871,10 @@ impl PoolHub {
     fn stage_failovers(&self, inner: &mut Inner, candidates: &[Candidate]) {
         let mut warm = std::collections::HashSet::new();
         let mut want: Vec<(String, String)> = Vec::new();
+        // POOL59 reserves (whole files for a stand-in member) come after the
+        // POOL72 shares: a node stages one model at a time, and the shares of
+        // both plans are what a switch loads from disk.
+        let mut legacy: Vec<(String, String)> = Vec::new();
         for g in inner.clusters.iter().filter(|g| g.serving) {
             for f in placement::failover(&self.catalog, &self.cfg.policy, candidates, &g.plan) {
                 let holds = |id: &str, model: &str| {
@@ -2881,8 +2885,8 @@ impl PoolHub {
                     warm.insert(f.member.clone());
                 }
                 for (node, model) in f.stage(&g.plan.model_id) {
-                    if !holds(node, model) && !want.iter().any(|(n, _)| n == node) {
-                        want.push((node.to_string(), model.to_string()));
+                    if !holds(node, model) && !legacy.iter().any(|(n, _)| n == node) {
+                        legacy.push((node.to_string(), model.to_string()));
                     }
                 }
             }
@@ -2947,6 +2951,11 @@ impl PoolHub {
                 }
             }
         }
+        for (node, model) in legacy {
+            if !want.iter().any(|(n, _)| n == &node) {
+                want.push((node, model));
+            }
+        }
         let forming: std::collections::HashSet<&str> = inner
             .clusters
             .iter()
@@ -2989,7 +2998,19 @@ impl PoolHub {
             }
             send.push((node, model.clone()));
         }
+        // One line per node and change: a node skipped for several models
+        // logs them together, not one overwriting the other every tick.
+        let mut by_node: Vec<(String, String)> = Vec::new();
         for (node, why) in skips {
+            match by_node.iter_mut().find(|(n, _)| *n == node) {
+                Some((_, w)) => {
+                    w.push_str("; ");
+                    w.push_str(&why);
+                }
+                None => by_node.push((node, why)),
+            }
+        }
+        for (node, why) in by_node {
             if inner.stage_skip_logged.get(&node) != Some(&why) {
                 info!(node = %short(&node), %why, "Not staging on this node");
                 inner.stage_skip_logged.insert(node, why);
@@ -3782,7 +3803,11 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     fn catalog() -> Catalog {
-        let m = |id: &str, rank: u32, weights: u64| ModelSpec {
+        Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40)]).unwrap()
+    }
+
+    fn spec(id: &str, rank: u32, weights: u64) -> ModelSpec {
+        ModelSpec {
             id: id.into(),
             name: id.into(),
             rank,
@@ -3800,8 +3825,7 @@ mod tests {
                 sha256: "0".repeat(64),
                 urls: vec![],
             }],
-        };
-        Catalog::from_models(vec![m("small", 10, 20), m("mid", 20, 40)]).unwrap()
+        }
     }
 
     fn hub_with(cfg: PoolConfig) -> Arc<PoolHub> {
@@ -4680,6 +4704,34 @@ mod tests {
         hub.tick();
         bring_up_all(&hub, &mut nodes);
         assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "all shares on disk: switched");
+    }
+
+    /// Production, 2026-12-02: the step-down reserve of the serving copy
+    /// (POOL59, a whole file) went out before the shares of the two plans
+    /// (POOL72), and a node stages one model at a time, so the main model's
+    /// share waited behind a model no plan uses. The plans' shares go first.
+    /// Negative control (run by hand, 2026-12-02): with the reserve listed
+    /// first again, this test fails.
+    #[test]
+    fn the_plans_shares_stage_before_the_step_down_reserve() {
+        let cat = Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40), spec("big", 30, 60)]).unwrap();
+        let cfg = PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2),
+            fallback_after: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        let hub = Arc::new(PoolHub::new(cat, cfg));
+        let mut nodes = vec![join(&hub, "a", 24), join(&hub, "b", 24), join(&hub, "c", 14)];
+        for n in hub.inner.lock().unwrap().nodes.values_mut() {
+            n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(900 * GIB) });
+            n.hello.cached_models = vec!["mid".into()];
+        }
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        assert_eq!(hub.status().model_id.as_deref(), Some("mid"), "big is on no disk yet");
+        let _poke = join(&hub, "poke", 1);
+        let first: Vec<String> = hub.inner.lock().unwrap().staged.values().map(|(m, _, _)| m.clone()).collect();
+        assert!(!first.is_empty() && first.iter().all(|m| m == "big"), "{first:?}");
     }
 
     /// Nodes that answer every staging at once, as if their share were
