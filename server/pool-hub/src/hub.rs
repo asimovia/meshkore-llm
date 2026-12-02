@@ -113,6 +113,11 @@ pub struct PoolConfig {
     /// cluster to report it before giving up on adopting it (INT-2 phase 3).
     /// Its members stay out of placement meanwhile.
     pub adopt_window: Duration,
+    /// After the hub starts, how long it starts no new copy (POOL72): the
+    /// nodes reconnect with up to 30 s of backoff, and a member of a
+    /// serving copy that comes back late must find its copy waiting, not
+    /// replaced by a plan made without it. Zero in tests.
+    pub boot_grace: Duration,
     /// Where the credits ledger is kept (POOL37); `None`: memory only.
     pub credits_file: Option<std::path::PathBuf>,
     /// Where the link history is kept across restarts (ESC-2); `None`:
@@ -163,6 +168,7 @@ impl Default for PoolConfig {
             hung_after: Duration::from_secs(120),
             trusted: None,
             adopt_window: Duration::from_secs(45),
+            boot_grace: Duration::ZERO,
             credits_file: None,
             links_file: None,
             history_file: None,
@@ -220,7 +226,11 @@ impl PoolConfig {
             silent_grace: secs("HYVERK_POOL_SILENT_GRACE_SECS", Duration::from_secs(600)),
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
             trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
-            adopt_window: secs("HYVERK_POOL_ADOPT_SECS", base.adopt_window),
+            // A deploy must not tear down a serving copy (operator,
+            // 2026-12-02): members get 150 s to report it back, and no new
+            // copy starts for the first 90 s.
+            adopt_window: secs("HYVERK_POOL_ADOPT_SECS", Duration::from_secs(150)),
+            boot_grace: secs("HYVERK_POOL_BOOT_GRACE_SECS", Duration::from_secs(90)),
             credits_file: std::env::var_os("HYVERK_CREDITS_FILE").filter(|p| !p.is_empty()).map(Into::into),
             links_file: crate::linkbook::path_from_env(),
             history_file: crate::history::path_from_env(),
@@ -512,6 +522,8 @@ struct Inner {
     first_generation: u64,
     /// Clusters from an earlier hub whose members are reporting back.
     adopting: HashMap<u64, Adoption>,
+    /// No new copy starts before this (POOL72, [`PoolConfig::boot_grace`]).
+    boot_until: Instant,
     /// The hub is stopping (set by [`PoolHub::begin_drain`]): placement is
     /// frozen and no node is told to stop its engine. Sessions close one by
     /// one as the hub goes; replanning on each close released live
@@ -863,6 +875,7 @@ impl PoolHub {
         let now = Instant::now();
         let ledger = crate::credits::Ledger::open(cfg.credits_file.clone());
         let cfg_history = cfg.history_file.clone();
+        let boot_until = now + cfg.boot_grace;
         let (links, tried, relay_known) =
             cfg.links_file.as_deref().map(|p| crate::linkbook::load(p, now, LINK_MEMORY)).unwrap_or_default();
         // A restarted host starts the relay with the hub, and the relay asks
@@ -882,6 +895,7 @@ impl PoolHub {
                 next_generation: first_generation(unix_now()),
                 first_generation: first_generation(unix_now()),
                 adopting: HashMap::new(),
+                boot_until,
                 frozen: false,
                 leases: HashMap::new(),
                 lease_asks: HashMap::new(),
@@ -2401,6 +2415,11 @@ impl PoolHub {
 
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
         if inner.frozen {
+            return;
+        }
+        // Just started: the members of a serving copy are still coming
+        // back to report it; a plan made now would be made without them.
+        if now < inner.boot_until {
             return;
         }
         self.replans.fetch_add(1, Ordering::Relaxed);
@@ -3953,6 +3972,34 @@ mod tests {
         hub.tick();
         assert!(released(&h.drain(), gen), "window over: the old engine stops");
         assert!(hub.has_clusters(), "and the head is placed again");
+    }
+
+    /// POOL72: a hub deploy must not replace a serving copy. During the
+    /// boot grace the head that reports its copy back waits for its worker
+    /// even with another machine free, and the copy is adopted, not
+    /// re-planned. Negative control: with no grace, the lone head and the
+    /// free machine form a new copy at once.
+    #[test]
+    fn a_hub_restart_keeps_the_serving_copy() {
+        for wait in [true, false] {
+            let (hk, ha, wk, wa) = live_pair();
+            let gen = ha.generation;
+            let hold = if wait { Duration::from_secs(3600) } else { Duration::ZERO };
+            let hub = restarted_hub(PoolConfig { adopt_window: hold, boot_grace: hold, ..pair_cfg() }, gen);
+            let _h = rejoin(&hub, hk, "h", Some(ha.clone()));
+            let _z = join(&hub, "z", 23);
+            hub.tick();
+            if !wait {
+                let st = hub.status();
+                assert!(hub.has_clusters() && st.generation != Some(gen), "negative control: re-planned without the worker");
+                continue;
+            }
+            assert!(!hub.has_clusters(), "the late worker's copy is not replaced");
+            let _w = rejoin(&hub, wk, "w", Some(wa.clone()));
+            let st = hub.status();
+            assert_eq!(st.generation, Some(gen), "the same generation, adopted");
+            assert_eq!(st.state, PoolState::Serving);
+        }
     }
 
     /// INT-6: a replaced session no longer speaks for its node. Negative
