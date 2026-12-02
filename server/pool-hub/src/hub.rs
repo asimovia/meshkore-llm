@@ -1110,7 +1110,7 @@ impl PoolHub {
         let _ = entry.tx.send(ToNode::Welcome { node_id: node_id.clone() });
         // An update turn this node already holds, from before a hub restart
         // (POOL75, S9): no second turn is granted while it runs.
-        if let Some(l) = entry.hello.lease.as_ref().filter(|l| l.age_secs < LEASE_ACTIVE.as_secs()) {
+        if let Some(l) = entry.hello.lease.as_ref().filter(|l| l.age_secs < LEASE_ACTIVE.as_secs() && l.version != entry.hello.version) {
             let at = now.checked_sub(Duration::from_secs(l.age_secs)).unwrap_or(now);
             inner.leases.insert(node_id.clone(), at);
             info!(node = %short(&node_id), version = %l.version, age_secs = l.age_secs, "Update turn learned back from the node");
@@ -3276,8 +3276,10 @@ fn decide_lease(inner: &Inner, cfg: &PoolConfig, trusted: &dyn Fn(&str) -> bool,
     }
     // A turn in progress in this trust group: another machine restarting,
     // unless it is a mate of the same copy switching together.
+    // A machine already back on this version has finished its turn.
+    let back = |id: &str| inner.nodes.get(id).is_some_and(|n| n.hello.version == version);
     let in_progress = inner.leases.iter().any(|(id, t)| {
-        id != node_id && now.duration_since(*t) < LEASE_ACTIVE && trusted(id) == group && {
+        id != node_id && now.duration_since(*t) < LEASE_ACTIVE && trusted(id) == group && !back(id) && {
             let same_copy = mine.is_some_and(|g| g.plan.contains(id));
             !(same_copy && cfg.update_gap_ok)
         }
@@ -4488,6 +4490,27 @@ mod tests {
         assert_eq!(ask(&mut b), Some(false), "negative control: not expired yet");
         hub.inner.lock().unwrap().leases.insert(a.id(), Instant::now() - LEASE_ACTIVE - Duration::from_secs(1));
         assert_eq!(ask(&mut b), Some(true), "a's turn expired");
+    }
+
+    /// Production, 2026-12-02: a machine already back on the release held
+    /// its turn for the full 15 minutes, and the next machine waited. A
+    /// machine running the version asked for has finished its turn, also
+    /// when it says so in a Hello after a restart. Negative control: while
+    /// it still runs the old version, the next one waits.
+    #[test]
+    fn a_machine_back_on_the_release_frees_the_turn() {
+        let hub = hub_with(pair_cfg());
+        let _pair = serving_pair(&hub);
+        let mut a = join(&hub, "a", 1);
+        let mut b = join(&hub, "b", 1);
+        let ask = |n: &mut FakeNode| {
+            hub.on_message(&n.id(), ToCoordinator::UpdateLease { version: "0.1.38".into() });
+            lease(n)
+        };
+        assert_eq!(ask(&mut a), Some(true));
+        assert_eq!(ask(&mut b), Some(false), "negative control: a still runs the old version");
+        hub.inner.lock().unwrap().nodes.get_mut(&a.id()).unwrap().hello.version = "0.1.38".into();
+        assert_eq!(ask(&mut b), Some(true), "a is back on 0.1.38: b's turn");
     }
 
     /// POOL75 S5: the protected machine is never the first of a release and
