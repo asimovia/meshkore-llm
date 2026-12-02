@@ -718,6 +718,7 @@ mod tests {
         let hello = ToCoordinator::Hello(Hello {
             caps: None,
             wallet: None,
+            lease: None,
             protocol: PROTOCOL_VERSION,
             node_id: "ab".into(),
             sig: "cd".into(),
