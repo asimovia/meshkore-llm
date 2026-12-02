@@ -592,6 +592,8 @@ struct Inner {
     /// skipped, so the log says it once per change.
     stage_plan_logged: Option<String>,
     stage_skip_logged: HashMap<String, String>,
+    /// "Switch waits" said once per member and model, not every tick.
+    switch_wait_logged: std::collections::HashSet<(String, String)>,
     /// Why each node's update is held, logged once per change (POOL75).
     lease_hold_logged: HashMap<String, String>,
     /// The hub is stopping (set by [`PoolHub::begin_drain`]): placement is
@@ -978,6 +980,7 @@ impl PoolHub {
                 boot_until,
                 stage_plan_logged: None,
                 stage_skip_logged: HashMap::new(),
+                switch_wait_logged: Default::default(),
                 lease_hold_logged: HashMap::new(),
                 frozen: false,
                 leases: HashMap::new(),
@@ -2866,9 +2869,12 @@ impl PoolHub {
                 // cap of 0 was sent a 6 GB share).
                 let need = if layers.is_some() { m.share_bytes } else { self.catalog.get(model).map_or(0, |s| s.weights_bytes()) };
                 if !inner.nodes.get(&m.node_id).is_some_and(|n| disk_room(n, need)) {
-                    info!(node = %short(&m.node_id), %model, need_gib = need / hyverk_pool::GIB, "Switch waits: no disk room on this member");
+                    if inner.switch_wait_logged.insert((m.node_id.clone(), model.clone())) {
+                        info!(node = %short(&m.node_id), %model, need_gib = need / hyverk_pool::GIB, "Switch waits: no disk room on this member");
+                    }
                     continue;
                 }
+                inner.switch_wait_logged.remove(&(m.node_id.clone(), model.clone()));
                 stage.push((m.node_id.clone(), model.clone(), layers));
             }
         }
