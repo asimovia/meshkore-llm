@@ -3992,6 +3992,81 @@ mod tests {
         assert!(hub.has_clusters(), "and the head is placed again");
     }
 
+    /// POOL72 invariant, as a property: over random joins, departures and
+    /// crashes, after the pool settles, whenever the lending machines can
+    /// hold any copy the pool serves one. Negative control: without the
+    /// fallback (the 2026-11-28 behaviour) some sequence leaves machines
+    /// that could serve a smaller model idle.
+    #[test]
+    fn whenever_a_copy_fits_one_serves() {
+        let run = |fallback: Option<Duration>, seed: u64| -> usize {
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+                fallback_after: fallback,
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let policy = cfg.policy.clone();
+            let hub = hub_with(cfg);
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut next = |m: u64| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (rng >> 33) % m
+            };
+            let mut nodes: Vec<FakeNode> = Vec::new();
+            let mut violations = 0;
+            for step in 0..40 {
+                match next(3) {
+                    0 if nodes.len() < 6 => {
+                        let gib = [8, 12, 16, 20, 24, 30][next(6) as usize];
+                        nodes.push(join(&hub, &format!("n{step}"), gib));
+                    }
+                    1 if !nodes.is_empty() => {
+                        let n = nodes.remove(next(nodes.len() as u64) as usize);
+                        hub.disconnect(&n.id(), n.session);
+                    }
+                    2 => {
+                        if let Some(gen) = hub.status().generation {
+                            let members: Vec<String> =
+                                hub.inner.lock().unwrap().clusters.iter().flat_map(|g| g.plan.members.iter().map(|m| m.node_id.clone())).collect();
+                            if let Some(id) = members.get(next(members.len().max(1) as u64) as usize) {
+                                hub.on_message(id, ToCoordinator::Engine { generation: gen, state: EngineState::Failed { detail: "crash".into() } });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for _ in 0..3 {
+                    hub.tick();
+                    bring_up_all(&hub, &mut nodes);
+                }
+                let fits = {
+                    let inner = hub.inner.lock().unwrap();
+                    let now = Instant::now();
+                    let cands: Vec<Candidate> = inner
+                        .nodes
+                        .values()
+                        .filter(|n| n.lending && n.away_since.is_none())
+                        .filter(|n| !inner.benched_until.get(&n.hello.node_id).is_some_and(|t| *t > now))
+                        .map(|n| Candidate { node_id: n.hello.node_id.clone(), budget_bytes: n.budget_bytes, accel_bytes: n.budget_bytes, ..Default::default() })
+                        .collect();
+                    !placement::decide_clusters_with(&hub.catalog, &cands, &[], true, &policy.clone().with_step_down(true), placement::Demand::default())
+                        .start
+                        .is_empty()
+                };
+                if fits && hub.status().state != PoolState::Serving {
+                    violations += 1;
+                }
+            }
+            violations
+        };
+        for seed in 0..25 {
+            assert_eq!(run(Some(Duration::ZERO), seed), 0, "seed {seed}");
+        }
+        let without: usize = (0..25).map(|seed| run(None, seed)).sum();
+        assert!(without > 0, "negative control: without the fallback some step leaves a fitting copy unserved");
+    }
+
     /// POOL72: a hub deploy must not replace a serving copy. During the
     /// boot grace the head that reports its copy back waits for its worker
     /// even with another machine free, and the copy is adopted, not
