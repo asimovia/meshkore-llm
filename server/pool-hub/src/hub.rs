@@ -2166,9 +2166,13 @@ impl PoolHub {
                 .map(|v| {
                     let full = inner.nodes.keys().find(|k| short(k) == v.id).cloned();
                     let t = full.as_ref().and_then(|k| inner.nodes.get(k)).and_then(|n| n.telemetry.clone());
+                    let staged = full.as_ref().and_then(|k| inner.staged.get(k)).map(|(m, d, t)| serde_json::json!({"model": m, "done_bytes": d, "total_bytes": t}));
+                    let cached = full.as_ref().and_then(|k| inner.nodes.get(k)).map(|n| n.hello.cached_models.clone());
                     serde_json::json!({
                         "node": v,
                         "node_id": full,
+                        "staged": staged,
+                        "cached_models": cached,
                         "telemetry": t.as_ref().map(|(t, _)| t),
                         "telemetry_secs_ago": t.map(|(_, at)| Instant::now().duration_since(at).as_secs()),
                     })
@@ -6614,4 +6618,6 @@ mod tests {
             assert_eq!(m.contains(&spare.id()), with_history, "history {with_history}: {m:?}");
         }
     }
+
+
 }
