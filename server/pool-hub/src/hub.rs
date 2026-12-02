@@ -2910,7 +2910,7 @@ impl PoolHub {
         let mut plans: Vec<(ModelSpec, Plan)> = Vec::new();
         if let Some(main_id) = self.cfg.policy.fixed_model.clone() {
             let plan_for = |m: &ModelSpec| {
-                let policy = Policy { fixed_model: Some(m.id.clone()), step_down: false, ..self.cfg.policy.clone() };
+                let policy = Policy { fixed_model: Some(m.id.clone()), step_down: false, plan_all: true, ..self.cfg.policy.clone() };
                 placement::decide_clusters_with(&self.catalog, candidates, &[], true, &policy, placement::Demand::default()).start.into_iter().next()
             };
             if let Some(main) = self.catalog.get(&main_id).cloned() {

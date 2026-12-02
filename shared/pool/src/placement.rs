@@ -197,11 +197,15 @@ pub struct Policy {
     /// strongest model that does instead of nothing (operator, 2026-11-28:
     /// two machines always serve). The hub turns it on after a delay.
     pub step_down: bool,
+    /// Plan every lending machine, holders or not: the hub's staging plans
+    /// (POOL72), which decide who downloads its share ahead. Forming a copy
+    /// leaves it off, so a copy forms from disk when it can.
+    pub plan_all: bool,
 }
 
 impl Policy {
     pub fn new(max_members: usize, fixed_model: Option<String>) -> Self {
-        Self { max_members, fixed_model, min_members: 1, spread: false, step_down: false }
+        Self { max_members, fixed_model, min_members: 1, spread: false, step_down: false, plan_all: false }
     }
 
     pub fn with_step_down(mut self, step_down: bool) -> Self {
@@ -450,6 +454,9 @@ pub fn decide_clusters_with(
             }
         }
     }
+    // The floor before spread raises it: a copy from disk may leave out a
+    // machine that would download.
+    let base_floor = policy.floor();
     // Spread: one copy on every lending machine, as many as the cap allows.
     let spread_floor = sorted.len().min(policy.max_members);
     let spread_policy;
@@ -514,7 +521,24 @@ pub fn decide_clusters_with(
     let free: Vec<&Candidate> = sorted.iter().copied().filter(|c| !used.contains(c.node_id.as_str())).collect();
     // Copies on fast nodes first; slow ones only when nothing would serve
     // otherwise, or when the queue needs the capacity.
+    // From disk first (operator, 2026-12-02: a PC fetching its share at
+    // 0.75 MB/s held a copy for 90 min): when the machines that hold the
+    // model can form the copy on their own, a machine that would first
+    // download stays out of it. It joins once it holds its share (staged
+    // ahead, POOL72). Under queue pressure capacity wins.
+    let holds = |c: &Candidate| c.cached_models.iter().any(|m| m == &target.id);
+    let all_hold = |plans: &mut dyn Iterator<Item = &Plan>| {
+        plans.flat_map(|p| p.members.iter()).all(|m| by_id.get(m.node_id.as_str()).is_some_and(|c| holds(c)))
+    };
     let pack_preferring_fast = |pool: &[&Candidate], serving: bool| -> Vec<Plan> {
+        if !demand.pressure() && !policy.plan_all {
+            let holders: Vec<&Candidate> = pool.iter().copied().filter(|c| holds(c) && !slow.contains(c.node_id.as_str())).collect();
+            let floor = if holders.len() < policy.floor() { base_floor } else { policy.floor() };
+            let from_disk = pack(target, holders.into(), policy.max_members, floor);
+            if !from_disk.is_empty() {
+                return from_disk;
+            }
+        }
         let fast: Vec<&Candidate> = pool.iter().copied().filter(|c| !slow.contains(c.node_id.as_str())).collect();
         let mut plans = pack(target, fast.into(), policy.max_members, policy.floor());
         if (!serving && plans.is_empty()) || demand.pressure() {
@@ -529,6 +553,13 @@ pub fn decide_clusters_with(
 
     if upgrade_allowed {
         let fresh = pack_preferring_fast(&sorted, false);
+        // Never trade a layout that runs from disk for one that downloads.
+        let downloads = !(keep.is_empty() && start.is_empty())
+            && !all_hold(&mut fresh.iter())
+            && all_hold(&mut keep.iter().map(|&i| current[i]).chain(start.iter()));
+        if downloads && !demand.pressure() {
+            return ClusterDecision { keep, start };
+        }
         let serving_target = keep.iter().filter(|&&i| current[i].model_id == target.id).count();
         if fresh.len() > serving_target + start.len() {
             return ClusterDecision { keep: vec![], start: fresh };
@@ -1352,6 +1383,46 @@ mod tests {
         // The operator's preferred head wins over free memory.
         let pref = [Candidate { free_ram_bytes: Some(1), preferred_head: true, ..patched("q") }, Candidate { free_ram_bytes: Some(99), ..patched("r") }];
         assert_eq!(fit_model(&m, &pref.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "q");
+    }
+
+    /// Operator, 2026-12-02: a machine that would first download its share
+    /// stays out of a copy the machines holding the model can form alone
+    /// (the PC at 0.75 MB/s held the 35B for 90 min). Negative controls:
+    /// when the holders cannot form it, the downloader is taken; with
+    /// nothing held anywhere, all machines are used as before. And a
+    /// serving copy that runs from disk is not regrown onto a downloader.
+    #[test]
+    fn a_copy_forms_from_disk_without_a_machine_that_would_download() {
+        let c = catalog();
+        let policy = Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2).with_spread(true);
+        let held = |id: &str, gib| Candidate { cached_models: vec!["mid".into()], ..node(id, gib) };
+        let members = |d: &ClusterDecision| -> Vec<String> {
+            let mut m: Vec<String> = d.start.iter().flat_map(|p| p.members.iter().map(|m| m.node_id.clone())).collect();
+            m.sort();
+            m
+        };
+        let nodes = [held("a", 30), held("b", 24), node("pc", 7)];
+        let d = decide_clusters_with(&c, &nodes, &[], true, &policy, Demand::default());
+        assert_eq!(members(&d), ["a", "b"], "from disk, the PC out");
+        // The hub's staging plan still counts the PC, so it fetches its share ahead.
+        let all = Policy { plan_all: true, ..policy.clone() };
+        assert_eq!(members(&decide_clusters_with(&c, &nodes, &[], true, &all, Demand::default())), ["a", "b", "pc"]);
+        // Negative control 1: the holders alone are too small.
+        let nodes2 = [held("a", 30), node("b", 24), node("pc", 7)];
+        let d2 = decide_clusters_with(&c, &nodes2, &[], true, &policy, Demand::default());
+        assert!(members(&d2).contains(&"b".to_string()), "{:?}", members(&d2));
+        // Negative control 2: nothing held, spread takes all three.
+        let bare = [node("a", 30), node("b", 24), node("pc", 7)];
+        let d3 = decide_clusters_with(&c, &bare, &[], true, &policy, Demand::default());
+        assert_eq!(members(&d3), ["a", "b", "pc"]);
+        // The serving copy on a and b is not regrown onto the PC.
+        let serving = d.start[0].clone();
+        let d4 = decide_clusters_with(&c, &nodes, &[&serving], true, &policy, Demand::default());
+        assert_eq!((d4.keep.as_slice(), d4.start.len()), (&[0usize][..], 0), "kept, no download");
+        // Once the PC holds its share it may join.
+        let staged = [held("a", 30), held("b", 24), held("pc", 7)];
+        let d5 = decide_clusters_with(&c, &staged, &[&serving], true, &policy, Demand::default());
+        assert!(d5.keep.is_empty() && d5.start[0].members.len() == 3, "regrown once on disk: {d5:?}");
     }
 
     /// POOL72: a step-down takes a model already on disk when one can
