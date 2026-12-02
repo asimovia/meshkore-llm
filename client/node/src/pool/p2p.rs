@@ -137,10 +137,18 @@ fn load_key(path: &Path) -> std::io::Result<SecretKey> {
     Ok(key)
 }
 
-/// The relay lives on the hub's host (`<hub>/relay`). An `http://` hub, a
-/// local test, gets no relay.
+/// Our production hub's relay, on a machine of its own (POOL75): a hub
+/// deploy no longer restarts it, so a copy riding the relay keeps its link.
+pub const PRODUCTION_HUB: &str = "https://llm.meshkore.com";
+pub const PRODUCTION_RELAY: &str = "https://relay.llm.meshkore.com";
+
+/// The relay: ours on its own machine for the production hub, the hub's
+/// own host (`<hub>/relay`) for any other https hub, none for an `http://`
+/// test hub. Never the default (number 0) relays.
 pub fn relay_mode(hub_url: &str) -> iroh::RelayMode {
-    match hub_url.trim_end_matches('/').parse::<iroh::RelayUrl>() {
+    let hub = hub_url.trim_end_matches('/');
+    let relay = if hub == PRODUCTION_HUB { PRODUCTION_RELAY } else { hub };
+    match relay.parse::<iroh::RelayUrl>() {
         Ok(url) if hub_url.starts_with("https://") => iroh::RelayMode::Custom(iroh::RelayMap::from(url)),
         _ => iroh::RelayMode::Disabled,
     }
@@ -418,12 +426,17 @@ mod relay_tests {
         assert!(!gate_admits(None, 5, h1));
     }
 
-    /// POOL27: the only relay is the hub's own host; number 0's never.
+    /// POOL27/75: the production hub's relay is ours on its own machine;
+    /// another https hub's is its own host; number 0's never.
     #[test]
-    fn the_relay_is_the_hubs_host() {
-        let iroh::RelayMode::Custom(map) = relay_mode("https://llm.meshkore.com") else { panic!("expected our relay") };
-        let urls: Vec<String> = map.urls::<Vec<_>>().into_iter().map(|u| u.to_string()).collect();
-        assert_eq!(urls, vec!["https://llm.meshkore.com/".to_string()]);
+    fn the_relay_is_ours() {
+        let urls = |hub: &str| {
+            let iroh::RelayMode::Custom(map) = relay_mode(hub) else { panic!("expected our relay") };
+            map.urls::<Vec<_>>().into_iter().map(|u| u.to_string()).collect::<Vec<String>>()
+        };
+        assert_eq!(urls("https://llm.meshkore.com"), vec!["https://relay.llm.meshkore.com/".to_string()]);
+        assert_eq!(urls("https://llm.meshkore.com/"), vec!["https://relay.llm.meshkore.com/".to_string()]);
+        assert_eq!(urls("https://staging.example.com"), vec!["https://staging.example.com/".to_string()]);
         // Negative controls: a plain-http test hub gets no relay at all, and
         // neither case falls back to the default (number 0) relays.
         assert!(matches!(relay_mode("http://127.0.0.1:8090"), iroh::RelayMode::Disabled));
