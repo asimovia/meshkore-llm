@@ -307,12 +307,172 @@ impl TensorIndex {
     }
 }
 
+/// Each machine stores only the layers it loads (POOL71 phase 1).
+///
+/// A worker that does not hold the model file fetches, when the head asks
+/// for a tensor by hash, exactly that tensor's byte range from our mirror
+/// (HTTP Range on the model's GGUF), and keeps it under
+/// `<models>/<model>/shard/<hash>` for the next start. Which tensors it gets
+/// is the head's split; the worker never plans layers itself.
+///
+/// The map from hash to range comes from `<file>.shards.json`, published
+/// next to each GGUF and signed with the release key. Every fetched range
+/// must match both the entry's sha256 and the head's FNV-1a, or it is not
+/// used and the head sends the bytes itself.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShardIndex {
+    /// The GGUF file name, as in the catalog.
+    pub file: String,
+    /// Its size, as in the catalog.
+    pub bytes: u64,
+    pub tensors: Vec<ShardEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShardEntry {
+    /// FNV-1a of the tensor bytes, `%016x`: what the head asks for.
+    pub h: String,
+    /// Absolute offset in the file.
+    pub o: u64,
+    /// Length in bytes.
+    pub n: u64,
+    /// SHA-256 of the tensor bytes, lower-case hex.
+    pub s: String,
+}
+
+/// The shard index of a local GGUF: every tensor above the RPC hash
+/// threshold with its range, FNV-1a and SHA-256. Reads the file once.
+pub fn build_shard_index(path: &Path, file: &str) -> io::Result<ShardIndex> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::metadata(path)?.len();
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; 8 << 20];
+    let mut tensors = Vec::new();
+    for (start, len) in tensor_ranges(path, HASH_THRESHOLD)? {
+        f.seek(SeekFrom::Start(start))?;
+        let (mut h, mut sha) = (FNV_OFFSET, Sha256::new());
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            f.read_exact(&mut buf[..n])?;
+            h = fnv1a(h, &buf[..n]);
+            sha.update(&buf[..n]);
+            left -= n as u64;
+        }
+        tensors.push(ShardEntry { h: format!("{h:016x}"), o: start, n: len, s: hex::encode(sha.finalize()) });
+    }
+    Ok(ShardIndex { file: file.to_string(), bytes, tensors })
+}
+
+/// Where a worker fetches the tensors it does not hold (POOL71).
+pub struct Remote {
+    http: reqwest::Client,
+    /// `<models>/<model>/shard`: what this machine keeps.
+    dir: PathBuf,
+    /// hash -> (url of the file, offset, length, sha256).
+    tensors: HashMap<u64, (String, u64, u64, String)>,
+}
+
+impl Remote {
+    /// `files`: each model file's mirror URL with its verified index.
+    pub fn new(http: reqwest::Client, dir: PathBuf, files: &[(String, ShardIndex)]) -> Self {
+        let mut tensors = HashMap::new();
+        for (url, idx) in files {
+            for t in &idx.tensors {
+                if let Ok(h) = u64::from_str_radix(&t.h, 16) {
+                    tensors.insert(h, (url.clone(), t.o, t.n, t.s.clone()));
+                }
+            }
+        }
+        Self { http, dir, tensors }
+    }
+
+    pub fn len_of(&self, hash: u64) -> Option<u64> {
+        self.tensors.get(&hash).map(|t| t.2)
+    }
+
+    /// The stored tensor for `hash`, fetched first when missing. `None`
+    /// when the index does not name it.
+    async fn stored(&self, hash: u64) -> io::Result<Option<PathBuf>> {
+        use sha2::{Digest, Sha256};
+        use futures_util::StreamExt;
+        let Some((url, start, len, sha)) = self.tensors.get(&hash) else { return Ok(None) };
+        let path = self.dir.join(format!("{hash:016x}"));
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == *len) {
+            return Ok(Some(path));
+        }
+        tokio::fs::create_dir_all(&self.dir).await?;
+        let tmp = path.with_extension("part");
+        let mut last = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2 << attempt)).await;
+            }
+            let r = self
+                .http
+                .get(url)
+                .header(reqwest::header::RANGE, format!("bytes={}-{}", start, start + len - 1))
+                .send()
+                .await;
+            let r = match r {
+                Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
+                Ok(r) => {
+                    last = Some(io::Error::other(format!("{url}: HTTP {}", r.status())));
+                    continue;
+                }
+                Err(e) => {
+                    last = Some(io::Error::other(e.to_string()));
+                    continue;
+                }
+            };
+            let mut out = tokio::fs::File::create(&tmp).await?;
+            let (mut h, mut s, mut got) = (FNV_OFFSET, Sha256::new(), 0u64);
+            let mut stream = r.bytes_stream();
+            let mut broken = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(c) => {
+                        got += c.len() as u64;
+                        if got > *len {
+                            broken = Some(io::Error::other("more bytes than the range"));
+                            break;
+                        }
+                        h = fnv1a(h, &c);
+                        s.update(&c);
+                        out.write_all(&c).await?;
+                    }
+                    Err(e) => {
+                        broken = Some(io::Error::other(e.to_string()));
+                        break;
+                    }
+                }
+            }
+            out.flush().await?;
+            drop(out);
+            if let Some(e) = broken {
+                last = Some(e);
+                continue;
+            }
+            if got != *len || h != hash || hex::encode(s.finalize()) != *sha {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "a fetched tensor does not match its signed index"));
+            }
+            tokio::fs::rename(&tmp, &path).await?;
+            return Ok(Some(path));
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+        Err(last.unwrap_or_else(|| io::Error::other("fetch failed")))
+    }
+}
+
 /// Writes cache files for hits, for one worker generation.
 pub struct Seeder {
     /// Every file of the model with its index, in catalog order.
     pub parts: Vec<(PathBuf, TensorIndex)>,
     /// The folder `ggml-rpc-server -c` reads: `$LLAMA_CACHE/rpc`.
     pub cache_dir: PathBuf,
+    /// A worker without the model file fetches its tensors (POOL71).
+    pub remote: Option<Remote>,
 }
 
 impl Seeder {
@@ -332,8 +492,39 @@ impl Seeder {
         }
         match last {
             Some(e) if parts.is_empty() => Err(e),
-            _ => Ok(Self { parts, cache_dir }),
+            _ => Ok(Self { parts, cache_dir, remote: None }),
         }
+    }
+
+    /// A worker without the model file: every tensor comes from `remote`.
+    pub fn remote(remote: Remote, cache_dir: PathBuf) -> Self {
+        Self { parts: Vec::new(), cache_dir, remote: Some(remote) }
+    }
+
+    /// Bytes of the tensor with this hash, wherever it comes from.
+    fn len_of(&self, hash: u64) -> u64 {
+        self.find(hash).map(|(_, _, l)| l).or_else(|| self.remote.as_ref().and_then(|r| r.len_of(hash))).unwrap_or(0)
+    }
+
+    /// The cache file for `hash`: from the local model file, or from this
+    /// machine's shard (fetched first if needed), linked into the cache.
+    async fn seed_any(self: &Arc<Self>, hash: u64) -> io::Result<Option<PathBuf>> {
+        if self.find(hash).is_some() || self.remote.is_none() {
+            let s = self.clone();
+            return tokio::task::spawn_blocking(move || s.seed(hash)).await.map_err(io::Error::other)?;
+        }
+        let dst = self.cache_file(hash);
+        if dst.exists() {
+            return Ok(None);
+        }
+        let Some(stored) = self.remote.as_ref().expect("checked").stored(hash).await? else { return Ok(None) };
+        std::fs::create_dir_all(&self.cache_dir)?;
+        // A link: the shard stays when the server is done with the cache
+        // file and the caller removes it.
+        if std::fs::hard_link(&stored, &dst).is_err() {
+            std::fs::copy(&stored, &dst)?;
+        }
+        Ok(Some(dst))
     }
 
     /// The file and byte range holding the tensor with this hash.
@@ -406,16 +597,14 @@ where
                 let mut body = vec![0u8; size as usize];
                 from.read_exact(&mut body).await?;
                 let hash = u64::from_le_bytes(body[body.len() - 8..].try_into().unwrap());
-                let s = seeder.clone();
-                match tokio::task::spawn_blocking(move || s.seed(hash)).await {
-                    Ok(Ok(Some(path))) => {
+                match seeder.seed_any(hash).await {
+                    Ok(Some(path)) => {
                         stats.hits += 1;
-                        stats.seeded_bytes += seeder.find(hash).map_or(0, |(_, _, len)| len);
+                        stats.seeded_bytes += seeder.len_of(hash);
                         pending = Some(path);
                     }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(e)) => warn!(error = %e, "Seeding a tensor failed; it comes over the link"),
-                    Err(e) => warn!(error = %e, "Seeding task failed"),
+                    Ok(None) => {}
+                    Err(e) => warn!(error = %e, "Seeding a tensor failed; it comes over the link"),
                 }
                 to.write_all(&head).await?;
                 to.write_all(&body).await?;
@@ -533,7 +722,7 @@ mod tests {
         let bytes: Vec<u8> = a.iter().flat_map(|x| x.to_le_bytes()).collect();
         let hash = fnv1a(FNV_OFFSET, &bytes);
         let cache = d.join("rpc");
-        let seeder = Arc::new(Seeder { parts: vec![(model.clone(), TensorIndex::build(&model, 0).unwrap())], cache_dir: cache.clone() });
+        let seeder = Arc::new(Seeder { parts: vec![(model.clone(), TensorIndex::build(&model, 0).unwrap())], cache_dir: cache.clone(), remote: None });
 
         let mut req = vec![0u8; 100]; // rpc_tensor and offset; contents do not matter here
         req.extend_from_slice(&hash.to_le_bytes());
@@ -596,4 +785,55 @@ mod tests {
         assert_eq!(first_only.find(hash), None);
         let _ = std::fs::remove_dir_all(d);
     }
+
+    /// POOL71: a worker fetches exactly the tensor the head asks for, by
+    /// range, keeps it, and links it into the cache; a range whose bytes
+    /// differ from the signed index is refused (negative control).
+    #[tokio::test]
+    async fn a_worker_fetches_only_the_tensor_asked_and_refuses_a_tampered_one() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        let dir = tmpdir("remote");
+        let model = dir.join("m.gguf");
+        let big = |v: f32| vec![v; 2_800_000];
+        write_gguf(&model, &[big(1.0), big(2.0)]);
+        let idx = build_shard_index(&model, "m.gguf").unwrap();
+        assert_eq!(idx.tensors.len(), 2);
+        let bytes = Arc::new(std::fs::read(&model).unwrap());
+        async fn serve(State((b, tamper)): State<(Arc<Vec<u8>>, bool)>, h: HeaderMap) -> (StatusCode, Vec<u8>) {
+            let r = h.get("range").and_then(|v| v.to_str().ok()).unwrap_or("").trim_start_matches("bytes=").to_string();
+            let (a, z) = r.split_once('-').unwrap();
+            let (a, z): (usize, usize) = (a.parse().unwrap(), z.parse().unwrap());
+            let mut out = b[a..=z].to_vec();
+            if tamper {
+                out[0] ^= 1;
+            }
+            (StatusCode::PARTIAL_CONTENT, out)
+        }
+        for tamper in [false, true] {
+            let app = axum::Router::new().route("/m.gguf", axum::routing::get(serve)).with_state((bytes.clone(), tamper));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/m.gguf", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let shard = dir.join(format!("shard-{tamper}"));
+            let cache = dir.join(format!("cache-{tamper}"));
+            let remote = Remote::new(reqwest::Client::new(), shard.clone(), &[(url, idx.clone())]);
+            let seeder = Arc::new(Seeder::remote(remote, cache.clone()));
+            let first = u64::from_str_radix(&idx.tensors[0].h, 16).unwrap();
+            let got = seeder.seed_any(first).await;
+            if tamper {
+                assert!(got.is_err(), "tampered bytes are refused");
+                assert!(std::fs::read_dir(&shard).map_or(0, |d| d.count()) == 0, "nothing kept");
+                continue;
+            }
+            let path = got.unwrap().expect("seeded");
+            let want = &bytes[idx.tensors[0].o as usize..(idx.tensors[0].o + idx.tensors[0].n) as usize];
+            assert_eq!(std::fs::read(&path).unwrap(), want, "the cache file holds the tensor");
+            assert_eq!(std::fs::read_dir(&shard).unwrap().count(), 1, "only the tensor asked for is stored");
+            std::fs::remove_file(&path).unwrap();
+            assert!(shard.join(format!("{first:016x}")).is_file(), "kept for the next start");
+            assert_eq!(seeder.seed_any(0xdead).await.unwrap(), None, "an unknown hash is a miss");
+        }
+    }
+
 }

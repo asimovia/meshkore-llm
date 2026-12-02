@@ -564,6 +564,11 @@ impl ModelStore {
         Ok(())
     }
 
+    /// Where a worker keeps the tensors it fetched (POOL71).
+    pub fn shard_dir(&self, model: &ModelSpec) -> PathBuf {
+        self.model_dir(model).join("shard")
+    }
+
     fn model_dir(&self, model: &ModelSpec) -> PathBuf {
         self.dir.join(&model.id)
     }
@@ -752,6 +757,12 @@ pub fn disk_short() -> Option<hyverk_pool::protocol::DiskShort> {
     SHORT.lock().unwrap().clone()
 }
 
+/// The node serves without the whole file and needs no free space for it
+/// (POOL71): nothing to report.
+pub fn clear_short() {
+    set_short(None);
+}
+
 fn set_short(v: Option<hyverk_pool::protocol::DiskShort>) {
     *SHORT.lock().unwrap() = v;
 }
@@ -879,9 +890,17 @@ fn stored_models(dir: &Path) -> Vec<StoredModel> {
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| {
             let files: Vec<_> = std::fs::read_dir(e.path()).into_iter().flatten().filter_map(Result::ok).collect();
+            // A worker's fetched tensors (POOL71) count too.
+            let shard: u64 = std::fs::read_dir(e.path().join("shard"))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .sum();
             StoredModel {
                 id: e.file_name().to_string_lossy().to_string(),
-                bytes: files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum(),
+                bytes: shard + files.iter().filter_map(|f| f.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum::<u64>(),
                 partial: files.iter().any(|f| f.file_name().to_string_lossy().ends_with(".part")),
             }
         })

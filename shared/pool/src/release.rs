@@ -120,6 +120,15 @@ pub fn verify_manifest(bytes: &[u8], sig_hex: &str, key_hex: &str) -> Result<Man
     Ok(m)
 }
 
+/// Check `sig_hex` over any `bytes` with `key_hex` (a model's shard index,
+/// POOL71).
+pub fn verify_bytes(bytes: &[u8], sig_hex: &str, key_hex: &str) -> Result<(), ReleaseError> {
+    let key = key(key_hex)?;
+    let sig: [u8; 64] =
+        hex::decode(sig_hex.trim()).ok().and_then(|b| b.try_into().ok()).ok_or(ReleaseError::BadSignature)?;
+    key.verify_strict(bytes, &Signature::from_bytes(&sig)).map_err(|_| ReleaseError::Forged)
+}
+
 /// Sign `bytes` with a 32-byte secret; hex, as `manifest.json.sig` holds it.
 pub fn sign(secret: &[u8; 32], bytes: &[u8]) -> String {
     hex::encode(SigningKey::from_bytes(secret).sign(bytes).to_bytes())

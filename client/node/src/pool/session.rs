@@ -697,48 +697,69 @@ impl Session {
                 // cannot hold the model (the PC on 2026-11-25: 13 GB free
                 // for an 84 GB model) takes its share over the link instead
                 // of failing the copy.
-                let room = self.direct || self.store.make_room(&a.model, false);
-                self.tell_disk();
-                let missing = self.store.room_for(&a.model).0;
-                if !self.direct && !room {
-                    warn!(
-                        model = %a.model.id,
-                        missing_gib = missing / GIB,
-                        "No room on disk for the model; the share comes over the link"
-                    );
-                    super::models::short_over_link();
+                // POOL71 phase 1: a worker that does not hold the whole
+                // file fetches only the tensors the head asks it for, from
+                // the mirror, checked against the signed shard index. It
+                // never downloads the whole model.
+                let local_complete = self.store.room_for(&a.model).0 == 0;
+                let shards = if self.direct || local_complete { None } else { shard_indexes(&a.model).await };
+                let room = if let Some(files) = shards {
+                    super::models::clear_short();
                     self.tell_disk();
-                    // The models the pool no longer serves go anyway: the
-                    // engine caches what it receives (ggml-rpc-server -c), and
-                    // that cache needs room so the next start reads it from
-                    // disk instead of the link (2026-11-25: the PC had 10 GB
-                    // free for a 14 GB share).
-                    self.store.prune(&a.model.id);
-                }
-                // The engine's tensor cache holds another model's weights:
-                // they are never asked for again.
-                engine::reset_rpc_cache(&llama_cache.join("rpc"), &a.model.id);
-                if !self.direct && room {
-                    let files = tokio::select! {
-                        _ = cancel.cancelled() => return Ok(None),
-                        r = self.store.ensure_all(&a.model, |done, total| {
-                            report(EngineState::Downloading { done_bytes: done, total_bytes: total })
-                        }) => r.map_err(|e| e.to_string())?,
-                    };
-                    self.store.prune(&a.model.id);
-                    self.tell_disk();
-                    // Every part of a split model: the share can be in any.
-                    let rpc_cache = llama_cache.join("rpc");
-                    let seeder = tokio::task::spawn_blocking(move || Seeder::load(&files, rpc_cache))
-                        .await
+                    engine::reset_rpc_cache(&llama_cache.join("rpc"), &a.model.id);
+                    let http = reqwest::Client::builder()
+                        .connect_timeout(std::time::Duration::from_secs(15))
+                        .build()
                         .map_err(|e| e.to_string())?;
-                    match seeder {
-                        Ok(seeder) => {
-                            *self.seeder.lock().unwrap() = Some((a.generation, Arc::new(seeder)));
-                        }
-                        Err(e) => warn!(error = %e, "No tensor index; the share comes over the link"),
+                    let remote = super::seed::Remote::new(http, self.store.shard_dir(&a.model), &files);
+                    info!(model = %a.model.id, "Worker share from the mirror, only the tensors this machine gets (POOL71)");
+                    *self.seeder.lock().unwrap() = Some((a.generation, Arc::new(Seeder::remote(remote, llama_cache.join("rpc")))));
+                    true
+                } else {
+                    let room = self.direct || self.store.make_room(&a.model, false);
+                    self.tell_disk();
+                    let missing = self.store.room_for(&a.model).0;
+                    if !self.direct && !room {
+                        warn!(
+                            model = %a.model.id,
+                            missing_gib = missing / GIB,
+                            "No room on disk for the model; the share comes over the link"
+                        );
+                        super::models::short_over_link();
+                        self.tell_disk();
+                        // The models the pool no longer serves go anyway: the
+                        // engine caches what it receives (ggml-rpc-server -c), and
+                        // that cache needs room so the next start reads it from
+                        // disk instead of the link (2026-11-25: the PC had 10 GB
+                        // free for a 14 GB share).
+                        self.store.prune(&a.model.id);
                     }
-                }
+                    // The engine's tensor cache holds another model's weights:
+                    // they are never asked for again.
+                    engine::reset_rpc_cache(&llama_cache.join("rpc"), &a.model.id);
+                    if !self.direct && room {
+                        let files = tokio::select! {
+                            _ = cancel.cancelled() => return Ok(None),
+                            r = self.store.ensure_all(&a.model, |done, total| {
+                                report(EngineState::Downloading { done_bytes: done, total_bytes: total })
+                            }) => r.map_err(|e| e.to_string())?,
+                        };
+                        self.store.prune(&a.model.id);
+                        self.tell_disk();
+                        // Every part of a split model: the share can be in any.
+                        let rpc_cache = llama_cache.join("rpc");
+                        let seeder = tokio::task::spawn_blocking(move || Seeder::load(&files, rpc_cache))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        match seeder {
+                            Ok(seeder) => {
+                                *self.seeder.lock().unwrap() = Some((a.generation, Arc::new(seeder)));
+                            }
+                            Err(e) => warn!(error = %e, "No tensor index; the share comes over the link"),
+                        }
+                    }
+                    room
+                };
                 report(EngineState::Starting);
                 let bind = if self.direct { self.advertised.lock().unwrap().clone() } else { LOOPBACK.into() };
                 let spec = if *ram_bytes > 0 {
@@ -1016,6 +1037,40 @@ where
 {
     let text = serde_json::to_string(msg).map_err(|e| e.to_string())?;
     sink.send(Message::Text(text)).await.map_err(|e| e.to_string())
+}
+
+/// The signed shard index of every file of `model` (POOL71), from next to
+/// each file on our mirror. `None` when any is missing or fails its
+/// signature: the worker then falls back to the whole file.
+async fn shard_indexes(model: &hyverk_pool::catalog::ModelSpec) -> Option<Vec<(String, super::seed::ShardIndex)>> {
+    const MIRROR: &str = "https://data.meshkore.com/models/";
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
+    let mut out = Vec::with_capacity(model.files.len());
+    for f in &model.files {
+        let url = f.urls.iter().find(|u| u.starts_with(MIRROR))?.clone();
+        let get = |u: String| {
+            let http = http.clone();
+            async move {
+                let r = http.get(&u).send().await.ok()?;
+                r.status().is_success().then_some(())?;
+                r.bytes().await.ok()
+            }
+        };
+        let body = get(format!("{url}.shards.json")).await?;
+        let sig = get(format!("{url}.shards.json.sig")).await?;
+        let sig = String::from_utf8_lossy(&sig).to_string();
+        if let Err(e) = hyverk_pool::release::verify_bytes(&body, &sig, hyverk_pool::release::RELEASE_KEY_HEX) {
+            warn!(file = %f.name, error = %e, "A shard index fails its signature; using the whole file");
+            return None;
+        }
+        let idx: super::seed::ShardIndex = serde_json::from_slice(&body).ok()?;
+        if idx.file != f.name || idx.bytes != f.bytes {
+            warn!(file = %f.name, "A shard index names another file; using the whole file");
+            return None;
+        }
+        out.push((url, idx));
+    }
+    Some(out)
 }
 
 #[cfg(test)]

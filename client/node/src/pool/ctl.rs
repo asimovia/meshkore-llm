@@ -203,6 +203,28 @@ pub fn release_cmd(args: Vec<String>) -> Result<(), String> {
             println!("{}", out.display());
             Ok(())
         }
+        Some("shards") => {
+            // POOL71: `release shards <key> <file.gguf>...` writes and signs
+            // `<file>.shards.json` next to each file, for the mirror.
+            let secret = read_secret(Path::new(&arg(1)?))?;
+            let public = release::public_hex(&secret);
+            if release::RELEASE_KEY_HEX != public {
+                return Err(format!("this key ({public}) is not the release key built into this node"));
+            }
+            for f in &args[2..] {
+                let path = PathBuf::from(f);
+                let name = path.file_name().and_then(|n| n.to_str()).ok_or("bad file name")?.to_string();
+                let idx = super::seed::build_shard_index(&path, &name).map_err(|e| format!("{f}: {e}"))?;
+                let body = serde_json::to_vec(&idx).map_err(|e| e.to_string())?;
+                let sig = release::sign(&secret, &body);
+                release::verify_bytes(&body, &sig, &public).map_err(|e| e.to_string())?;
+                let out = PathBuf::from(format!("{f}.shards.json"));
+                std::fs::write(&out, &body).map_err(|e| e.to_string())?;
+                std::fs::write(format!("{f}.shards.json.sig"), format!("{sig}\n")).map_err(|e| e.to_string())?;
+                println!("{} ({} tensors)", out.display(), idx.tensors.len());
+            }
+            Ok(())
+        }
         Some("verify") => {
             let manifest = PathBuf::from(arg(1)?);
             let mut sig_path = PathBuf::from(format!("{}.sig", manifest.display()));
