@@ -2495,7 +2495,16 @@ impl PoolHub {
                 node_id: n.hello.node_id.clone(),
                 budget_bytes: n.budget_bytes + n.ram_budget_bytes.unwrap_or(0),
                 accel_bytes: n.budget_bytes,
-                cached_models: n.hello.cached_models.clone(),
+                // What it staged and finished counts as on its disk.
+                cached_models: {
+                    let mut c = n.hello.cached_models.clone();
+                    if let Some((m, done, total)) = inner.staged.get(&n.hello.node_id) {
+                        if *total > 0 && done >= total && !c.contains(m) {
+                            c.push(m.clone());
+                        }
+                    }
+                    c
+                },
                 away: false,
                 link: None,
                 free_ram_bytes: None,
@@ -2574,7 +2583,16 @@ impl PoolHub {
                 // they update, so a release never strands a forming copy.
                 share_only_head: n.hello.caps.as_ref().and_then(|c| c.share_only_head),
                 preferred_head: PREFERRED_HEADS.contains(&n.hello.node_id),
-                cached_models: n.hello.cached_models.clone(),
+                // What it staged and finished counts as on its disk.
+                cached_models: {
+                    let mut c = n.hello.cached_models.clone();
+                    if let Some((m, done, total)) = inner.staged.get(&n.hello.node_id) {
+                        if *total > 0 && done >= total && !c.contains(m) {
+                            c.push(m.clone());
+                        }
+                    }
+                    c
+                },
                 away: n.away_since.is_some(),
                 link: inner
                     .links
@@ -2785,6 +2803,36 @@ impl PoolHub {
             }
         }
         inner.warm = warm;
+        // The small model is always ready (operator, 2026-12-02): while a
+        // copy serves a larger model, every machine of the plan that would
+        // serve the next smaller one holds its share of it, so a step-down
+        // loads from disk. 0.1.37+ nodes stage only their share.
+        let mut shares: HashMap<String, (hyverk_pool::protocol::WorkerLayers, u64)> = HashMap::new();
+        if let Some(top) = inner.clusters.iter().filter(|g| g.serving).map(|g| g.model.rank).max() {
+            let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
+            sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
+            let floor = self.cfg.policy.floor().max(2);
+            let fallback = self
+                .catalog
+                .ranked()
+                .iter()
+                .filter(|m| m.rank < top)
+                .find_map(|m| placement::fit_model(m, &sorted, self.cfg.policy.max_members, floor).map(|p| (m.clone(), p)));
+            if let Some((model, plan)) = fallback {
+                for (i, m) in plan.members.iter().enumerate() {
+                    // A reserve staging another model (the copy's, for a
+                    // takeover) keeps it: one staging per node.
+                    if inner.staged.get(&m.node_id).is_some_and(|(sm, _, _)| sm != &model.id) {
+                        continue;
+                    }
+                    let l = if i == 0 { head_layers(&plan, model.head_bytes) } else { worker_layers(&plan, model.head_bytes, &m.node_id).expect("a member") };
+                    shares.insert(m.node_id.clone(), (l, m.share_bytes));
+                    if !want.iter().any(|(n, _)| n == &m.node_id) {
+                        want.push((m.node_id.clone(), model.id.clone()));
+                    }
+                }
+            }
+        }
         let forming: std::collections::HashSet<&str> = inner
             .clusters
             .iter()
@@ -2805,8 +2853,11 @@ impl PoolHub {
             // (POOL72): a node that reports its cap stages only within it,
             // and a node it does not fit is no reserve. Older nodes: free
             // space at join, with a margin.
+            // A node that stages only its share needs room for that share.
+            let share = shares.get(&node).map(|(_, b)| *b).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
+            let need = share.unwrap_or_else(|| model.weights_bytes());
             let fits = match n.disk.as_ref().and_then(|d| d.limit_bytes.map(|l| l.saturating_sub(d.models_bytes))) {
-                Some(room) => room >= model.weights_bytes(),
+                Some(room) => room >= need,
                 None => n.hello.caps.as_ref().and_then(|c| c.disk_free_bytes).unwrap_or(0) >= model.weights_bytes() + STAGE_DISK_MARGIN,
             };
             if !fits {
@@ -2817,7 +2868,8 @@ impl PoolHub {
         for (node, model) in send {
             if let Some(n) = inner.nodes.get(&node) {
                 info!(node = %short(&node), model = %model.id, "Staging a failover model ahead (POOL59)");
-                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers: None });
+                let layers = shares.get(&node).map(|(l, _)| l.clone()).filter(|_| n.hello.caps.as_ref().and_then(|c| c.share_only_head).is_some());
+                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers });
                 inner.staged.insert(node, (model.id.clone(), 0, 0));
             }
         }
@@ -4259,6 +4311,39 @@ mod tests {
         hub.tick();
         let plan_head = hub.inner.lock().unwrap().clusters.first().map(|g| g.plan.head().to_string());
         assert_eq!(plan_head, Some(a.id()), "the node that holds the file heads");
+    }
+
+    /// Operator, 2026-12-02: the small model is always ready. While a copy
+    /// serves the larger model, every member of the plan that would serve
+    /// the smaller one is asked to stage its share (with its place in the
+    /// split, for 0.1.37+ nodes). Negative control: a copy that already
+    /// serves the smallest model stages nothing.
+    #[test]
+    fn the_small_model_is_staged_while_the_large_one_serves() {
+        for (fixed, staged) in [("mid", true), ("small", false)] {
+            let hub = hub_with(PoolConfig { policy: Policy::new(DEFAULT_MAX_MEMBERS, Some(fixed.into())).with_min_members(2), ..Default::default() });
+            let mut nodes = vec![join(&hub, "a", 23), join(&hub, "b", 23)];
+            bring_up_all(&hub, &mut nodes);
+            assert_eq!(hub.status().model_id.as_deref(), Some(fixed));
+            for n in hub.inner.lock().unwrap().nodes.values_mut() {
+                n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(500 * GIB), limit_bytes: Some(500 * GIB) });
+            }
+            let _poke = join(&hub, "poke", 1);
+            let asked: Vec<(String, bool)> = nodes
+                .iter_mut()
+                .flat_map(|n| {
+                    n.drain().into_iter().filter_map(|m| match m {
+                        ToNode::Prefetch { generation, model, layers } if generation == STAGE_GENERATION => Some((model.id, layers.is_some())),
+                        _ => None,
+                    })
+                })
+                .collect();
+            if staged {
+                assert!(asked.len() == 2 && asked.iter().all(|(m, l)| m == "small" && *l), "{asked:?}");
+            } else {
+                assert!(asked.iter().all(|(m, _)| m != "small"), "negative control: {asked:?}");
+            }
+        }
     }
 
     /// POOL72 make-before-break: with the fixed model fitting again, a
@@ -6307,7 +6392,8 @@ mod tests {
         let _poke2 = join(&hub, "poke2", 1);
         let warm = hub.inner.lock().unwrap().warm.clone();
         assert!(warm.contains(&head.id()) && warm.contains(&worker.id()), "{warm:?}");
-        assert!(hub.stats().nodes.iter().any(|n| n.why.as_deref().is_some_and(|w| w.contains("failover model mid ready"))));
+        let whys: Vec<_> = hub.stats().nodes.iter().map(|n| (n.name.clone(), n.why.clone(), n.cluster)).collect();
+        assert!(hub.stats().nodes.iter().any(|n| n.why.as_deref().is_some_and(|w| w.contains("failover model mid ready"))), "{whys:?}");
 
         let hub = hub_with(pair_cfg());
         let _ = serving_pair(&hub);

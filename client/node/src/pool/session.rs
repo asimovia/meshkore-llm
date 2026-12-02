@@ -302,16 +302,32 @@ impl Session {
         let task = tokio::spawn(async move {
             // A head that holds only its share (POOL71 phase 2): its pieces
             // now, alongside the workers.
-            if let Some(l) = layers.filter(|_| generation != 0) {
-                if let Some(files) = me.share_only_files(&model).await {
-                    let report = |done, total| {
-                        let _ = events.send(Outbound::Engine(generation, EngineState::Downloading { done_bytes: done, total_bytes: total }));
-                    };
-                    match me.lay_out_head_share(&model, &files, &l, report).await {
-                        Ok(_) => info!(model = %model.id, "Head share fetched ahead of the head's role"),
-                        Err(e) => warn!(model = %model.id, error = %e, "Head share prefetch failed; the role will fetch again"),
+            if let Some(l) = layers {
+                let report = |done, total| {
+                    let _ = events.send(Outbound::Engine(generation, EngineState::Downloading { done_bytes: done, total_bytes: total }));
+                };
+                if l.first_device == 0 {
+                    if let Some(files) = me.share_only_files(&model).await {
+                        match me.lay_out_head_share(&model, &files, &l, report).await {
+                            Ok(_) => info!(model = %model.id, generation, "Head share fetched ahead"),
+                            Err(e) => warn!(model = %model.id, error = %e, "Head share prefetch failed; the role will fetch again"),
+                        }
+                        return;
                     }
-                    return;
+                } else if !me.direct && me.store.room_for(&model).0 > 0 {
+                    // A worker's share of a copy staged ahead (the small model
+                    // always ready, operator 2026-12-02): only its tensors.
+                    if let Some(files) = shard_indexes(&model).await {
+                        if let (Some(n_layer), Ok(http)) = (super::seed::layer_count(&files), reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()) {
+                            let mine = super::seed::layers_for(&l.split_bytes, n_layer, l.first_device as usize, l.devices as usize);
+                            let hashes = super::seed::tensors_of_layers(&files, &mine, n_layer);
+                            let remote = super::seed::Remote::new(http, me.store.shard_dir(&model), &files);
+                            let seeder = Arc::new(Seeder::remote(remote, std::path::PathBuf::new()));
+                            let got = seeder.prefetch(hashes, report).await;
+                            info!(model = %model.id, generation, gib = got as f64 / GIB as f64, "Worker share fetched ahead");
+                            return;
+                        }
+                    }
                 }
             }
             let store = me.store.clone();

@@ -286,7 +286,7 @@ pub fn decide(
     }
 }
 
-fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize, min_members: usize) -> Option<Plan> {
+pub fn fit_model(model: &ModelSpec, sorted: &[&Candidate], max_members: usize, min_members: usize) -> Option<Plan> {
     let footprint = model.footprint_bytes();
     let mut taken = 0usize;
     let mut total: u128 = 0;
