@@ -32,6 +32,10 @@ pub struct Settings {
     /// already system memory.
     #[serde(default = "default_ram_fraction")]
     pub ram_fraction: f32,
+    /// Most disk the models may take, in GB, set in the app. 0: the
+    /// pool.toml `max_disk_gb`, or no cap.
+    #[serde(default)]
+    pub max_disk_gb: u32,
 }
 
 fn on() -> bool {
@@ -167,9 +171,9 @@ mod tests {
     fn settings_round_trip_and_default_on_garbage() {
         let dir = tempfile::tempdir().unwrap();
         let s = StateDir::new(dir.path().to_path_buf()).unwrap();
-        let d = Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5 };
+        let d = Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5, max_disk_gb: 0 };
         assert_eq!(s.load_settings(d), d);
-        let changed = Settings { lending: false, memory_fraction: 0.3, pause_on_battery: false, pause_on_low_power: false, ram_fraction: 0.0 };
+        let changed = Settings { lending: false, memory_fraction: 0.3, pause_on_battery: false, pause_on_low_power: false, ram_fraction: 0.0, max_disk_gb: 0 };
         s.save_settings(&changed).unwrap();
         assert_eq!(s.load_settings(d), changed);
         std::fs::write(dir.path().join("pool_settings.json"), b"{not json").unwrap();
@@ -181,10 +185,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = StateDir::new(dir.path().to_path_buf()).unwrap();
         std::fs::write(dir.path().join("pool_settings.json"), br#"{"lending":true,"memory_fraction":0.5}"#).unwrap();
-        let d = Settings { lending: false, memory_fraction: 0.2, pause_on_battery: false, pause_on_low_power: false, ram_fraction: 0.0 };
+        let d = Settings { lending: false, memory_fraction: 0.2, pause_on_battery: false, pause_on_low_power: false, ram_fraction: 0.0, max_disk_gb: 0 };
         assert_eq!(
             s.load_settings(d),
-            Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5 },
+            Settings { lending: true, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5, max_disk_gb: 0 },
             "a file written before RAM lending lends half the free RAM"
         );
     }

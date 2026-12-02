@@ -117,6 +117,10 @@ pub struct NodePoolConfig {
     /// the public id goes here; a wallet's secret never belongs on a
     /// machine that lends.
     pub wallet: Option<String>,
+    /// Most disk the models may take, in GB (`max_disk_gb` in pool.toml).
+    /// Unset: no cap but the disk's own free space. The app's setting, when
+    /// the owner sets one, wins over this.
+    pub max_disk_gb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -146,6 +150,7 @@ impl Default for NodePoolConfig {
             state_dir: None,
             own_sources_only: true,
             wallet: None,
+            max_disk_gb: None,
         }
     }
 }

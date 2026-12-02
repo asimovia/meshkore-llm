@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -138,6 +139,8 @@ pub struct DiskReport {
     pub short: Option<hyverk_pool::protocol::DiskShort>,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    /// The owner's cap on the models (POOL69), when set.
+    pub limit_bytes: Option<u64>,
     /// Bytes under each model folder, partial downloads included.
     pub models: Vec<StoredModel>,
 }
@@ -255,14 +258,17 @@ impl ModelStore {
 
     /// Make room for `model` when the disk is short (POOL43): first link
     /// the parts another model shares with it, then, if removing the other
-    /// models frees enough, remove them before the download instead of
-    /// after it. Never removes anything when that would still not be
-    /// enough: a worker then keeps its model and takes its share over the
-    /// link, and a head reports the shortage. `true`: the model fits now.
-    pub fn make_room(&self, model: &ModelSpec) -> bool {
+    /// models frees enough and `may_remove` allows it, remove them before
+    /// the download. Never removes anything when that would still not be
+    /// enough. A worker passes `may_remove: false`: it keeps the model it
+    /// has (the reserve, POOL69) and takes its share over the link until
+    /// the copy serves; a head cannot serve without the file and passes
+    /// `true`. Space is the disk's free space within the owner's cap
+    /// (`max_disk_gb`). `true`: the model fits now.
+    pub fn make_room(&self, model: &ModelSpec, may_remove: bool) -> bool {
         let fits = self.room_for(model).1 || {
-            let free = disk_space(&self.dir).map_or(0, |(available, _)| available);
-            self.make_room_with(model, free)
+            let free = usable_free(&self.dir).unwrap_or(0);
+            self.make_room_with(model, free, may_remove)
         };
         if fits {
             set_short(None);
@@ -271,7 +277,7 @@ impl ModelStore {
     }
 
     /// [`Self::make_room`] against `free` bytes on the disk.
-    fn make_room_with(&self, model: &ModelSpec, free: u64) -> bool {
+    fn make_room_with(&self, model: &ModelSpec, free: u64, may_remove: bool) -> bool {
         for f in &model.files {
             if self.locate(model, f).is_none() {
                 self.link_shared(model, f);
@@ -283,7 +289,7 @@ impl ModelStore {
             return true;
         }
         let others: u64 = stored_models(&self.dir).iter().filter(|m| m.id != model.id).map(|m| m.bytes).sum();
-        if free + others < need {
+        if !may_remove || free + others < need {
             set_short(Some(hyverk_pool::protocol::DiskShort {
                 needs_free_bytes: need,
                 free_bytes: disk_space(&self.dir).map(|(f, _)| f),
@@ -295,12 +301,13 @@ impl ModelStore {
                 need_gib = need / GIB,
                 free_gib = free / GIB,
                 others_gib = others / GIB,
-                "Not enough disk for the model even without the old ones; keeping them"
+                may_remove,
+                "Not enough disk for the model without removing the ones on disk; keeping them"
             );
             return false;
         }
         info!(model = %model.id, freed_gib = others / GIB, "Disk short: removing the old models before the download");
-        self.prune(&model.id);
+        self.remove_all_but(&model.id);
         true
     }
 
@@ -538,12 +545,29 @@ impl ModelStore {
         self.dir.join(&model.id)
     }
 
-    /// Remove every model folder except `keep`'s. Call only once `keep` is
-    /// verified on disk. Returns the folders removed and their bytes.
+    /// Remove every model folder except `keep`'s and one reserve (POOL69):
+    /// the biggest complete model smaller than `keep` that still fits the
+    /// owner's cap next to it, so the pool can step down to it without a
+    /// download. Call only once `keep` is verified on disk, or with a
+    /// `keep` the node serves over the link. Returns the folders removed.
     pub fn prune(&self, keep: &str) -> Vec<StoredModel> {
+        let stored = stored_models(&self.dir);
+        let reserve = pick_reserve(&stored, keep, disk_limit_bytes()).map(|m| m.id.clone());
+        if let Some(r) = &reserve {
+            info!(keep, reserve = %r, "Keeping one smaller model as the reserve");
+        }
+        self.remove_where(|id| id != keep && Some(id) != reserve.as_deref())
+    }
+
+    /// Remove every model folder except `keep`'s, the reserve included.
+    fn remove_all_but(&self, keep: &str) -> Vec<StoredModel> {
+        self.remove_where(|id| id != keep)
+    }
+
+    fn remove_where(&self, gone: impl Fn(&str) -> bool) -> Vec<StoredModel> {
         let mut removed = Vec::new();
         for m in stored_models(&self.dir) {
-            if m.id == keep {
+            if !gone(&m.id) {
                 continue;
             }
             let path = self.dir.join(&m.id);
@@ -710,10 +734,73 @@ fn set_short(v: Option<hyverk_pool::protocol::DiskShort>) {
 }
 
 impl ModelStore {
+    /// What the models take and what is free, for the hub (POOL69).
+    pub fn disk_use(&self) -> hyverk_pool::protocol::DiskUse {
+        hyverk_pool::protocol::DiskUse {
+            models_bytes: stored_models(&self.dir).iter().map(|m| m.bytes).sum(),
+            free_bytes: disk_space(&self.dir).map(|(f, _)| f),
+            limit_bytes: disk_limit_bytes(),
+        }
+    }
+
     /// Free space on the disk that holds the models.
     pub fn disk_free_bytes(&self) -> Option<u64> {
         disk_space(&self.dir).map(|(free, _)| free)
     }
+}
+
+/// The owner's cap on the disk the models take (POOL69), in GB of 10^9
+/// bytes: the app's setting when set, else pool.toml's `max_disk_gb`.
+static APP_LIMIT_GB: AtomicU64 = AtomicU64::new(0);
+static FILE_LIMIT_GB: AtomicU64 = AtomicU64::new(0);
+const GB: u64 = 1_000_000_000;
+
+pub fn set_app_disk_limit_gb(gb: u32) {
+    APP_LIMIT_GB.store(u64::from(gb), Ordering::Relaxed);
+}
+
+pub fn set_file_disk_limit_gb(gb: Option<u64>) {
+    FILE_LIMIT_GB.store(gb.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The cap in bytes, `None` when the owner set none.
+pub fn disk_limit_bytes() -> Option<u64> {
+    limit_of(APP_LIMIT_GB.load(Ordering::Relaxed), FILE_LIMIT_GB.load(Ordering::Relaxed))
+}
+
+fn limit_of(app_gb: u64, file_gb: u64) -> Option<u64> {
+    let gb = if app_gb > 0 { app_gb } else { file_gb };
+    (gb > 0).then(|| gb.saturating_mul(GB))
+}
+
+/// Room for more model bytes under `root`: the disk's free space, and no
+/// more than what the cap leaves once the models already there count.
+fn usable_free(root: &Path) -> Option<u64> {
+    usable_free_with(root, disk_limit_bytes())
+}
+
+fn usable_free_with(root: &Path, limit: Option<u64>) -> Option<u64> {
+    let disk = disk_space(root).map(|(f, _)| f);
+    match limit {
+        None => disk,
+        Some(limit) => {
+            let used: u64 = stored_models(root).iter().map(|m| m.bytes).sum();
+            let left = limit.saturating_sub(used);
+            Some(disk.map_or(left, |d| d.min(left)))
+        }
+    }
+}
+
+/// The reserve kept next to `keep`: the biggest complete model smaller
+/// than it (any size when `keep` is not on disk) that fits the cap with it.
+fn pick_reserve<'a>(stored: &'a [StoredModel], keep: &str, limit: Option<u64>) -> Option<&'a StoredModel> {
+    let kept = stored.iter().find(|m| m.id == keep).map_or(0, |m| m.bytes);
+    stored
+        .iter()
+        .filter(|m| m.id != keep && !m.partial && m.bytes > 0)
+        .filter(|m| kept == 0 || m.bytes < kept)
+        .filter(|m| limit.is_none_or(|l| kept + m.bytes <= l))
+        .max_by_key(|m| m.bytes)
 }
 
 fn disk_space(dir: &Path) -> Option<(u64, u64)> {
@@ -729,7 +816,9 @@ fn disk_space(dir: &Path) -> Option<(u64, u64)> {
 
 fn check_space(path: &Path, need: u64) -> Result<(), ModelError> {
     let dir = path.parent().unwrap_or(path);
-    let Some((available, _)) = disk_space(dir) else { return Ok(()) };
+    // `path` is `<models>/<model>/<file>`: the cap counts all of `<models>`.
+    let root = dir.parent().unwrap_or(dir);
+    let Some(available) = usable_free(root) else { return Ok(()) };
     let need = need + SPACE_MARGIN + need / 50;
     if available < need {
         return Err(ModelError::NoSpace {
@@ -769,6 +858,7 @@ pub fn disk_report(dir: &Path) -> DiskReport {
         short: disk_short(),
         free_bytes: space.map(|s| s.0),
         total_bytes: space.map(|s| s.1),
+        limit_bytes: disk_limit_bytes(),
         models: stored_models(dir),
     }
 }
@@ -1050,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_only_the_model_in_use() {
+    fn prune_keeps_the_model_in_use_and_one_smaller_reserve() {
         let dir = tempfile::tempdir().unwrap();
         for (id, n) in [("old-27b", 3000usize), ("new-35b", 5000), ("half", 10)] {
             std::fs::create_dir_all(dir.path().join(id)).unwrap();
@@ -1066,10 +1156,14 @@ mod tests {
         assert!(report.free_bytes.is_some());
 
         let removed: Vec<String> = store.prune("new-35b").into_iter().map(|m| m.id).collect();
-        assert_eq!(removed, vec!["half".to_string(), "old-27b".to_string()]);
+        assert_eq!(removed, vec!["half".to_string()], "the partial goes; the smaller complete one is the reserve");
         assert!(dir.path().join("new-35b/m.gguf").is_file());
+        assert!(dir.path().join("old-27b/m.gguf").is_file(), "reserve kept (POOL69)");
         assert!(dir.path().join("loose.gguf").is_file(), "loose files are not ours to remove");
-        assert_eq!(disk_report(dir.path()).models.len(), 1);
+        assert_eq!(disk_report(dir.path()).models.len(), 2);
+        // Negative control: a bigger model is never the reserve.
+        let removed: Vec<String> = store.prune("old-27b").into_iter().map(|m| m.id).collect();
+        assert_eq!(removed, vec!["new-35b".to_string()]);
     }
 
     /// A model in `parts` files named like a llama.cpp split, served at
@@ -1201,11 +1295,13 @@ mod tests {
         new.files[0].bytes = 1000;
         let need = 1000 + SPACE_MARGIN + 1000 / 50;
 
-        assert!(!store.make_room_with(&new, need - 4097), "the old model would not free enough");
+        assert!(!store.make_room_with(&new, need - 4097, true), "the old model would not free enough");
         assert!(dir.path().join("old/m.gguf").is_file(), "so it stays");
-        assert!(store.make_room_with(&new, need - 4000));
+        assert!(!store.make_room_with(&new, need - 4000, false), "a worker never removes before the copy serves");
+        assert!(dir.path().join("old/m.gguf").is_file(), "the reserve stays (POOL69)");
+        assert!(store.make_room_with(&new, need - 4000, true));
         assert!(!dir.path().join("old").exists(), "it frees enough: it goes before the download");
-        assert!(store.make_room_with(&new, need), "room already: nothing to do");
+        assert!(store.make_room_with(&new, need, false), "room already: nothing to do");
     }
 
     /// The head's prefetch and its role fetch the same model at once: one
@@ -1253,6 +1349,33 @@ mod tests {
         assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\srv\s")), PathBuf::from(r"\\?\UNC\srv\s"));
     }
 
+    /// The reserve is the biggest smaller model that fits the cap next to
+    /// the one in use; nothing when none does (POOL69).
+    #[test]
+    fn the_reserve_respects_the_owner_cap() {
+        let m = |id: &str, bytes: u64, partial: bool| StoredModel { id: id.into(), bytes, partial };
+        let stored = vec![m("big", 84, false), m("mid", 30, false), m("small", 10, false), m("part", 20, true)];
+        assert_eq!(pick_reserve(&stored, "big", None).map(|m| m.id.as_str()), Some("mid"));
+        assert_eq!(pick_reserve(&stored, "big", Some(100)).map(|m| m.id.as_str()), Some("small"));
+        assert!(pick_reserve(&stored, "big", Some(90)).is_none(), "nothing fits next to it");
+        assert!(pick_reserve(&stored, "small", None).is_none(), "never a bigger one");
+        assert_eq!(pick_reserve(&stored, "absent", None).map(|m| m.id.as_str()), Some("big"));
+    }
+
+    #[test]
+    fn the_cap_bounds_the_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a/m.gguf"), vec![0u8; 4000]).unwrap();
+        let disk = usable_free_with(dir.path(), None);
+        let capped = usable_free_with(dir.path(), Some(GB)).unwrap();
+        assert_eq!(capped, (GB - 4000).min(disk.unwrap_or(u64::MAX)), "the models already there count");
+        assert_eq!(usable_free_with(dir.path(), Some(100)), Some(0), "over the cap: no room");
+        assert_eq!(limit_of(2, 1), Some(2 * GB), "the app wins over pool.toml");
+        assert_eq!(limit_of(0, 1), Some(GB));
+        assert_eq!(limit_of(0, 0), None);
+    }
+
     /// A model that does not fit even without the old ones is reported to
     /// the owner (and cleared once it fits).
     #[test]
@@ -1262,11 +1385,11 @@ mod tests {
         let mut huge = spec(b"x", vec![]);
         huge.id = "huge".into();
         huge.files[0].bytes = 1 << 60;
-        assert!(!store.make_room(&huge));
+        assert!(!store.make_room(&huge, true));
         let s = disk_short().expect("reported");
         assert!(s.needs_free_bytes >= 1 << 60 && !s.volume.is_empty() && !s.volume.contains(".hyverk"));
         let small = spec(b"x", vec![]);
-        assert!(store.make_room(&small));
+        assert!(store.make_room(&small, true));
         assert_eq!(disk_short(), None);
     }
 }

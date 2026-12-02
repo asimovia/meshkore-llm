@@ -64,6 +64,10 @@ const STATS_EVERY: Duration = Duration::from_secs(5);
 /// No limit on an engine's start (operator, 2026-11-26): only its process
 /// exiting ends the wait.
 const WORKER_START_TIMEOUT: Duration = hyverk_pool::NO_LIMIT;
+/// A worker that took its share over the link because its disk holds the
+/// reserve fetches the model to disk only once its copy has served this
+/// long (POOL69): the reserve never goes before the new copy serves.
+const CACHE_AFTER_SERVING: Duration = Duration::from_secs(600);
 /// Loading streams the workers' share of the weights to them: 30 GB over
 /// 1 GbE is about five minutes, a home uplink through the relay takes far
 /// longer.
@@ -165,8 +169,34 @@ impl Session {
     /// Tell the hub whether the disk holds the assigned model (POOL41).
     fn tell_disk(&self) {
         if let Some(tx) = self.rt.updates.to_hub.lock().unwrap().as_ref() {
-            let _ = tx.send(ToCoordinator::DiskShort { short: super::models::disk_short() });
+            let _ = tx.send(ToCoordinator::DiskShort { short: super::models::disk_short(), disk: Some(self.store.disk_use()) });
         }
+    }
+
+    /// POOL69: a worker serving over the link keeps the models on its disk
+    /// until its copy has served [`CACHE_AFTER_SERVING`]; then, if removing
+    /// them makes room, it fetches the model so the next start reads it from
+    /// disk. The role ending (the copy failed or changed) cancels it.
+    fn cache_after_serving(&self, model: hyverk_pool::catalog::ModelSpec, cancel: CancellationToken) {
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(CACHE_AFTER_SERVING) => {}
+            }
+            let (s, m) = (store.clone(), model.clone());
+            if !tokio::task::spawn_blocking(move || s.make_room(&m, true)).await.unwrap_or(false) {
+                return;
+            }
+            info!(model = %model.id, "The copy serves: fetching the model to disk for the next start");
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                r = store.ensure_all(&model, |_, _| {}) => match r {
+                    Ok(_) => { store.prune(&model.id); }
+                    Err(e) => warn!(model = %model.id, error = %e, "Fetching the model after serving failed"),
+                }
+            }
+        });
     }
 
     /// Fetch `model` ahead of the head's role, alongside the workers. One
@@ -193,7 +223,7 @@ impl Session {
         let task = tokio::spawn(async move {
             let store = me.store.clone();
             let m = model.clone();
-            let _ = tokio::task::spawn_blocking(move || store.make_room(&m)).await;
+            let _ = tokio::task::spawn_blocking(move || store.make_room(&m, true)).await;
             let r = me
                 .store
                 .ensure_all(&model, |done, total| {
@@ -667,7 +697,7 @@ impl Session {
                 // cannot hold the model (the PC on 2026-11-25: 13 GB free
                 // for an 84 GB model) takes its share over the link instead
                 // of failing the copy.
-                let room = self.direct || self.store.make_room(&a.model);
+                let room = self.direct || self.store.make_room(&a.model, false);
                 self.tell_disk();
                 let missing = self.store.room_for(&a.model).0;
                 if !self.direct && !room {
@@ -696,6 +726,7 @@ impl Session {
                         }) => r.map_err(|e| e.to_string())?,
                     };
                     self.store.prune(&a.model.id);
+                    self.tell_disk();
                     // Every part of a split model: the share can be in any.
                     let rpc_cache = llama_cache.join("rpc");
                     let seeder = tokio::task::spawn_blocking(move || Seeder::load(&files, rpc_cache))
@@ -738,6 +769,9 @@ impl Session {
                     let head_peer = moved.unwrap_or_else(|| head_peer.clone());
                     self.set_worker_gate(p2p, a.generation, head_peer.as_deref());
                 }
+                if !self.direct && !room {
+                    self.cache_after_serving(a.model.clone(), cancel.clone());
+                }
                 let addr = format!("{}:{}", url_host(&bind), self.rpc_port);
                 tokio::select! {
                     _ = cancel.cancelled() => { engine.stop().await; Ok(None) }
@@ -758,7 +792,7 @@ impl Session {
                 }
                 // Disk short: the old models go first when that is enough;
                 // if not, the owner is told.
-                self.store.make_room(&a.model);
+                self.store.make_room(&a.model, true);
                 self.tell_disk();
                 let model_path = tokio::select! {
                     _ = cancel.cancelled() => return Ok(None),
@@ -766,8 +800,10 @@ impl Session {
                         report(EngineState::Downloading { done_bytes: done, total_bytes: total })
                     }) => r.map_err(|e| e.to_string())?,
                 };
-                // The new model is verified: older ones go (POOL26).
+                // The new model is verified: older ones go but one smaller
+                // reserve (POOL26, POOL69).
                 self.store.prune(&a.model.id);
+                self.tell_disk();
                 report(EngineState::Starting);
 
                 let peer_devices: Vec<u8> = peers.iter().map(|p| p.devices.max(1)).collect();

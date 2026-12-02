@@ -242,6 +242,22 @@ mod tests {
 
 /// The menu's two balance lines from the node's `GET /balance` (the hub's
 /// public statement of this machine, pool-trust-and-balance A3):
+/// "Disk: 84 GB in models, 45 GB free" from the node's `/status`
+/// (POOL69), with the owner's cap when set.
+pub fn disk_line(s: &Value) -> Option<String> {
+    let d = &s["disk"];
+    let models: u64 = d["models"].as_array()?.iter().filter_map(|m| m["bytes"].as_u64()).sum();
+    let gb = |b: u64| if b < 10_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{} GB", b / 1_000_000_000) };
+    let mut line = format!("Disk: {} in models", gb(models));
+    if let Some(l) = d["limit_bytes"].as_u64() {
+        line.push_str(&format!(" of {}", gb(l)));
+    }
+    if let Some(f) = d["free_bytes"].as_u64() {
+        line.push_str(&format!(", {} free", gb(f)));
+    }
+    Some(line)
+}
+
 /// "Balance: 12,345 credits" and "Earned today: 678". `None` when the
 /// answer is not a statement (hub unreachable, machine not known yet).
 pub fn balance_lines(v: &Value) -> Option<(String, String)> {
@@ -265,6 +281,16 @@ fn thousands(n: i64) -> String {
 #[cfg(test)]
 mod balance_tests {
     use super::*;
+
+    #[test]
+    fn disk_line_reads_the_status() {
+        let s = serde_json::json!({"disk": {"free_bytes": 45_300_000_000u64, "limit_bytes": null,
+            "models": [{"bytes": 83_600_000_000u64}, {"bytes": 1_200_000_000u64}]}});
+        assert_eq!(disk_line(&s).as_deref(), Some("Disk: 84 GB in models, 45 GB free"));
+        let s = serde_json::json!({"disk": {"limit_bytes": 200_000_000_000u64, "models": [{"bytes": 2_500_000_000u64}]}});
+        assert_eq!(disk_line(&s).as_deref(), Some("Disk: 2.5 GB in models of 200 GB"));
+        assert_eq!(disk_line(&serde_json::json!({})), None, "no disk report: no line");
+    }
 
     #[test]
     fn balance_lines_read_the_statement() {

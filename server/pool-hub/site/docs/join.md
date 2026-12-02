@@ -143,8 +143,18 @@ name = "my-mac"                    # label on the dashboard, 1 to 48 characters
 memory_fraction = 0.5              # share of memory lent, 0.1 to 0.9
 pause_on_battery = true            # stop lending on battery
 pause_on_low_power = false         # also stop in Low Power Mode / battery saver
+max_disk_gb = 200                  # most disk the models may take; unset = no cap
 engine_dir = "~/.hyverk/engines"
 ```
+
+Disk: the node keeps the model it serves plus one smaller model as a
+reserve, so the pool can fall back to it without a download. With
+`max_disk_gb` (or "Disk for models" in the app's menu, which wins) it never
+stores more than that. A worker never deletes the reserve to make room for
+a new model before the new copy serves: until then it receives its share
+over the link, then fetches the model to disk. Your machine's page
+(`/node/<id>`, "Open my dashboard" in the app) shows what the models take
+and what is free.
 
 Pick `memory_fraction` with the owner: 0.9 for a machine dedicated to the
 pool, 0.5 for one in daily use, 0.25 to stay out of the way.

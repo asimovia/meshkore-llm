@@ -90,6 +90,7 @@ pub async fn balance(State(s): State<AppState>, Path(raw): Path<String>) -> Resp
                 "why": n.why,
                 "connected_secs": n.online_secs,
                 "version": n.version,
+                "disk": n.disk,
                 "earned": earned.credits.floor() as u64,
                 "tokens_served": earned.tokens_served,
             }),

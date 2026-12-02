@@ -310,6 +310,20 @@ fi
 VERSION="$(manifest_version "$TMP/manifest.json")"
 [ -n "$VERSION" ] || die "manifest has no version"
 
+# Never go back to an older release (POOL70): an old manifest is still
+# validly signed, so a mirror that served one could roll a machine back to
+# a version with a known bug. HYVERK_ALLOW_DOWNGRADE=1 lets the owner do it
+# on purpose.
+older_than() { # a b -> true when version a < version b (numeric x.y.z)
+  awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y, ".");
+    for (i = 1; i <= (n > m ? n : m); i++) { p = x[i] + 0; q = y[i] + 0;
+      if (p < q) exit 0; if (p > q) exit 1 } exit 1 }'
+}
+INSTALLED="$(cat "$ROOT/current" 2>/dev/null || true)"
+if [ -n "$INSTALLED" ] && older_than "$VERSION" "$INSTALLED" && [ "${HYVERK_ALLOW_DOWNGRADE:-}" != 1 ]; then
+  die "the manifest offers $VERSION, older than the installed $INSTALLED: refusing a downgrade (set HYVERK_ALLOW_DOWNGRADE=1 to do it on purpose)"
+fi
+
 pick() { # platform... -> first one the manifest has
   for k in "$@"; do
     [ -n "$(artifact_field "$TMP/manifest.json" "$k" url)" ] && { echo "$k"; return 0; }

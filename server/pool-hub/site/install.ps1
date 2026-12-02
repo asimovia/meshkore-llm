@@ -202,6 +202,16 @@ try {
   if (-not (Test-Ed25519 $ReleaseKey $sig $body)) { Fail "the release manifest's signature does not verify: refusing to install" }
   $Manifest = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
   $Version = $Manifest.version
+  # Never go back to an older release (POOL70): an old manifest is still
+  # validly signed. HYVERK_ALLOW_DOWNGRADE=1 does it on purpose.
+  $installedFile = Join-Path $Root "current"
+  if ((Test-Path $installedFile) -and $env:HYVERK_ALLOW_DOWNGRADE -ne "1") {
+    $installed = (Get-Content $installedFile -Raw).Trim()
+    $a = $null; $b = $null
+    if ([version]::TryParse($Version, [ref]$a) -and [version]::TryParse($installed, [ref]$b) -and $a -lt $b) {
+      Fail "the manifest offers $Version, older than the installed $installed: refusing a downgrade (set HYVERK_ALLOW_DOWNGRADE=1 to do it on purpose)"
+    }
+  }
   $order = switch ($Accel) { "cuda" { "cuda", "vulkan", "cpu" } "vulkan" { "vulkan", "cpu" } default { "cpu" } }
   $Platform = $null
   foreach ($a in $order) { if ($Manifest.artifacts."windows-x86_64-$a") { $Platform = "windows-x86_64-$a"; break } }

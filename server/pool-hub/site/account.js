@@ -72,6 +72,12 @@
     if (m.connected) row("Connected for", dur(m.connected_secs));
     row("Earned", `${n(m.earned)} credits`);
     row("Tokens served", n(m.tokens_served));
+    if (m.disk) {
+      const gb = (b) => `${(b / 1e9).toFixed(b < 1e10 ? 1 : 0)} GB`;
+      const d = m.disk;
+      row("Models on disk", gb(d.models_bytes) + (d.limit_bytes ? ` of ${gb(d.limit_bytes)} allowed` : ""));
+      if (d.free_bytes != null) row("Disk free", gb(d.free_bytes));
+    }
     if (m.version) row("App", m.version);
     box.append(head, dl);
     return box;

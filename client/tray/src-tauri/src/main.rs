@@ -34,6 +34,9 @@ use tauri_plugin_shell::ShellExt;
 pub const API: &str = "http://127.0.0.1:17080";
 const DEFAULT_HUB: &str = "https://llm.meshkore.com";
 const SHARES: [u8; 4] = [25, 50, 75, 90];
+/// Caps the owner can put on the disk the models take, in GB; 0 is none
+/// (POOL69).
+const DISK_CAPS: [u32; 5] = [0, 50, 100, 200, 400];
 const POLL: Duration = Duration::from_secs(3);
 /// Polls without an answer before a node is (re)started.
 const SILENT_POLLS: u32 = 3;
@@ -67,6 +70,9 @@ struct Items {
     pause_on_battery: CheckMenuItem<Wry>,
     pause_on_low_power: CheckMenuItem<Wry>,
     shares: Vec<(u8, CheckMenuItem<Wry>)>,
+    /// "Disk: … in models, … free" and the cap submenu (POOL69).
+    disk: MenuItem<Wry>,
+    disk_caps: Vec<(u32, CheckMenuItem<Wry>)>,
     /// "Balance: N credits" and "Earned today: N" (pool-trust-and-balance A3).
     balance: MenuItem<Wry>,
     earned_today: MenuItem<Wry>,
@@ -250,6 +256,14 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
         let _ = item.set_enabled(s.is_some());
         let _ = item.set_checked(view.share_pct == Some(*pct));
     }
+    if let Some(line) = s.and_then(status::disk_line) {
+        let _ = items.disk.set_text(line);
+    }
+    let cap = s.and_then(|v| v["max_disk_gb"].as_u64());
+    for (gb, item) in &items.disk_caps {
+        let _ = item.set_enabled(s.is_some());
+        let _ = item.set_checked(cap == Some(u64::from(*gb)));
+    }
 }
 
 /// Show `alert` once it has lasted `ALERT_POLLS` polls: the first menu line,
@@ -387,6 +401,8 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             other => {
                 if let Some(pct) = other.strip_prefix("share-").and_then(|p| p.parse::<u8>().ok()) {
                     post("/control/settings", json!({ "memory_fraction": pct as f32 / 100.0 })).await;
+                } else if let Some(gb) = other.strip_prefix("disk-").and_then(|g| g.parse::<u32>().ok()) {
+                    post("/control/settings", json!({ "max_disk_gb": gb })).await;
                 }
             }
         }
@@ -417,6 +433,16 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .collect::<Result<_, _>>()?;
     let share_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = shares.iter().map(|(_, i)| i as _).collect();
     let share_menu = Submenu::with_items(app, if STORE { "Memory it may use" } else { "Memory to lend" }, true, &share_refs)?;
+    let disk = MenuItem::with_id(app, "disk", "Disk: …", false, None::<&str>)?;
+    let disk_caps: Vec<(u32, CheckMenuItem<Wry>)> = DISK_CAPS
+        .iter()
+        .map(|g| {
+            let label = if *g == 0 { "No limit".to_string() } else { format!("Up to {g} GB") };
+            CheckMenuItem::with_id(app, format!("disk-{g}"), label, false, false, None::<&str>).map(|i| (*g, i))
+        })
+        .collect::<Result<_, _>>()?;
+    let disk_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = disk_caps.iter().map(|(_, i)| i as _).collect();
+    let disk_menu = Submenu::with_items(app, "Disk for models", true, &disk_refs)?;
     let login_on = app.autolaunch().is_enabled().unwrap_or(false);
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, login_on, None::<&str>)?;
     let dashboard = MenuItem::with_id(app, "dashboard", "Open pool dashboard", true, None::<&str>)?;
@@ -447,7 +473,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let (s1, s2, s3, s4, s5) = (sep()?, sep()?, sep()?, sep()?, sep()?);
     entries.extend([&s1 as &dyn tauri::menu::IsMenuItem<Wry>, &pool, &s4]);
     entries.extend([&balance as &dyn tauri::menu::IsMenuItem<Wry>, &earned_today, &my_dashboard, &s5]);
-    entries.extend([&share_menu as &dyn tauri::menu::IsMenuItem<Wry>, &pause_on_battery, &pause_on_low_power, &s2, &dashboard, &log]);
+    entries.extend([&disk as &dyn tauri::menu::IsMenuItem<Wry>, &share_menu, &disk_menu, &pause_on_battery, &pause_on_low_power, &s2, &dashboard, &log]);
     if !STORE {
         entries.push(&login);
     }
@@ -478,6 +504,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         pause_on_battery,
         pause_on_low_power,
         shares,
+        disk,
+        disk_caps,
         balance,
         earned_today,
         my_dashboard: Mutex::new(None),

@@ -40,8 +40,9 @@ anything you would not post publicly.
 - **Nothing on your machine listens on the internet.** The engines and the
   local API bind to loopback; all traffic goes out through links your node
   opens.
-- **Updates are signed.** The app and the node only install releases signed
-  with the release key (`/release-key.pub`).
+- **Updates are signed, and only newer ones install.** See
+  [Updates](#updates): two keys, both built into what you installed, and
+  no path takes an older version.
 - **The pool keeps no prompts or answers.** The hub logs request sizes and
   token counts, never content. The Try it page stores nothing. Balances and
   history pages hold counts only.
@@ -148,6 +149,38 @@ The hub names a model by catalog id. Each node checks it against its own
 built-in catalog and only runs files it knows, with size and sha256
 checked. A hub cannot make a node download or run an arbitrary file.
 
+## Updates
+
+The code is public; the signing keys are not. Anyone can read how a release
+is built and checked, but only a release signed with our private keys
+installs. Being open source changes nothing about that: the security rests
+on the secrecy of two private keys, never on the code being hidden.
+
+| Path | Signature checked | Key, built in | Older version |
+|---|---|---|---|
+| App self-update (Mac, Windows) | Tauri updater, minisign over each archive | the updater public key in the app | refused (only a newer version installs) |
+| Headless node self-update (`hyverk-node`, Linux, Mac, Windows) | Ed25519 over `manifest.json`, then size and sha256 of each package | `/release-key.pub` in the binary | refused |
+| `install.sh` (Linux, Mac) | Ed25519 over the manifest (OpenSSL 3 or Python), size and sha256 of the package | `/release-key.pub`, written into the script | refused unless you set `HYVERK_ALLOW_DOWNGRADE=1` |
+| `install.ps1` (Windows) | Ed25519 over the manifest, size and sha256 of the package | the same key | refused unless you set `HYVERK_ALLOW_DOWNGRADE=1` |
+| Download from `/get` | the operating system's check (below) | | |
+
+An unsigned or badly signed manifest is refused everywhere; so is a
+package whose size or sha256 differs from the signed manifest, and any
+download outside `data.meshkore.com`.
+
+Operating system signatures, on top of ours:
+
+- **macOS**: the app, the dmg and the node package are signed with our
+  Apple Developer ID and notarized by Apple; `install.sh` checks the Team ID.
+- **Windows**: the Microsoft Store build is signed by Microsoft. The
+  direct installer and the node package carry no Authenticode signature
+  yet, so Windows SmartScreen warns on first run. Our own Ed25519 and
+  minisign checks still apply to every update.
+
+The private keys live offline on the release machine, never in this
+repository and never in CI: CI builds the packages, and the signing,
+of the manifest and of the update archives, happens on that machine.
+
 ## Known gaps
 
 Open now, each with its roadmap task:
@@ -161,6 +194,13 @@ Open now, each with its roadmap task:
 - **Node hardening.** An audit that no node path writes prompts or answers
   to disk, never executes model output and bounds every input is under way
   (POOL68); a sandbox around llama-server comes after.
+- **Updates.**
+  - Windows packages have no Authenticode signature yet (a code-signing
+    certificate is pending). The Store build is not affected.
+  - Manifests carry no expiry. A mirror could keep serving an old, valid
+    one and hold updates back, though it can never roll a machine back.
+  - On a Mac with neither OpenSSL 3 nor Python, `install.sh` falls back
+    to Apple's signature and Team ID check (POOL70).
 - **Single hub.** The hub is one process. If it is down, the pool is down;
   nodes reconnect with backoff when it returns.
 

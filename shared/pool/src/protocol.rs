@@ -108,7 +108,25 @@ pub enum ToCoordinator {
     DiskShort {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         short: Option<DiskShort>,
+        /// What the models take on this node's disk and what is free
+        /// (POOL69), shown on its public page. Older nodes leave it out;
+        /// older hubs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<DiskUse>,
     },
+}
+
+/// The disk that holds a node's models, in bytes (POOL69).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUse {
+    /// Bytes under the models folder, partial downloads included.
+    pub models_bytes: u64,
+    /// Free space on that disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    /// The owner's cap on the models, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -694,8 +712,8 @@ mod tests {
     fn every_node_message_round_trips() {
         let short = DiskShort { needs_free_bytes: 1, free_bytes: None, volume: "C:".into(), over_link: true };
         let msgs = vec![
-            ToCoordinator::DiskShort { short: Some(short) },
-            ToCoordinator::DiskShort { short: None },
+            ToCoordinator::DiskShort { short: Some(short), disk: None },
+            ToCoordinator::DiskShort { short: None, disk: Some(DiskUse { models_bytes: 2, free_bytes: Some(3), limit_bytes: None }) },
             ToCoordinator::UpdateCheck(UpdateCheck { mode: "app".into(), latest: None, checked_at: 1, state: "x".into() }),
             ToCoordinator::UpdateLease { version: "0.1.30".into() },
             ToCoordinator::Lending { lending: true, budget_bytes: 1, paused: None, ram_budget_bytes: Some(0) },

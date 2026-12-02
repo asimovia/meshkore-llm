@@ -382,6 +382,8 @@ struct NodeEntry {
     update_check: Option<(hyverk_pool::protocol::UpdateCheck, Instant)>,
     /// Its disk cannot hold its model: what its owner must free (POOL41).
     disk_short: Option<hyverk_pool::protocol::DiskShort>,
+    /// What the models take on its disk and what is free (POOL69).
+    disk: Option<hyverk_pool::protocol::DiskUse>,
 }
 
 /// How a node's control session ended.
@@ -746,6 +748,9 @@ pub struct NodeInfo {
     /// Its disk cannot hold its model: free space its owner must make.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_short: Option<hyverk_pool::protocol::DiskShort>,
+    /// What the models take on its disk and what is free (POOL69).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<hyverk_pool::protocol::DiskUse>,
     /// Its last update check (POOL43). Absent from nodes before 0.1.24.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
@@ -992,6 +997,7 @@ impl PoolHub {
             away_since: None,
             update_check: None,
             disk_short: None,
+            disk: None,
             away_grace: Duration::ZERO,
         };
         if let Some(id) = entry.p2p_id.clone() {
@@ -1087,8 +1093,11 @@ impl PoolHub {
         }
         match msg {
             ToCoordinator::Hello(_) => warn!(node = %short(node_id), "Duplicate hello ignored"),
-            ToCoordinator::DiskShort { short: d } => {
+            ToCoordinator::DiskShort { short: d, disk } => {
                 if let Some(n) = inner.nodes.get_mut(node_id) {
+                    if disk.is_some() {
+                        n.disk = disk;
+                    }
                     if n.disk_short != d {
                         if let Some(d) = &d {
                             warn!(node = %short(node_id), volume = %d.volume, needs_gib = gib(d.needs_free_bytes), "Node's disk cannot hold its model");
@@ -2123,6 +2132,7 @@ impl PoolHub {
                     online_secs: now.duration_since(n.joined).as_secs(),
                     version: n.hello.version.clone(),
                     disk_short: n.disk_short.clone(),
+                    disk: n.disk.clone(),
                     update: n.update_check.as_ref().map(|(c, at)| UpdateInfo {
                         mode: c.mode.clone(),
                         latest: c.latest.clone(),
@@ -5727,9 +5737,9 @@ mod tests {
         let hub = hub_with(pair_cfg());
         let (head, _worker, _gen) = serving_pair(&hub);
         let d = hyverk_pool::protocol::DiskShort { needs_free_bytes: 86 * GIB, free_bytes: Some(7 * GIB), volume: "C:".into(), over_link: false };
-        hub.on_message(&head.id(), ToCoordinator::DiskShort { short: Some(d.clone()) });
+        hub.on_message(&head.id(), ToCoordinator::DiskShort { short: Some(d.clone()), disk: None });
         assert_eq!(hub.stats().nodes.iter().find_map(|n| n.disk_short.clone()), Some(d));
-        hub.on_message(&head.id(), ToCoordinator::DiskShort { short: None });
+        hub.on_message(&head.id(), ToCoordinator::DiskShort { short: None, disk: None });
         assert!(hub.stats().nodes.iter().all(|n| n.disk_short.is_none()));
     }
 
@@ -5752,7 +5762,7 @@ mod tests {
             let c = nodes[1].id();
             let in_copy = |hub: &PoolHub| hub.stats().nodes.iter().any(|n| n.id == short(&c) && n.cluster.is_some());
             assert!(in_copy(&hub), "c lends to the first copy");
-            hub.on_message(&c, ToCoordinator::DiskShort { short: Some(ds()) });
+            hub.on_message(&c, ToCoordinator::DiskShort { short: Some(ds()), disk: None });
             serve_all(&hub, &mut nodes);
             assert_eq!(!in_copy(&hub), left_out, "b lends {b_budget}");
             assert_eq!(hub.status().state, PoolState::Serving);
