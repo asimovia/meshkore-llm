@@ -331,6 +331,13 @@ pub struct ShardIndex {
     /// Its size, as in the catalog.
     pub bytes: u64,
     pub tensors: Vec<ShardEntry>,
+    /// The GGUF header (metadata and tensor table), bytes `0..header_len`,
+    /// and its SHA-256: a head that holds only its share still reads the
+    /// whole header, covered by the same signature (POOL71 phase 2).
+    #[serde(default)]
+    pub header_len: u64,
+    #[serde(default)]
+    pub header_sha: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -371,7 +378,129 @@ pub fn build_shard_index(path: &Path, file: &str) -> io::Result<ShardIndex> {
         }
         tensors.push(ShardEntry { h: format!("{h:016x}"), o: start, n: len, s: hex::encode(sha.finalize()), t: name });
     }
-    Ok(ShardIndex { file: file.to_string(), bytes, tensors })
+    let header_len = tensors.iter().map(|t| t.o).min().unwrap_or(bytes);
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; header_len as usize];
+    f.read_exact(&mut head)?;
+    let header_sha = hex::encode(Sha256::digest(&head));
+    Ok(ShardIndex { file: file.to_string(), bytes, tensors, header_len, header_sha })
+}
+
+/// What a head keeps of the model (POOL71 phase 2): its own layers, every
+/// tensor outside the layers but the output (unless the output layer is
+/// its own), and every tensor below the RPC hash threshold, which it sends
+/// to its workers itself.
+pub fn head_holds(t: &ShardEntry, mine: &[u32], n_layer: u32) -> bool {
+    if t.n <= HASH_THRESHOLD {
+        return true;
+    }
+    match t.t.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<u32>().ok()) {
+        Some(il) => mine.contains(&il),
+        None => !t.t.starts_with("output") || mine.contains(&n_layer),
+    }
+}
+
+/// Lay out the model under `dir` for a head that holds only `held` of it:
+/// each file at its full size but sparse (holes take no disk), its header
+/// and the held tensors fetched by range and checked against the signed
+/// index. Returns the bytes now present and writes `remote.idx`: one line
+/// per tensor the head does not hold, `<name> <size> <fnv1a hex>`, read by
+/// the patched engine (LLAMA_RPC_HASH_INDEX).
+pub async fn lay_out_head(
+    http: &reqwest::Client,
+    dir: &Path,
+    files: &[(String, ShardIndex)],
+    held: impl Fn(&ShardEntry) -> bool,
+    progress: impl Fn(u64, u64),
+) -> io::Result<(PathBuf, u64)> {
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    tokio::fs::create_dir_all(dir).await?;
+    let mut jobs: Vec<(PathBuf, String, u64, u64, String)> = Vec::new();
+    let mut remote = String::new();
+    for (url, idx) in files {
+        let path = dir.join(&idx.file);
+        let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path)?;
+        if f.metadata()?.len() != idx.bytes {
+            f.set_len(idx.bytes)?;
+        }
+        if idx.header_len == 0 || idx.header_sha.len() != 64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the shard index of {} has no signed header", idx.file)));
+        }
+        jobs.push((path.clone(), url.clone(), 0, idx.header_len, idx.header_sha.clone()));
+        for t in &idx.tensors {
+            if held(t) {
+                jobs.push((path.clone(), url.clone(), t.o, t.n, t.s.clone()));
+            } else {
+                remote.push_str(&format!("{} {} {}\n", t.t, t.n, t.h));
+            }
+        }
+    }
+    // What is already in place (checked when it was written).
+    let have_path = dir.join("have.txt");
+    let have: std::collections::HashSet<String> =
+        std::fs::read_to_string(&have_path).unwrap_or_default().lines().map(str::to_string).collect();
+    let key = |p: &Path, o: u64| format!("{} {o}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let total: u64 = jobs.iter().map(|j| j.3).sum();
+    let mut done: u64 = jobs.iter().filter(|j| have.contains(&key(&j.0, j.2))).map(|j| j.3).sum();
+    progress(done, total);
+    let todo: Vec<_> = jobs.into_iter().filter(|j| !have.contains(&key(&j.0, j.2))).collect();
+    let have_file = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&have_path)?);
+    let mut fetches = futures_util::stream::iter(todo.into_iter().map(|(path, url, off, len, sha)| {
+        let http = http.clone();
+        async move {
+            let mut last = None;
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2 << attempt)).await;
+                }
+                let r = http.get(&url).header(reqwest::header::RANGE, format!("bytes={}-{}", off, off + len - 1)).send().await;
+                let bytes = match r {
+                    Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r.bytes().await,
+                    Ok(r) => {
+                        last = Some(io::Error::other(format!("HTTP {}", r.status())));
+                        continue;
+                    }
+                    Err(e) => {
+                        last = Some(io::Error::other(e.to_string()));
+                        continue;
+                    }
+                };
+                let bytes = match bytes {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last = Some(io::Error::other(e.to_string()));
+                        continue;
+                    }
+                };
+                if bytes.len() as u64 != len || hex::encode(Sha256::digest(&bytes)) != sha {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "a fetched piece does not match its signed index"));
+                }
+                let p = path.clone();
+                tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    let mut f = std::fs::OpenOptions::new().write(true).open(&p)?;
+                    f.seek(SeekFrom::Start(off))?;
+                    f.write_all(&bytes)?;
+                    f.sync_data()
+                })
+                .await
+                .map_err(io::Error::other)??;
+                return Ok((path, off, len));
+            }
+            Err(last.unwrap_or_else(|| io::Error::other("fetch failed")))
+        }
+    }))
+    .buffer_unordered(4);
+    while let Some(r) = fetches.next().await {
+        let (path, off, len) = r?;
+        done += len;
+        let _ = writeln!(have_file.lock().unwrap(), "{}", key(&path, off));
+        progress(done, total);
+    }
+    let remote_path = dir.join("remote.idx");
+    std::fs::write(&remote_path, remote)?;
+    let entry = files.first().map(|(_, i)| dir.join(&i.file)).ok_or_else(|| io::Error::other("no files"))?;
+    Ok((entry, done))
 }
 
 /// The layers devices `first..first + devices` get from llama.cpp's split
@@ -948,6 +1077,8 @@ mod tests {
         let idx = ShardIndex {
             file: "f".into(),
             bytes: 1,
+            header_len: 0,
+            header_sha: String::new(),
             tensors: vec![
                 ShardEntry { h: "01".into(), o: 0, n: 1, s: String::new(), t: format!("blk.{}.ffn.weight", w1[0]) },
                 ShardEntry { h: "02".into(), o: 0, n: 1, s: String::new(), t: "blk.0.ffn.weight".into() },
@@ -958,6 +1089,66 @@ mod tests {
         assert_eq!(tensors_of_layers(&files, &w1, 48), vec![1]);
         assert_eq!(tensors_of_layers(&files, &w2, 48), vec![3], "the output goes with the last device");
         assert_eq!(layer_count(&files), Some(w1[0] + 1), "one more than the highest blk");
+    }
+
+
+    /// POOL71 phase 2: a head lays out the model sparse, with the header
+    /// and the tensors it holds checked against the signed index, lists
+    /// the others for the engine, and fetches nothing twice. Negative
+    /// control: a tampered range is refused.
+    #[tokio::test]
+    async fn a_head_lays_out_only_its_share() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tmpdir("head");
+        let model = dir.join("m.gguf");
+        let big = |v: f32| vec![v; 2_800_000];
+        write_gguf(&model, &[big(1.0), big(2.0)]);
+        let mut idx = build_shard_index(&model, "m.gguf").unwrap();
+        idx.tensors[0].t = "blk.0.ffn.weight".into();
+        idx.tensors[1].t = "blk.1.ffn.weight".into();
+        let bytes = Arc::new(std::fs::read(&model).unwrap());
+        async fn serve(State((b, tamper, hits)): State<(Arc<Vec<u8>>, bool, Arc<AtomicUsize>)>, h: HeaderMap) -> (StatusCode, Vec<u8>) {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let r = h.get("range").and_then(|v| v.to_str().ok()).unwrap_or("").trim_start_matches("bytes=").to_string();
+            let (a, z) = r.split_once('-').unwrap();
+            let (a, z): (usize, usize) = (a.parse().unwrap(), z.parse().unwrap());
+            let mut out = b[a..=z].to_vec();
+            if tamper {
+                let last = out.len() - 1;
+                out[last] ^= 1;
+            }
+            (StatusCode::PARTIAL_CONTENT, out)
+        }
+        for tamper in [false, true] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let app = axum::Router::new().route("/m.gguf", axum::routing::get(serve)).with_state((bytes.clone(), tamper, hits.clone()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/m.gguf", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let out = dir.join(format!("head-{tamper}"));
+            let files = vec![(url, idx.clone())];
+            let held = |t: &ShardEntry| head_holds(t, &[0], 2);
+            let r = lay_out_head(&reqwest::Client::new(), &out, &files, held, |_, _| {}).await;
+            if tamper {
+                assert!(r.is_err(), "tampered pieces are refused");
+                continue;
+            }
+            let (entry, _) = r.unwrap();
+            let laid = std::fs::read(&entry).unwrap();
+            assert_eq!(laid.len(), bytes.len(), "full logical size");
+            let h = idx.header_len as usize;
+            assert_eq!(&laid[..h], &bytes[..h], "the header");
+            let (t0, t1) = (&idx.tensors[0], &idx.tensors[1]);
+            assert_eq!(&laid[t0.o as usize..(t0.o + t0.n) as usize], &bytes[t0.o as usize..(t0.o + t0.n) as usize], "its own layer");
+            assert!(laid[t1.o as usize..(t1.o + t1.n) as usize].iter().all(|b| *b == 0), "the other layer is a hole");
+            let remote = std::fs::read_to_string(out.join("remote.idx")).unwrap();
+            assert_eq!(remote, format!("{} {} {}\n", t1.t, t1.n, t1.h));
+            let before = hits.load(Ordering::SeqCst);
+            lay_out_head(&reqwest::Client::new(), &out, &files, held, |_, _| {}).await.unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), before, "nothing fetched twice");
+        }
     }
 
 }

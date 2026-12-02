@@ -273,7 +273,13 @@ impl Session {
     /// at a time per model; a different model replaces it. Progress goes to
     /// the hub as this generation's download. A failure is only logged: the
     /// role, when it comes, fetches again and reports it.
-    fn prefetch(self: &Arc<Self>, generation: u64, model: hyverk_pool::catalog::ModelSpec, events: Events) {
+    fn prefetch(
+        self: &Arc<Self>,
+        generation: u64,
+        model: hyverk_pool::catalog::ModelSpec,
+        layers: Option<hyverk_pool::protocol::WorkerLayers>,
+        events: Events,
+    ) {
         let Some(own) = self.catalog.get(&model.id).filter(|m| m.same_files(&model)) else {
             warn!(model = %model.id, "Prefetch of a model this node does not know; ignored");
             return;
@@ -294,6 +300,20 @@ impl Session {
         let me = self.clone();
         let id = model.id.clone();
         let task = tokio::spawn(async move {
+            // A head that holds only its share (POOL71 phase 2): its pieces
+            // now, alongside the workers.
+            if let Some(l) = layers.filter(|_| generation != 0) {
+                if let Some(files) = me.share_only_files(&model).await {
+                    let report = |done, total| {
+                        let _ = events.send(Outbound::Engine(generation, EngineState::Downloading { done_bytes: done, total_bytes: total }));
+                    };
+                    match me.lay_out_head_share(&model, &files, &l, report).await {
+                        Ok(_) => info!(model = %model.id, "Head share fetched ahead of the head's role"),
+                        Err(e) => warn!(model = %model.id, error = %e, "Head share prefetch failed; the role will fetch again"),
+                    }
+                    return;
+                }
+            }
             let store = me.store.clone();
             let m = model.clone();
             // A failover model staged ahead (generation 0, POOL59) never
@@ -312,6 +332,42 @@ impl Session {
             }
         });
         *slot = Some((id, task));
+    }
+
+    /// The signed shard indexes when this node can serve `model` as a head
+    /// holding only its share: our patched engine, a file system with
+    /// sparse files (not Windows), the model not complete on disk already.
+    async fn share_only_files(&self, model: &hyverk_pool::catalog::ModelSpec) -> Option<Vec<(String, super::seed::ShardIndex)>> {
+        if self.direct || cfg!(windows) || !self.binaries.as_ref().is_some_and(|b| b.holds_share_only()) {
+            return None;
+        }
+        if self.store.room_for(model).0 == 0 {
+            return None;
+        }
+        shard_indexes(model).await
+    }
+
+    /// Lay out the head's share of `model` (POOL71 phase 2): its layers
+    /// under the split, the tensors outside the layers, every small tensor,
+    /// and the header, in sparse files. Returns the entry file and the
+    /// list of tensors it does not hold, for LLAMA_RPC_HASH_INDEX.
+    async fn lay_out_head_share(
+        &self,
+        model: &hyverk_pool::catalog::ModelSpec,
+        files: &[(String, super::seed::ShardIndex)],
+        l: &hyverk_pool::protocol::WorkerLayers,
+        progress: impl Fn(u64, u64),
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        let n_layer = super::seed::layer_count(files).ok_or("no layers in the shard index")?;
+        let mine = super::seed::layers_for(&l.split_bytes, n_layer, 0, 1);
+        let dir = self.store.head_dir(model);
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let (entry, got) = super::seed::lay_out_head(&http, &dir, files, |t| super::seed::head_holds(t, &mine, n_layer), progress)
+            .await
+            .map_err(|e| e.to_string())?;
+        info!(layers = mine.len(), gib = got as f64 / GIB as f64, secs = started.elapsed().as_secs(), "Head share on disk, the rest stays with the workers");
+        Ok((entry, dir.join("remote.idx")))
     }
 
     /// A worker's head came back at a new address: admit it from now on.
@@ -604,7 +660,7 @@ impl Session {
                             tokio::spawn(self.clone().on_link(offer));
                         }
                         ToNode::UpdateLease { granted, .. } => self.rt.updates.on_lease(granted),
-                        ToNode::Prefetch { generation, model } => self.prefetch(generation, model, ev_tx.clone()),
+                        ToNode::Prefetch { generation, model, layers } => self.prefetch(generation, model, layers, ev_tx.clone()),
                         ToNode::Reject { reason } => break Err(format!("rejected: {reason}")),
                         ToNode::Challenge { .. } | ToNode::Welcome { .. } | ToNode::Signed { .. } => {}
                     }
@@ -940,20 +996,42 @@ impl Session {
                 if head_share > budget {
                     return Err(format!("head share {head_share} B exceeds local budget {budget} B"));
                 }
-                // Disk short: the old models go first when that is enough;
-                // if not, the owner is told.
-                self.store.make_room(&a.model, true);
-                self.tell_disk();
-                let model_path = tokio::select! {
-                    _ = cancel.cancelled() => return Ok(None),
-                    r = self.store.ensure(&a.model, |done, total| {
-                        report(EngineState::Downloading { done_bytes: done, total_bytes: total })
-                    }) => r.map_err(|e| e.to_string())?,
+                // POOL71 phase 2: with our patched engine, the head holds
+                // only its share; the rest stays with the workers.
+                let head_layers = hyverk_pool::protocol::WorkerLayers { split_bytes: split_bytes.clone(), first_device: 0, devices: 1 };
+                let share_only = match self.share_only_files(&a.model).await {
+                    Some(files) => Some(tokio::select! {
+                        _ = cancel.cancelled() => return Ok(None),
+                        r = self.lay_out_head_share(&a.model, &files, &head_layers, |done, total| {
+                            report(EngineState::Downloading { done_bytes: done, total_bytes: total })
+                        }) => r?,
+                    }),
+                    None => None,
                 };
-                // The new model is verified: older ones go but one smaller
-                // reserve (POOL26, POOL69).
-                self.store.prune(&a.model.id);
-                self.tell_disk();
+                let (model_path, remote_idx) = match share_only {
+                    Some((entry, idx)) => {
+                        super::models::clear_short();
+                        self.tell_disk();
+                        (entry, Some(idx))
+                    }
+                    None => {
+                        // Disk short: the old models go first when that is
+                        // enough; if not, the owner is told.
+                        self.store.make_room(&a.model, true);
+                        self.tell_disk();
+                        let p = tokio::select! {
+                            _ = cancel.cancelled() => return Ok(None),
+                            r = self.store.ensure(&a.model, |done, total| {
+                                report(EngineState::Downloading { done_bytes: done, total_bytes: total })
+                            }) => r.map_err(|e| e.to_string())?,
+                        };
+                        // The new model is verified: older ones go but one
+                        // reserve (POOL26, POOL69).
+                        self.store.prune(&a.model.id);
+                        self.tell_disk();
+                        (p, None)
+                    }
+                };
                 report(EngineState::Starting);
 
                 let peer_devices: Vec<u8> = peers.iter().map(|p| p.devices.max(1)).collect();
@@ -1013,7 +1091,7 @@ impl Session {
                     "head",
                     &bins.server,
                     &engine::head_args(&spec),
-                    &engine_env(self.direct, &[]),
+                    &engine_env(self.direct, &remote_idx.as_ref().map(|p| ("LLAMA_RPC_HASH_INDEX", p.as_os_str())).into_iter().collect::<Vec<_>>()),
                     &logs.join("engine-head.log"),
                 )
                 .map_err(|e| e.to_string())?;

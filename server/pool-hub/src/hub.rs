@@ -2721,7 +2721,7 @@ impl PoolHub {
         for (node, model_id) in stage {
             if let (Some(n), Some(model)) = (inner.nodes.get(&node), self.catalog.get(&model_id)) {
                 info!(node = %short(&node), model = %model_id, "Keeping the serving copy; staging the next model first (POOL72)");
-                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone() });
+                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers: None });
                 inner.staged.insert(node, (model_id.clone(), 0, 0));
             }
         }
@@ -2780,7 +2780,7 @@ impl PoolHub {
         for (node, model) in send {
             if let Some(n) = inner.nodes.get(&node) {
                 info!(node = %short(&node), model = %model.id, "Staging a failover model ahead (POOL59)");
-                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone() });
+                let _ = n.tx.send(ToNode::Prefetch { generation: STAGE_GENERATION, model: model.clone(), layers: None });
                 inner.staged.insert(node, (model.id.clone(), 0, 0));
             }
         }
@@ -2801,7 +2801,7 @@ impl PoolHub {
         let head_peer = inner.nodes.get(plan.head()).and_then(|n| n.hello.peer.clone());
         // The head downloads alongside its workers, not after them.
         if let Some(n) = inner.nodes.get(plan.head()) {
-            let _ = n.tx.send(ToNode::Prefetch { generation: id, model: model.clone() });
+            let _ = n.tx.send(ToNode::Prefetch { generation: id, model: model.clone(), layers: Some(head_layers(&plan, model.head_bytes)) });
         }
         for m in plan.members.iter().skip(1) {
             if let Some(n) = inner.nodes.get(&m.node_id) {
@@ -3241,7 +3241,7 @@ fn resend_assignment(inner: &mut Inner, node_id: &str) {
         // again (it resumes from its .part).
         if !g.head_sent {
             if let Some(n) = nodes.get(node_id) {
-                let _ = n.tx.send(ToNode::Prefetch { generation: g.id, model: g.model.clone() });
+                let _ = n.tx.send(ToNode::Prefetch { generation: g.id, model: g.model.clone(), layers: Some(head_layers(&g.plan, g.model.head_bytes)) });
             }
         }
         return;
@@ -3337,6 +3337,11 @@ fn worker_layers(plan: &Plan, head_bytes: u64, node: &str) -> Option<hyverk_pool
         device += devices;
     }
     None
+}
+
+/// The head's place in its copy's split: device 0 (POOL71 phase 2).
+fn head_layers(plan: &Plan, head_bytes: u64) -> hyverk_pool::protocol::WorkerLayers {
+    hyverk_pool::protocol::WorkerLayers { split_bytes: split_per_device(plan, head_bytes), first_device: 0, devices: 1 }
 }
 
 fn split_per_device(plan: &Plan, head_bytes: u64) -> Vec<u64> {
@@ -6187,7 +6192,7 @@ mod tests {
 
     fn staged_model(msgs: &[ToNode]) -> Option<String> {
         msgs.iter().find_map(|m| match m {
-            ToNode::Prefetch { generation, model } if *generation == STAGE_GENERATION => Some(model.id.clone()),
+            ToNode::Prefetch { generation, model, .. } if *generation == STAGE_GENERATION => Some(model.id.clone()),
             _ => None,
         })
     }

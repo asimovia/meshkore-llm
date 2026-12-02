@@ -1,0 +1,133 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index e4a84cb..78f07ee 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -865,6 +865,45 @@ static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_ten
+     return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+ }
+ 
++// MeshKore (POOL71 phase 2): a head that does not hold its workers'
++// tensors. With LLAMA_RPC_HASH_INDEX set to a file of lines
++// "<tensor name> <size> <fnv1a hex>", the head takes a weight's hash from
++// it instead of hashing bytes it does not have (its model file is sparse:
++// those tensors are holes that read as zeros). The worker answers from its
++// own copy. If it lacks the tensor, loading stops: the head never sends a
++// hole as weights.
++static const std::unordered_map<std::string, std::pair<size_t, uint64_t>> & rpc_hash_index() {
++    static const std::unordered_map<std::string, std::pair<size_t, uint64_t>> index = [] {
++        std::unordered_map<std::string, std::pair<size_t, uint64_t>> m;
++        const char * path = getenv("LLAMA_RPC_HASH_INDEX");
++        if (path == nullptr || *path == 0) {
++            return m;
++        }
++        std::ifstream in(path);
++        std::string name, hex;
++        size_t size;
++        while (in >> name >> size >> hex) {
++            m[name] = { size, std::stoull(hex, nullptr, 16) };
++        }
++        GGML_LOG_INFO("%s: %zu tensors this head does not hold, from %s\n", __func__, m.size(), path);
++        return m;
++    }();
++    return index;
++}
++
++static uint64_t rpc_tensor_hash(const ggml_tensor * tensor, const void * data, size_t offset, size_t size, bool * remote_only) {
++    *remote_only = false;
++    if (offset == 0) {
++        const auto & index = rpc_hash_index();
++        auto it = index.find(tensor->name);
++        if (it != index.end() && it->second.first == size) {
++            *remote_only = true;
++            return it->second.second;
++        }
++    }
++    return fnv_hash((const uint8_t *)data, size);
++}
++
+ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+@@ -875,7 +914,8 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
+         request->tensor = rpc_tensor;
+         request->offset = offset;
+-        request->hash = fnv_hash((const uint8_t*)data, size);
++        bool remote_only = false;
++        request->hash = rpc_tensor_hash(tensor, data, offset, size, &remote_only);
+         rpc_msg_set_tensor_hash_rsp response;
+         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
+         LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+@@ -884,6 +924,9 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+             // the server has the same data, no need to send it
+             return;
+         }
++        if (remote_only) {
++            GGML_ABORT("RPC worker lacks tensor %s, which this head does not hold", tensor->name);
++        }
+         // the server has no cache entry for this tensor - ask it to save one
+         cache_flag = 1;
+     }
+@@ -1184,7 +1227,8 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
+         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
+         request->tensor = rpc_tensor;
+         request->offset = offset;
+-        request->hash = fnv_hash((const uint8_t*)data, size);
++        bool remote_only = false;
++        request->hash = rpc_tensor_hash(tensor, data, offset, size, &remote_only);
+         rpc_msg_set_tensor_hash_rsp response;
+         // TODO: make this async
+         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
+@@ -1194,6 +1238,9 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
+             // the server has the same data, no need to send it
+             return;
+         }
++        if (remote_only) {
++            GGML_ABORT("RPC worker lacks tensor %s, which this head does not hold", tensor->name);
++        }
+         // the server has no cache entry for this tensor - ask it to save one
+         cache_flag = 1;
+     }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 808fb44..b6211d3 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -11,6 +11,7 @@
+ #include <cinttypes>
+ #include <cstdint>
+ #include <cstring>
++#include <fstream>
+ #include <future>
+ #include <regex>
+ #include <unordered_set>
+@@ -1793,6 +1794,30 @@ bool llama_model_loader::load_all_data(
+ 
+         size_t n_size = ggml_nbytes(cur);
+ 
++        // MeshKore (POOL71 phase 2): a head that holds only its share lists
++        // the tensors it does not hold in LLAMA_RPC_HASH_INDEX. Such a tensor
++        // must land on an RPC worker; on this machine its bytes are a hole.
++        {
++            static const std::unordered_set<std::string> remote_only = [] {
++                std::unordered_set<std::string> names;
++                const char * path = getenv("LLAMA_RPC_HASH_INDEX");
++                if (path != nullptr && *path != 0) {
++                    std::ifstream in(path);
++                    std::string name, size, hash;
++                    while (in >> name >> size >> hash) {
++                        names.insert(name);
++                    }
++                }
++                return names;
++            }();
++            if (!remote_only.empty() && remote_only.count(ggml_get_name(cur)) > 0) {
++                const char * buf_name = cur->buffer ? ggml_backend_buffer_name(cur->buffer) : "";
++                if (strncmp(buf_name, "RPC", 3) != 0) {
++                    throw std::runtime_error(format("tensor %s is placed on %s, but this head does not hold it", ggml_get_name(cur), buf_name));
++                }
++            }
++        }
++
+         const bool from_mapping = use_mmap || lazy.has(cur);
+ 
+         if (from_mapping) {

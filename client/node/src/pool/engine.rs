@@ -37,6 +37,16 @@ pub const PINS_FILE: &str = "SHA256SUMS";
 const VERSION_FILE: &str = "VERSION";
 
 impl Binaries {
+    /// Our patched llama.cpp (POOL71 phase 2): a head that holds only its
+    /// share. The packaging scripts write `MESHKORE_PATCHES` beside the
+    /// engines naming each patch; stock builds have none.
+    pub fn holds_share_only(&self) -> bool {
+        self.server
+            .parent()
+            .and_then(|d| std::fs::read_to_string(d.join("MESHKORE_PATCHES")).ok())
+            .is_some_and(|p| p.lines().any(|l| l.trim() == "rpc-hash-index"))
+    }
+
     /// Look in `dir` when given, otherwise in the folders an installer puts
     /// the engines in (see [`bundled_dirs`]), then on PATH. The RPC server
     /// is called `ggml-rpc-server` in current llama.cpp and `rpc-server` in

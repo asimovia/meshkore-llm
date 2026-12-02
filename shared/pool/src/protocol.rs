@@ -68,7 +68,14 @@ pub enum ToNode {
     /// The head of a copy that is forming: fetch the model now, alongside
     /// the workers, instead of after them (POOL41). The head's role follows
     /// once the workers are ready. Older nodes ignore it.
-    Prefetch { generation: u64, model: ModelSpec },
+    Prefetch {
+        generation: u64,
+        model: ModelSpec,
+        /// The head's place in its copy's split (device 0), so a head that
+        /// holds only its share fetches its layers now (POOL71 phase 2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layers: Option<WorkerLayers>,
+    },
     /// Any of the orders above, signed by the hub (POOL73): `body` is a
     /// [`crate::order::SignedOrder`] as JSON, `sig` its Ed25519 signature
     /// with the hub's key, hex. A node with the hub key built in acts on

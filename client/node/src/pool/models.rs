@@ -564,6 +564,12 @@ impl ModelStore {
         Ok(())
     }
 
+    /// Where a head that holds only its share keeps the model's files,
+    /// sparse (POOL71 phase 2).
+    pub fn head_dir(&self, model: &ModelSpec) -> PathBuf {
+        self.model_dir(model).join("head")
+    }
+
     /// Where a worker keeps the tensors it fetched (POOL71).
     pub fn shard_dir(&self, model: &ModelSpec) -> PathBuf {
         self.model_dir(model).join("shard")
@@ -907,13 +913,14 @@ fn stored_models(dir: &Path) -> Vec<StoredModel> {
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| {
             let files: Vec<_> = std::fs::read_dir(e.path()).into_iter().flatten().filter_map(Result::ok).collect();
-            // A worker's fetched tensors (POOL71) count too.
-            let shard: u64 = std::fs::read_dir(e.path().join("shard"))
-                .into_iter()
-                .flatten()
+            // A worker's fetched tensors and a head's sparse files (POOL71)
+            // count too, by the space they really take.
+            let shard: u64 = ["shard", "head"]
+                .iter()
+                .flat_map(|d| std::fs::read_dir(e.path().join(d)).into_iter().flatten())
                 .filter_map(Result::ok)
                 .filter_map(|f| f.metadata().ok())
-                .map(|m| m.len())
+                .map(|m| on_disk(&m))
                 .sum();
             StoredModel {
                 id: e.file_name().to_string_lossy().to_string(),
@@ -924,6 +931,19 @@ fn stored_models(dir: &Path) -> Vec<StoredModel> {
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// Bytes a file really takes: a sparse file's holes take none.
+fn on_disk(m: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    {
+        m.len()
+    }
 }
 
 /// Storage state for `/status`.
