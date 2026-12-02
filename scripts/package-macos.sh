@@ -100,6 +100,14 @@ fi
 
 # Pins of the engines as shipped (signed): a packaged node runs them only
 # when they match, and never an engine found on PATH (POOL33).
+# Run the engine as shipped, signed: macOS checks the libraries it loads
+# only now (hardened runtime). It must start and see the GPU; 0.1.37's
+# first build passed --version unsigned and could not start signed.
+"$ENGINES/llama-server" --list-devices 2>&1 | grep -qE '^ *MTL0:' || {
+  echo "the signed llama-server does not start or sees no Metal device:" >&2
+  "$ENGINES/llama-server" --list-devices >&2 || true
+  exit 1
+}
 (cd "$ENGINES" && shasum -a 256 llama-server ggml-rpc-server MESHKORE_PATCHES > SHA256SUMS)
 
 echo "==> MeshKore LLM.app"

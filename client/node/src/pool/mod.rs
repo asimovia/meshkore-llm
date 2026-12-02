@@ -358,7 +358,15 @@ pub async fn run_pool_node(
     let binaries = engine::Binaries::locate(pool.engine_dir.as_deref());
     let mut host = host::detect();
     let device = match &binaries {
-        Ok(b) => host::pick_gpu(host::probe_devices(&b.server).await),
+        Ok(b) => {
+            let d = host::pick_gpu(host::probe_devices(&b.server).await);
+            if d.is_none() {
+                // 0.1.37's first build: the engine could not start, and the
+                // node only found out when a copy failed (2026-12-02).
+                tracing::error!(engine = %b.server.display(), "The engine lists no device: it does not start here or sees no GPU; this node will not head a copy");
+            }
+            d
+        }
         Err(e) => {
             tracing::warn!(error = %e, "Engine binaries missing; this node can spend but not lend");
             None

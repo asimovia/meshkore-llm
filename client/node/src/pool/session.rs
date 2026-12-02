@@ -485,7 +485,10 @@ impl Session {
             caps: Some(hyverk_pool::protocol::HostCaps {
                 // A head holding only its share needs our patched engine and
                 // sparse files (POOL71 phase 2).
-                share_only_head: Some(!self.direct && !cfg!(windows) && self.binaries.as_ref().is_some_and(|b| b.holds_share_only())),
+                // and an engine that starts here (it lists a device).
+                share_only_head: Some(
+                    !self.direct && !cfg!(windows) && self.device.is_some() && self.binaries.as_ref().is_some_and(|b| b.holds_share_only()),
+                ),
                 ..super::host::caps(self.store.disk_free_bytes(), Some(self.rt.free_ram_bytes))
             }),
             wallet: self.rt.wallet.read().unwrap().clone(),

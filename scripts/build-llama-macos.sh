@@ -21,10 +21,21 @@ if [ ! -x "$BIN/llama-server" ] || [ ! -x "$BIN/ggml-rpc-server" ]; then
   # @loader_path: the binaries find their dylibs beside them, in this
   # folder and in the app bundle alike (as llama.cpp's own release does).
   cmake -S "$SRC.part" -B "$SRC.part/build" -DGGML_METAL=ON -DGGML_RPC=ON -DGGML_NATIVE=OFF \
-    -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+    -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path >&2
   cmake --build "$SRC.part/build" -j --target llama-server ggml-rpc-server >&2
   rm -rf "$SRC" && mv "$SRC.part" "$SRC"
 fi
 [ -x "$BIN/llama-server" ] || { echo "no llama-server in $BIN" >&2; exit 1; }
+# Everything the engines load must ship beside them: a library from
+# Homebrew or /usr/local would not load in the signed app (another Team ID)
+# and does not exist on the machines that run it (0.1.37's llama-server
+# linked Homebrew OpenSSL and could not start, 2026-12-02).
+for f in "$BIN"/llama-server "$BIN"/ggml-rpc-server "$BIN"/*.dylib; do
+  if otool -L "$f" | tail -n +2 | grep -qE '/opt/homebrew|/usr/local'; then
+    echo "$(basename "$f") links a library outside the bundle:" >&2
+    otool -L "$f" | grep -E '/opt/homebrew|/usr/local' >&2
+    exit 1
+  fi
+done
 echo "$BIN"
