@@ -2456,7 +2456,19 @@ impl PoolHub {
             candidates
         } else {
             let without: Vec<Candidate> = candidates.iter().filter(|c| !short.contains(&c.node_id)).cloned().collect();
-            if self.cfg.policy.fixed_fits(&self.catalog, &without) {
+            // With a fallback configured, a machine whose disk cannot hold
+            // the model does not count toward it either, as long as the
+            // others can serve a smaller one: the fixed model then reads as
+            // not fitting and the pool steps down, instead of forming a copy
+            // that pushes 80 GB over that machine's link and fails, again
+            // and again (2026-12-02 10:06–10:30, launch day).
+            let step_down_without = self.cfg.fallback_after.is_some() && {
+                let policy = self.cfg.policy.clone().with_step_down(true);
+                !placement::decide_clusters_with(&self.catalog, &without, &[], true, &policy, placement::Demand::default())
+                    .start
+                    .is_empty()
+            };
+            if step_down_without || self.cfg.policy.fixed_fits(&self.catalog, &without) {
                 without
             } else {
                 candidates
@@ -5766,6 +5778,33 @@ mod tests {
             serve_all(&hub, &mut nodes);
             assert_eq!(!in_copy(&hub), left_out, "b lends {b_budget}");
             assert_eq!(hub.status().state, PoolState::Serving);
+        }
+    }
+
+    /// 2026-12-02: the fixed model fitted only with a machine whose disk
+    /// cannot hold it, so every copy formed, pushed the weights over its
+    /// link and failed, and the step-down never came. With a fallback, that
+    /// machine does not count: the others step down to what they hold.
+    /// Negative control: without a fallback it stays in (POOL56 as before).
+    #[test]
+    fn a_disk_short_machine_does_not_hold_the_fixed_model_up() {
+        let cfg = |fallback| PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
+            fallback_after: fallback,
+            ..Default::default()
+        };
+        let ds = || hyverk_pool::protocol::DiskShort { needs_free_bytes: 8 * GIB, free_bytes: Some(GIB), volume: "C:".into(), over_link: true };
+        for (fallback, model) in [(Some(Duration::ZERO), "small"), (None, "mid")] {
+            let hub = hub_with(cfg(fallback));
+            let mut nodes = vec![join(&hub, "a", 14), join(&hub, "b", 14), join(&hub, "pc", 14)];
+            let pc = nodes[2].id();
+            hub.on_message(&pc, ToCoordinator::DiskShort { short: Some(ds()), disk: None });
+            serve_all(&hub, &mut nodes);
+            let st = hub.status();
+            assert_eq!(st.state, PoolState::Serving, "{fallback:?}");
+            assert_eq!(st.model_id.as_deref(), Some(model), "{fallback:?}");
+            let pc_in = hub.stats().nodes.iter().any(|n| n.id == short(&pc) && n.cluster.is_some());
+            assert_eq!(pc_in, fallback.is_none(), "{fallback:?}");
         }
     }
 
