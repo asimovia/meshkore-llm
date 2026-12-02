@@ -474,6 +474,12 @@ struct Generation {
     states: HashMap<String, EngineState>,
     head_sent: bool,
     serving: bool,
+    /// It has served at least once. A head that restarts (an update, a
+    /// crash) sets `serving` false while it reloads from disk; the copy is
+    /// still the one serving for make-before-break (production,
+    /// 2026-12-02: an update reload let the hub switch to a model on no
+    /// disk).
+    served: bool,
     last_progress: Instant,
     stats: Option<HeadStats>,
     /// Work the head last reported (see [`head_activity`]) and since when
@@ -1371,6 +1377,7 @@ impl PoolHub {
                 g.states.insert(node_id.to_string(), state);
                 if head_ready && !g.serving {
                     g.serving = true;
+                    g.served = true;
                     info!(generation, model = %g.model.id, members = g.plan.members.len(), "Pool serving");
                 }
                 if restarted {
@@ -2545,6 +2552,7 @@ impl PoolHub {
             model,
             head_sent: true,
             serving: true,
+            served: true,
             last_progress: now,
             stats: None,
             activity: 0,
@@ -2809,7 +2817,7 @@ impl PoolHub {
         // reads the same files.
         let by_choice = idx.iter().filter(|i| !d.keep.contains(i)).any(|&i| {
             let g = &inner.clusters[i];
-            g.serving
+            (g.serving || g.served)
                 && g.plan.members.iter().all(|m| here(&m.node_id))
                 && d.start.iter().any(|p| p.model_id != g.model.id)
         });
@@ -3059,6 +3067,7 @@ impl PoolHub {
             states: HashMap::new(),
             head_sent: false,
             serving: false,
+            served: false,
             last_progress: now,
             stats: None,
             activity: 0,
@@ -4755,6 +4764,67 @@ mod tests {
         let _poke = join(&hub, "poke", 1);
         let first: Vec<String> = hub.inner.lock().unwrap().staged.values().map(|(m, _, _)| m.clone()).collect();
         assert!(!first.is_empty() && first.iter().all(|m| m == "big"), "{first:?}");
+    }
+
+    /// Production, 2026-12-02: the head of the serving copy restarted into
+    /// an update; while it reloaded, its copy was not "serving", and the hub
+    /// switched to the fixed model, which no member held. A copy that has
+    /// served and whose members are all here keeps make-before-break while
+    /// its head reloads. Negative control: the same copy before it ever
+    /// served may be replaced at once.
+    #[test]
+    fn a_head_reloading_for_an_update_keeps_its_copy() {
+        for served in [true, false] {
+            let cat = Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40), spec("big", 30, 60)]).unwrap();
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2),
+                fallback_after: Some(Duration::ZERO),
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let hub = Arc::new(PoolHub::new(cat, cfg));
+            let disk = |hub: &PoolHub| {
+                for n in hub.inner.lock().unwrap().nodes.values_mut() {
+                    n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(900 * GIB) });
+                    n.hello.cached_models = vec!["mid".into()];
+                }
+            };
+            let mut nodes = vec![join(&hub, "a", 24), join(&hub, "b", 24)];
+            disk(&hub);
+            hub.tick();
+            bring_up_all(&hub, &mut nodes);
+            // A third machine joins: "big" fits now, on no disk; the copy
+            // stays and big is staged (make-before-break).
+            nodes.push(join(&hub, "c", 16));
+            disk(&hub);
+            hub.tick();
+            bring_up_all(&hub, &mut nodes);
+            let before = hub.status();
+            assert_eq!((before.state, before.model_id.as_deref()), (PoolState::Serving, Some("mid")));
+            let (gen, head) = {
+                let mut inner = hub.inner.lock().unwrap();
+                let g = &mut inner.clusters[0];
+                if !served {
+                    g.served = false;
+                }
+                (g.id, g.plan.head().to_string())
+            };
+            // The head's app restarts into the update: same key, a new
+            // session replaces the old one (as in production).
+            let i = nodes.iter().position(|n| n.id() == head).unwrap();
+            let old = nodes.remove(i);
+            nodes.insert(i, rejoin(&hub, old.key, "head-again", None));
+            hub.inner.lock().unwrap().nodes.get_mut(&head).unwrap().hello.cached_models = vec!["mid".into()];
+            hub.tick();
+            let inner = hub.inner.lock().unwrap();
+            let kept = inner.clusters.iter().any(|g| g.id == gen);
+            let big = inner.clusters.iter().any(|g| g.model.id == "big");
+            if served {
+                assert!(kept && !big, "kept while its head reloads; big is on no disk");
+            } else {
+                assert!(!kept && big, "negative control: a copy that never served is replaced");
+            }
+        }
     }
 
     /// Nodes that answer every staging at once, as if their share were
