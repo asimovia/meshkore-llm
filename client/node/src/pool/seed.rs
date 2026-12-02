@@ -349,15 +349,16 @@ pub struct ShardEntry {
     pub t: String,
 }
 
-/// The shard index of a local GGUF: every tensor above the RPC hash
-/// threshold with its range, FNV-1a and SHA-256. Reads the file once.
+/// The shard index of a local GGUF: every tensor with its range, FNV-1a
+/// and SHA-256 (the head fetches even the small ones it sends itself,
+/// POOL71 phase 2). Reads the file once.
 pub fn build_shard_index(path: &Path, file: &str) -> io::Result<ShardIndex> {
     use sha2::{Digest, Sha256};
     let bytes = std::fs::metadata(path)?.len();
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; 8 << 20];
     let mut tensors = Vec::new();
-    for (name, start, len) in tensor_infos(path, HASH_THRESHOLD)? {
+    for (name, start, len) in tensor_infos(path, 0)? {
         f.seek(SeekFrom::Start(start))?;
         let (mut h, mut sha) = (FNV_OFFSET, Sha256::new());
         let mut left = len;
@@ -886,6 +887,7 @@ mod tests {
         write_gguf(&model, &[big(1.0), big(2.0)]);
         let idx = build_shard_index(&model, "m.gguf").unwrap();
         assert_eq!(idx.tensors.len(), 2);
+        assert!(idx.tensors.iter().all(|t| t.n > HASH_THRESHOLD));
         let bytes = Arc::new(std::fs::read(&model).unwrap());
         async fn serve(State((b, tamper)): State<(Arc<Vec<u8>>, bool)>, h: HeaderMap) -> (StatusCode, Vec<u8>) {
             let r = h.get("range").and_then(|v| v.to_str().ok()).unwrap_or("").trim_start_matches("bytes=").to_string();
