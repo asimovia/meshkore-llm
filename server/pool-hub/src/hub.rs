@@ -139,6 +139,21 @@ pub struct PoolConfig {
 }
 
 /// `trusted-nodes.txt`: `<label> <node id hex>` per line.
+static PREFERRED_HEADS: std::sync::LazyLock<std::collections::HashSet<String>> =
+    std::sync::LazyLock::new(|| parse_preferred_heads(include_str!("../trusted-nodes.txt")));
+
+/// Ids whose line in the trust list ends with `prefer-head`: the
+/// operator's preferred head (2026-12-02: the company Mac).
+pub fn parse_preferred_heads(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter(|l| l.split_whitespace().nth(2) == Some("prefer-head"))
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .map(|id| id.to_ascii_lowercase())
+        .collect()
+}
+
 pub fn parse_trusted(text: &str) -> std::collections::HashSet<String> {
     text.lines()
         .map(str::trim)
@@ -2471,6 +2486,9 @@ impl PoolHub {
                 away: false,
                 link: None,
                 free_ram_bytes: None,
+                // An adopted copy already runs: no head is being chosen.
+                share_only_head: None,
+                preferred_head: false,
             })
             .collect()
     }
@@ -2537,6 +2555,10 @@ impl PoolHub {
                 budget_bytes: fill(n, n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 }),
                 accel_bytes: fill(n, n.budget_bytes),
                 free_ram_bytes: n.hello.caps.as_ref().and_then(|c| c.free_ram_bytes),
+                // Operator, 2026-12-02: a node without our patched engine
+                // heads only a model complete on its disk.
+                share_only_head: Some(n.hello.caps.as_ref().and_then(|c| c.share_only_head).unwrap_or(false)),
+                preferred_head: PREFERRED_HEADS.contains(&n.hello.node_id),
                 cached_models: n.hello.cached_models.clone(),
                 away: n.away_since.is_some(),
                 link: inner
@@ -3564,7 +3586,9 @@ mod tests {
 
     fn hello(key: &NodeKey, nonce: &str, name: &str, budget_gib: u64) -> Hello {
         Hello {
-            caps: None,
+            // Test nodes run the patched engine: they may head any model
+            // (a stock node is tested apart).
+            caps: Some(hyverk_pool::protocol::HostCaps { share_only_head: Some(true), ..Default::default() }),
             wallet: None,
             protocol: PROTOCOL_VERSION,
             node_id: key.node_id(),
@@ -4170,6 +4194,30 @@ mod tests {
         hub.tick();
         assert!(released(&h.drain(), gen), "window over: the old engine stops");
         assert!(hub.has_clusters(), "and the head is placed again");
+    }
+
+    /// Operator, 2026-12-02: a node without the patched engine never heads
+    /// a model it does not hold whole; with the file on disk it may.
+    /// Negative control: two stock nodes without the file form nothing.
+    #[test]
+    fn a_stock_node_heads_only_a_model_on_its_disk() {
+        let hub = hub_with(pair_cfg());
+        let mut a = join(&hub, "a", 23);
+        let mut b = join(&hub, "b", 23);
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            for n in inner.nodes.values_mut() {
+                n.hello.caps = Some(hyverk_pool::protocol::HostCaps { share_only_head: Some(false), ..Default::default() });
+            }
+            inner.clusters.clear();
+        }
+        hub.tick();
+        let _ = (a.drain(), b.drain());
+        assert!(!hub.has_clusters(), "negative control: nobody may head");
+        hub.inner.lock().unwrap().nodes.get_mut(&a.id()).unwrap().hello.cached_models.push("mid".into());
+        hub.tick();
+        let plan_head = hub.inner.lock().unwrap().clusters.first().map(|g| g.plan.head().to_string());
+        assert_eq!(plan_head, Some(a.id()), "the node that holds the file heads");
     }
 
     /// POOL72 make-before-break: with the fixed model fitting again, a
@@ -6069,11 +6117,13 @@ mod tests {
             cpu: Some(format!("AMD Ryzen 7\u{7} {}", "x".repeat(200))),
             cpu_cores: Some(8),
             os_version: Some("Windows 11 (26100)".into()),
+            share_only_head: None,
             disk_free_bytes: Some(120 * GIB),
             free_ram_bytes: None,
         });
         hub.admit("nonce-1", h, None, tx).unwrap();
         let old = join(&hub, "old", 23);
+        hub.inner.lock().unwrap().nodes.get_mut(&old.id()).unwrap().hello.caps = None;
         let st = hub.stats();
         let pc = st.nodes.iter().find(|n| n.id == short(&key.node_id())).unwrap();
         let caps = pc.caps.as_ref().unwrap();

@@ -63,21 +63,8 @@ TARGET_DIR="$(cargo metadata --format-version 1 --no-deps --manifest-path "$ROOT
 mkdir -p "$SRC_TAURI/binaries"
 cp "$TARGET_DIR/release/hyverk-node" "$SRC_TAURI/binaries/hyverk-node-$TRIPLE"
 
-echo "==> llama.cpp $LLAMA_BUILD"
-TARBALL="$CACHE/llama-$LLAMA_BUILD-bin-macos-arm64.tar.gz"
-UNPACKED="$CACHE/llama-$LLAMA_BUILD"
-mkdir -p "$CACHE"
-if [ ! -f "$TARBALL" ]; then
-  curl -fL --retry 3 -o "$TARBALL.part" \
-    "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-bin-macos-arm64.tar.gz"
-  mv "$TARBALL.part" "$TARBALL"
-fi
-if [ ! -d "$UNPACKED" ]; then
-  mkdir -p "$UNPACKED.part"
-  tar -xzf "$TARBALL" -C "$UNPACKED.part"
-  mv "$UNPACKED.part" "$UNPACKED"
-fi
-BIN_DIR="$(dirname "$(find "$UNPACKED" -name llama-server -type f | head -1)")"
+echo "==> llama.cpp $LLAMA_BUILD with our patch (POOL71 phase 2)"
+BIN_DIR="$("$ROOT/scripts/build-llama-macos.sh")"
 
 # Copy the two engines and the dylibs they load, followed through @rpath,
 # as plain files under the names the loader asks for.
@@ -98,6 +85,8 @@ while [ ${#queue[@]} -gt 0 ]; do
 done
 cp "$BIN_DIR/LICENSE" "$ENGINES/LICENSE-llama.cpp" 2>/dev/null || true
 echo "$LLAMA_BUILD" > "$ENGINES/VERSION"
+# The node uses a head that holds only its share only with these engines.
+echo "rpc-hash-index" > "$ENGINES/MESHKORE_PATCHES"
 "$ENGINES/llama-server" --version 2>&1 | grep -q "build" || { echo "bundled llama-server does not start" >&2; exit 1; }
 
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
@@ -111,7 +100,7 @@ fi
 
 # Pins of the engines as shipped (signed): a packaged node runs them only
 # when they match, and never an engine found on PATH (POOL33).
-(cd "$ENGINES" && shasum -a 256 llama-server ggml-rpc-server > SHA256SUMS)
+(cd "$ENGINES" && shasum -a 256 llama-server ggml-rpc-server MESHKORE_PATCHES > SHA256SUMS)
 
 echo "==> MeshKore LLM.app"
 cd "$TRAY"

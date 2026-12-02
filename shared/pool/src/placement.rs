@@ -94,6 +94,14 @@ pub struct Candidate {
     /// System memory its owner's work left free when it started: the head,
     /// which carries more than its share, goes where most is free.
     pub free_ram_bytes: Option<u64>,
+    /// Whether it may head a copy of a model it does not hold whole
+    /// (POOL71 phase 2: our patched engine, which holds only its share).
+    /// `Some(false)`: only as head of a model already complete on its disk.
+    /// `None`: not known (tests, older hubs), no restriction.
+    pub share_only_head: Option<bool>,
+    /// The operator prefers it as head when it can be one (the company
+    /// Mac, 2026-12-02): after a member holding the model, before free RAM.
+    pub preferred_head: bool,
 }
 
 impl Candidate {
@@ -320,11 +328,17 @@ fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
     // plan order (stable sort).
     heads.sort_by_key(|&i| {
         let cached = chosen[i].cached_models.iter().any(|m| m == &model.id);
-        (!cached, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
+        (!cached, !chosen[i].preferred_head, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
     });
 
     let (head, shares, ram) = heads.iter().find_map(|&head| {
         if accel_of(head) < reserve {
+            return None;
+        }
+        // A head without our patched engine reads the whole file: it heads
+        // only a model already complete on its disk (operator, 2026-12-02).
+        let cached = chosen[head].cached_models.iter().any(|m| m == &model.id);
+        if chosen[head].share_only_head == Some(false) && !cached {
             return None;
         }
         let accel: Vec<u64> =
@@ -1315,6 +1329,29 @@ mod tests {
         assert!(decide_clusters(&catalog(), &two, &[], true, &fixed("mid").with_min_members(2)).start.is_empty());
         assert!(!pol.fixed_fits(&catalog(), &two));
         assert!(pol.fixed_fits(&catalog(), &back));
+    }
+
+    /// Operator, 2026-12-02: a node without the patched engine heads only
+    /// a model complete on its disk; one with it heads any. Negative
+    /// control: with neither, no plan.
+    #[test]
+    fn only_a_capable_or_holding_node_heads() {
+        let m = catalog().get("small").unwrap().clone();
+        let stock = |id: &str, cached: bool| Candidate {
+            share_only_head: Some(false),
+            cached_models: if cached { vec!["small".into()] } else { vec![] },
+            ..node(id, 30)
+        };
+        let patched = |id: &str| Candidate { share_only_head: Some(true), ..node(id, 12) };
+        let two = [stock("a", false), stock("b", false)];
+        assert!(fit_model(&m, &two.iter().collect::<Vec<_>>(), 8, 2).is_none(), "negative control: no one may head");
+        let with_file = [stock("a", true), stock("b", false)];
+        assert_eq!(fit_model(&m, &with_file.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "a");
+        let with_patch = [stock("a", false), patched("p")];
+        assert_eq!(fit_model(&m, &with_patch.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "p");
+        // The operator's preferred head wins over free memory.
+        let pref = [Candidate { free_ram_bytes: Some(1), preferred_head: true, ..patched("q") }, Candidate { free_ram_bytes: Some(99), ..patched("r") }];
+        assert_eq!(fit_model(&m, &pref.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "q");
     }
 
     /// POOL72: a step-down takes a model already on disk when one can

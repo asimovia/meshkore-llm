@@ -466,7 +466,12 @@ impl Session {
             paused: self.rt.paused().map(Into::into),
             ram_budget_bytes: Some(self.rt.ram_budget_bytes()),
             running: self.running_report(),
-            caps: Some(super::host::caps(self.store.disk_free_bytes(), Some(self.rt.free_ram_bytes))),
+            caps: Some(hyverk_pool::protocol::HostCaps {
+                // A head holding only its share needs our patched engine and
+                // sparse files (POOL71 phase 2).
+                share_only_head: Some(!self.direct && !cfg!(windows) && self.binaries.as_ref().is_some_and(|b| b.holds_share_only())),
+                ..super::host::caps(self.store.disk_free_bytes(), Some(self.rt.free_ram_bytes))
+            }),
             wallet: self.rt.wallet.read().unwrap().clone(),
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
@@ -1261,10 +1266,18 @@ fn engine_state_word(s: &EngineState) -> String {
 /// signature: the worker then falls back to the whole file.
 async fn shard_indexes(model: &hyverk_pool::catalog::ModelSpec) -> Option<Vec<(String, super::seed::ShardIndex)>> {
     const MIRROR: &str = "https://data.meshkore.com/models/";
+    // Debug builds only: a local mirror for the end-to-end canary. A
+    // release binary always reads ours.
+    let mirror = if cfg!(debug_assertions) {
+        std::env::var("HYVERK_TEST_MIRROR").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| MIRROR.to_string())
+    } else {
+        MIRROR.to_string()
+    };
+    let mirror = mirror.as_str();
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
     let mut out = Vec::with_capacity(model.files.len());
     for f in &model.files {
-        let url = f.urls.iter().find(|u| u.starts_with(MIRROR))?.clone();
+        let url = f.urls.iter().find(|u| u.starts_with(mirror))?.clone();
         let get = |u: String| {
             let http = http.clone();
             async move {

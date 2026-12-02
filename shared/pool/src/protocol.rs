@@ -285,6 +285,10 @@ pub struct HostCaps {
     /// `macOS 26.1`, `Windows 11 (26100)`, `Linux (Ubuntu 24.04)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_version: Option<String>,
+    /// It runs our patched engine and can head a copy holding only its
+    /// share (POOL71 phase 2). Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_only_head: Option<bool>,
     /// Free space on the disk that holds the models, when the node joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_free_bytes: Option<u64>,
@@ -645,7 +649,7 @@ mod tests {
         old["host"] = serde_json::to_value(crate::budget::HostMemory { total_ram_bytes: 1, accelerator: crate::budget::Accelerator::AppleUnified }).unwrap();
         let h: Hello = serde_json::from_value(old).unwrap();
         assert!(h.caps.is_none());
-        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5), free_ram_bytes: None }.sanitized();
+        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5), free_ram_bytes: None, share_only_head: None }.sanitized();
         assert_eq!(c.gpu, Some("[31m".into()), "control characters dropped");
         assert_eq!(c.cpu.as_deref(), Some("Apple M5 Pro"));
         assert_eq!(c.cpu_cores, None);

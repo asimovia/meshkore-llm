@@ -74,11 +74,14 @@ fetch() { # url dest
 BIN_DIR=""
 prebuilt=""
 case "$PLATFORM" in
-  macos-arm64) prebuilt="macos-arm64" ;;
+  # Ours, patched (POOL71 phase 2): built from source, not the release.
+  macos-arm64) BIN_DIR="$("$ROOT/scripts/build-llama-macos.sh")" ;;
   linux-x86_64-cpu) prebuilt="ubuntu-x64" ;;
   linux-x86_64-vulkan) prebuilt="ubuntu-vulkan-x64" ;;
 esac
-if [ -n "$prebuilt" ]; then
+if [ -n "$BIN_DIR" ]; then
+  :
+elif [ -n "$prebuilt" ]; then
   UNPACKED="$CACHE/llama-$LLAMA_BUILD-$prebuilt"
   if [ ! -d "$UNPACKED" ]; then
     base="https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-bin-$prebuilt"
@@ -127,6 +130,7 @@ find "$BIN_DIR" -maxdepth 1 \( -name '*.dylib' -o -name '*.so' -o -name '*.so.*'
 find "$ENGINES" -name '*-impl.*' ! -name 'libllama-server-impl.*' -delete
 cp "$BIN_DIR/LICENSE" "$ENGINES/LICENSE-llama.cpp" 2>/dev/null || cp "$(dirname "$BIN_DIR")/LICENSE" "$ENGINES/LICENSE-llama.cpp" 2>/dev/null || true
 echo "$LLAMA_BUILD" > "$ENGINES/VERSION"
+[ "$PLATFORM" = macos-arm64 ] && echo "rpc-hash-index" > "$ENGINES/MESHKORE_PATCHES"
 LD_LIBRARY_PATH="$ENGINES" "$ENGINES/llama-server" --version 2>&1 | grep -q build || { echo "packaged llama-server does not start" >&2; exit 1; }
 
 if [ "$OS" = macos ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then

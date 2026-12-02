@@ -31,6 +31,7 @@ pub fn caps(disk_free_bytes: Option<u64>, free_ram_bytes: Option<u64>) -> hyverk
         os_version: sysinfo::System::long_os_version(),
         disk_free_bytes,
         free_ram_bytes,
+        share_only_head: None,
     }
     .sanitized()
 }
