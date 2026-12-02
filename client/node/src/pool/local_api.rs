@@ -282,7 +282,7 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "host": rt.host,
         "lending": settings.lending,
         "memory_fraction": settings.memory_fraction,
-        "max_disk_gb": settings.max_disk_gb,
+        "disk_pct": settings.disk_pct,
         "budget_bytes": rt.budget_if_lending(),
         "ram_fraction": settings.ram_fraction,
         "ram_budget_bytes": rt.ram_budget_if_lending(),
@@ -412,8 +412,8 @@ struct SettingsChange {
     pause_on_battery: Option<bool>,
     pause_on_low_power: Option<bool>,
     ram_fraction: Option<f32>,
-    /// Most disk the models may take, in GB; 0 lifts the app's cap.
-    max_disk_gb: Option<u32>,
+    /// Share of the disk the models may take, in % (5 % steps); 0 lifts it.
+    disk_pct: Option<u8>,
 }
 
 async fn update_settings(State(rt): State<Arc<Runtime>>, Json(change): Json<SettingsChange>) -> Response {
@@ -423,7 +423,7 @@ async fn update_settings(State(rt): State<Arc<Runtime>>, Json(change): Json<Sett
         change.pause_on_battery,
         change.pause_on_low_power,
         change.ram_fraction,
-        change.max_disk_gb,
+        change.disk_pct,
     ) {
         Ok(s) => Json(serde_json::json!({
             "lending": s.lending,
@@ -433,7 +433,7 @@ async fn update_settings(State(rt): State<Arc<Runtime>>, Json(change): Json<Sett
             "ram_budget_bytes": rt.ram_budget_if_lending(),
             "pause_on_battery": s.pause_on_battery,
             "pause_on_low_power": s.pause_on_low_power,
-            "max_disk_gb": s.max_disk_gb,
+            "disk_pct": s.disk_pct,
             "paused": rt.paused(),
         }))
         .into_response(),

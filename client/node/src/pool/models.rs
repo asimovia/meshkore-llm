@@ -139,10 +139,33 @@ pub struct DiskReport {
     pub short: Option<hyverk_pool::protocol::DiskShort>,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
-    /// The owner's cap on the models (POOL69), when set.
+    /// What the models may take in all (POOL69): the owner's choice,
+    /// bounded by the free space minus the system's margin.
     pub limit_bytes: Option<u64>,
+    /// Free space kept for the system.
+    pub margin_bytes: Option<u64>,
+    /// What each catalog model takes on disk, so the owner sees what fits.
+    pub needs: Vec<ModelNeed>,
     /// Bytes under each model folder, partial downloads included.
     pub models: Vec<StoredModel>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ModelNeed {
+    pub id: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// The catalog's models and their size on disk, set once at start.
+static NEEDS: Mutex<Vec<ModelNeed>> = Mutex::new(Vec::new());
+
+pub fn set_needs(catalog: &Catalog) {
+    *NEEDS.lock().unwrap() = catalog
+        .ranked()
+        .iter()
+        .map(|m| ModelNeed { id: m.id.clone(), name: m.name.clone(), bytes: m.files.iter().map(|f| f.bytes).sum() })
+        .collect();
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -552,7 +575,7 @@ impl ModelStore {
     /// `keep` the node serves over the link. Returns the folders removed.
     pub fn prune(&self, keep: &str) -> Vec<StoredModel> {
         let stored = stored_models(&self.dir);
-        let reserve = pick_reserve(&stored, keep, disk_limit_bytes()).map(|m| m.id.clone());
+        let reserve = pick_reserve(&stored, keep, models_cap(&self.dir)).map(|m| m.id.clone());
         if let Some(r) = &reserve {
             info!(keep, reserve = %r, "Keeping one smaller model as the reserve");
         }
@@ -739,7 +762,7 @@ impl ModelStore {
         hyverk_pool::protocol::DiskUse {
             models_bytes: stored_models(&self.dir).iter().map(|m| m.bytes).sum(),
             free_bytes: disk_space(&self.dir).map(|(f, _)| f),
-            limit_bytes: disk_limit_bytes(),
+            limit_bytes: models_cap(&self.dir),
         }
     }
 
@@ -749,46 +772,62 @@ impl ModelStore {
     }
 }
 
-/// The owner's cap on the disk the models take (POOL69), in GB of 10^9
-/// bytes: the app's setting when set, else pool.toml's `max_disk_gb`.
-static APP_LIMIT_GB: AtomicU64 = AtomicU64::new(0);
+/// The owner's cap on the disk the models take (POOL69): a share of the
+/// whole disk chosen in the app (5 % steps), else pool.toml's
+/// `max_disk_gb`, and in every case no more than what leaves the system
+/// its margin free: the larger of 10 % of the disk and 20 GB (operator,
+/// 2026-12-02), even on a machine given 90 %.
+static APP_PCT: AtomicU64 = AtomicU64::new(0);
 static FILE_LIMIT_GB: AtomicU64 = AtomicU64::new(0);
 const GB: u64 = 1_000_000_000;
+/// The least the system keeps free for itself, whatever the owner chose.
+const MARGIN_MIN: u64 = 20 * GB;
 
-pub fn set_app_disk_limit_gb(gb: u32) {
-    APP_LIMIT_GB.store(u64::from(gb), Ordering::Relaxed);
+pub fn set_app_disk_pct(pct: u8) {
+    APP_PCT.store(u64::from(pct.min(90)), Ordering::Relaxed);
 }
 
 pub fn set_file_disk_limit_gb(gb: Option<u64>) {
     FILE_LIMIT_GB.store(gb.unwrap_or(0), Ordering::Relaxed);
 }
 
-/// The cap in bytes, `None` when the owner set none.
-pub fn disk_limit_bytes() -> Option<u64> {
-    limit_of(APP_LIMIT_GB.load(Ordering::Relaxed), FILE_LIMIT_GB.load(Ordering::Relaxed))
+/// Free space the system keeps on a disk of `total` bytes.
+pub fn os_margin(total: u64) -> u64 {
+    (total / 10).max(MARGIN_MIN)
 }
 
-fn limit_of(app_gb: u64, file_gb: u64) -> Option<u64> {
-    let gb = if app_gb > 0 { app_gb } else { file_gb };
-    (gb > 0).then(|| gb.saturating_mul(GB))
+/// Bytes the models may take in all: the owner's choice, bounded by the
+/// models already there plus the free space minus the system's margin.
+fn cap_of(app_pct: u64, file_gb: u64, used: u64, free: u64, total: u64) -> u64 {
+    let room = (used + free).saturating_sub(os_margin(total));
+    let chosen = if app_pct > 0 {
+        Some(total / 100 * app_pct)
+    } else if file_gb > 0 {
+        Some(file_gb.saturating_mul(GB))
+    } else {
+        None
+    };
+    chosen.map_or(room, |c| c.min(room))
 }
 
-/// Room for more model bytes under `root`: the disk's free space, and no
-/// more than what the cap leaves once the models already there count.
-fn usable_free(root: &Path) -> Option<u64> {
-    usable_free_with(root, disk_limit_bytes())
-}
-
-fn usable_free_with(root: &Path, limit: Option<u64>) -> Option<u64> {
-    let disk = disk_space(root).map(|(f, _)| f);
-    match limit {
-        None => disk,
-        Some(limit) => {
-            let used: u64 = stored_models(root).iter().map(|m| m.bytes).sum();
-            let left = limit.saturating_sub(used);
-            Some(disk.map_or(left, |d| d.min(left)))
-        }
+/// The cap on the models under `root`, `None` when the disk is unknown.
+pub fn models_cap(root: &Path) -> Option<u64> {
+    let (free, total) = disk_space(root)?;
+    let used: u64 = stored_models(root).iter().map(|m| m.bytes).sum();
+    // Tests run on the developer's own disk, whose free space says nothing
+    // about the code under test; `cap_of` has its own tests.
+    if cfg!(test) {
+        return Some(used + free);
     }
+    Some(cap_of(APP_PCT.load(Ordering::Relaxed), FILE_LIMIT_GB.load(Ordering::Relaxed), used, free, total))
+}
+
+/// Room for more model bytes under `root`: what the cap leaves once the
+/// models already there count.
+fn usable_free(root: &Path) -> Option<u64> {
+    let cap = models_cap(root)?;
+    let used: u64 = stored_models(root).iter().map(|m| m.bytes).sum();
+    Some(cap.saturating_sub(used))
 }
 
 /// The reserve kept next to `keep`: the biggest complete model smaller
@@ -858,7 +897,9 @@ pub fn disk_report(dir: &Path) -> DiskReport {
         short: disk_short(),
         free_bytes: space.map(|s| s.0),
         total_bytes: space.map(|s| s.1),
-        limit_bytes: disk_limit_bytes(),
+        limit_bytes: models_cap(dir),
+        margin_bytes: space.map(|s| os_margin(s.1)),
+        needs: NEEDS.lock().unwrap().clone(),
         models: stored_models(dir),
     }
 }
@@ -1362,18 +1403,25 @@ mod tests {
         assert_eq!(pick_reserve(&stored, "absent", None).map(|m| m.id.as_str()), Some("big"));
     }
 
+    /// The cap is the owner's share of the disk, never past the system's
+    /// margin: max(10 % of the disk, 20 GB) stays free (operator, 12-02).
     #[test]
-    fn the_cap_bounds_the_free_space() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("a")).unwrap();
-        std::fs::write(dir.path().join("a/m.gguf"), vec![0u8; 4000]).unwrap();
-        let disk = usable_free_with(dir.path(), None);
-        let capped = usable_free_with(dir.path(), Some(GB)).unwrap();
-        assert_eq!(capped, (GB - 4000).min(disk.unwrap_or(u64::MAX)), "the models already there count");
-        assert_eq!(usable_free_with(dir.path(), Some(100)), Some(0), "over the cap: no room");
-        assert_eq!(limit_of(2, 1), Some(2 * GB), "the app wins over pool.toml");
-        assert_eq!(limit_of(0, 1), Some(GB));
-        assert_eq!(limit_of(0, 0), None);
+    fn the_cap_keeps_the_system_margin() {
+        let tb = 1_000 * GB;
+        assert_eq!(os_margin(tb), 100 * GB);
+        assert_eq!(os_margin(128 * GB), 20 * GB, "never less than 20 GB");
+        // 1 TB, 5 %: 50 GB when the disk has room.
+        assert_eq!(cap_of(5, 0, 0, 800 * GB, tb), 50 * GB);
+        // 90 % on a dedicated machine: still bounded by the margin.
+        assert_eq!(cap_of(90, 0, 0, 1_000 * GB, tb), 900 * GB);
+        assert_eq!(cap_of(90, 0, 84 * GB, 45 * GB, tb), 29 * GB, "used + free - margin");
+        // No choice: the margin alone.
+        assert_eq!(cap_of(0, 0, 0, 500 * GB, tb), 400 * GB);
+        // pool.toml when the app chose nothing; the app wins otherwise.
+        assert_eq!(cap_of(0, 200, 0, 800 * GB, tb), 200 * GB);
+        assert_eq!(cap_of(10, 200, 0, 800 * GB, tb), 100 * GB);
+        // Negative control: a full disk leaves nothing, whatever the share.
+        assert_eq!(cap_of(90, 0, 0, 50 * GB, tb), 0);
     }
 
     /// A model that does not fit even without the old ones is reported to

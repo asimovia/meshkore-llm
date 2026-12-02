@@ -129,6 +129,9 @@ fn alert_of(s: &Value, lending: bool) -> Option<Alert> {
             format!("⚠ Not enough disk for the model: free {} more on {volume}", gb(needs.saturating_sub(free).max(1_000_000_000))),
         );
     }
+    if let Some(text) = cap_too_small(s) {
+        return problem(AlertKind::Disk, text);
+    }
     if lending && s["pool"].is_null() {
         return problem(AlertKind::Network, "⚠ Cannot reach the pool. Check the internet connection".into());
     }
@@ -242,6 +245,53 @@ mod tests {
 
 /// The menu's two balance lines from the node's `GET /balance` (the hub's
 /// public statement of this machine, pool-trust-and-balance A3):
+/// The owner's disk cap holds no model of the catalog and none is on disk
+/// already: the node downloads nothing (POOL69).
+fn cap_too_small(s: &Value) -> Option<String> {
+    let d = &s["disk"];
+    let cap = d["limit_bytes"].as_u64()?;
+    let smallest = d["needs"].as_array()?.iter().filter_map(|n| n["bytes"].as_u64()).min()?;
+    let has_one = d["models"].as_array().is_some_and(|ms| {
+        ms.iter().any(|m| !m["partial"].as_bool().unwrap_or(true) && d["needs"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == m["id"])))
+    });
+    (cap < smallest && !has_one).then(|| format!("⚠ Disk for models ({}) is below the smallest model ({}): raise it", gb(cap), gb(smallest)))
+}
+
+/// One line per catalog model: what it takes and whether the cap holds it.
+pub fn need_lines(s: &Value) -> Vec<String> {
+    let d = &s["disk"];
+    let cap = d["limit_bytes"].as_u64();
+    d["needs"]
+        .as_array()
+        .map(|ns| {
+            ns.iter()
+                .filter_map(|n| {
+                    let b = n["bytes"].as_u64()?;
+                    let fits = cap.is_none_or(|c| b <= c);
+                    Some(format!("{} {}: {}", if fits { "✓" } else { "✗" }, n["name"].as_str().unwrap_or("model"), gb(b)))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Labels of the disk steps: "5% · 46 GB" of the whole disk.
+pub fn disk_step_label(pct: u8, total: Option<u64>) -> String {
+    match (pct, total) {
+        (0, _) => "No share set (system margin only)".into(),
+        (p, Some(t)) => format!("{p}% · {}", gb(t / 100 * u64::from(p))),
+        (p, None) => format!("{p}%"),
+    }
+}
+
+/// "Free now: 45 GB · the system keeps 100 GB".
+pub fn disk_free_line(s: &Value) -> Option<String> {
+    let d = &s["disk"];
+    let free = d["free_bytes"].as_u64()?;
+    let margin = d["margin_bytes"].as_u64().map(|m| format!(" · the system keeps {}", gb(m))).unwrap_or_default();
+    Some(format!("Free now: {}{margin}", gb(free)))
+}
+
 /// "Disk: 84 GB in models, 45 GB free" from the node's `/status`
 /// (POOL69), with the owner's cap when set.
 pub fn disk_line(s: &Value) -> Option<String> {
@@ -281,6 +331,22 @@ fn thousands(n: i64) -> String {
 #[cfg(test)]
 mod balance_tests {
     use super::*;
+
+    #[test]
+    fn a_cap_below_every_model_is_a_red_alert() {
+        let needs = serde_json::json!([{"id": "big", "name": "Qwen 125B", "bytes": 84_000_000_000u64}, {"id": "mid", "name": "Qwen 35B", "bytes": 29_000_000_000u64}]);
+        let low = serde_json::json!({"lending": true, "pool": {"state": "idle"}, "disk": {"limit_bytes": 20_000_000_000u64, "needs": needs, "models": []}});
+        let a = summarize(Some(&low)).alert.expect("red");
+        assert_eq!((a.level, a.kind), (Level::Problem, AlertKind::Disk));
+        assert_eq!(a.text, "⚠ Disk for models (20 GB) is below the smallest model (29 GB): raise it");
+        // Negative controls: a model already on disk, or a cap that holds one.
+        let has = serde_json::json!({"lending": true, "pool": {"state": "serving"}, "disk": {"limit_bytes": 20_000_000_000u64, "needs": needs, "models": [{"id": "big", "partial": false}]}});
+        assert_eq!(summarize(Some(&has)).alert, None);
+        let ok = serde_json::json!({"lending": true, "pool": {"state": "idle"}, "disk": {"limit_bytes": 30_000_000_000u64, "needs": needs, "models": []}});
+        assert_eq!(summarize(Some(&ok)).alert, None);
+        assert_eq!(need_lines(&ok), vec!["✗ Qwen 125B: 84 GB".to_string(), "✓ Qwen 35B: 29 GB".to_string()]);
+        assert_eq!(disk_step_label(5, Some(1_000_000_000_000)), "5% · 50 GB");
+    }
 
     #[test]
     fn disk_line_reads_the_status() {

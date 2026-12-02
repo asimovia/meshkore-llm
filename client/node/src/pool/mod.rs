@@ -170,12 +170,12 @@ impl Runtime {
         pause_on_battery: Option<bool>,
         pause_on_low_power: Option<bool>,
         ram_fraction: Option<f32>,
-        max_disk_gb: Option<u32>,
+        disk_pct: Option<u8>,
     ) -> std::io::Result<Settings> {
         let mut next = *self.settings.borrow();
-        if let Some(g) = max_disk_gb {
-            next.max_disk_gb = g;
-            models::set_app_disk_limit_gb(g);
+        if let Some(p) = disk_pct {
+            next.disk_pct = p.min(90);
+            models::set_app_disk_pct(next.disk_pct);
         }
         if let Some(l) = lending {
             next.lending = l;
@@ -349,7 +349,7 @@ pub async fn run_pool_node(
         pause_on_battery: true,
         pause_on_low_power: false,
         ram_fraction: budget::DEFAULT_RAM_FRACTION,
-        max_disk_gb: 0,
+        disk_pct: 0,
     });
     if apply_flags(&mut settings, pool) {
         state_dir.save_settings(&settings)?;
@@ -426,7 +426,8 @@ pub async fn run_pool_node(
         _ => Catalog::builtin(),
     });
     models::set_file_disk_limit_gb(pool.max_disk_gb);
-    models::set_app_disk_limit_gb(rt.settings.borrow().max_disk_gb);
+    models::set_needs(&catalog);
+    models::set_app_disk_pct(rt.settings.borrow().disk_pct);
     let store = Arc::new(models::ModelStore::new(rt.state_dir.models(), pool.model_files.clone())?.own_sources_only(pool.own_sources_only));
 
     let api = tokio::spawn(local_api::serve(rt.clone(), pool.local_api_port, shutdown.clone()));
@@ -504,7 +505,7 @@ mod tests {
     /// flag the saved choice stands, also against a `pool.toml` `lend`.
     #[test]
     fn a_command_line_lend_beats_the_saved_choice() {
-        let saved_off = Settings { lending: false, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5, max_disk_gb: 0 };
+        let saved_off = Settings { lending: false, memory_fraction: 0.5, pause_on_battery: true, pause_on_low_power: false, ram_fraction: 0.5, disk_pct: 0 };
         let mut s = saved_off;
         let pool = hyverk_core::config::NodePoolConfig { lend: true, lend_flag: Some(true), ..Default::default() };
         assert!(apply_flags(&mut s, &pool), "changed, so it is saved");
@@ -532,7 +533,7 @@ mod tests {
             pause_on_battery,
             pause_on_low_power,
             ram_fraction: 0.5,
-            max_disk_gb: 0,
+            disk_pct: 0,
         };
         assert_eq!(paused(&s(true, true, false), &batt), Some("on_battery"));
         assert_eq!(paused(&s(true, true, false), &ac), None);

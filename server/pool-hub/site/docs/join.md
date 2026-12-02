@@ -148,13 +148,16 @@ engine_dir = "~/.hyverk/engines"
 ```
 
 Disk: the node keeps the model it serves plus one smaller model as a
-reserve, so the pool can fall back to it without a download. With
-`max_disk_gb` (or "Disk for models" in the app's menu, which wins) it never
-stores more than that. A worker never deletes the reserve to make room for
-a new model before the new copy serves: until then it receives its share
-over the link, then fetches the model to disk. Your machine's page
-(`/node/<id>`, "Open my dashboard" in the app) shows what the models take
-and what is free.
+reserve, so the pool can fall back to it without a download. In the app,
+"Disk for models" sets a share of the whole disk in 5 % steps (each shows
+its GB), next to the free space and what each model needs. `max_disk_gb`
+in pool.toml does the same for a headless node; the app's choice wins.
+Whatever you choose, the system keeps the larger of 10 % of the disk and
+20 GB free. A cap below the smallest model shows in red and nothing
+downloads. A worker never deletes the reserve to make room for a new
+model before the new copy serves: until then it receives its share over
+the link. Your machine's page (`/node/<id>`, "Open my dashboard" in the
+app) shows what the models take, the cap and the free space.
 
 Pick `memory_fraction` with the owner: 0.9 for a machine dedicated to the
 pool, 0.5 for one in daily use, 0.25 to stay out of the way.
