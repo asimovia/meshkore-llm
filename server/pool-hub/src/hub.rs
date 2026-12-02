@@ -2686,9 +2686,28 @@ impl PoolHub {
         //   over the link on every start (20-75 min over Wi-Fi), and that
         //   link is the one that drops and aborts the head (2026-11-30);
         // - a node that keeps breaking copies (see [`STRIKE_WINDOW`]).
+        // - a node whose disk cap cannot hold its share of the fixed model
+        //   and that does not hold it yet: it never reports `disk_short`
+        //   (it never tries the download), yet the copy cannot form on it.
+        //   Without this the fixed model "fits" in memory, the pool never
+        //   steps down, and a head that drops for 30 s leaves it idle
+        //   (2026-12-02 23:00, the PC with 0 GB of cap).
+        let fixed = self.cfg.policy.fixed_model.as_deref().and_then(|id| self.catalog.get(id));
+        let total: u128 = candidates.iter().map(|c| c.budget_bytes as u128).sum::<u128>().max(1);
+        let no_room_for_share = |n: &NodeEntry| {
+            let Some(m) = fixed else { return false };
+            let Some(c) = candidates.iter().find(|c| c.node_id == n.hello.node_id) else { return false };
+            if c.cached_models.iter().any(|x| *x == m.id) {
+                return false;
+            }
+            let share = (m.weights_bytes() as u128 * c.budget_bytes as u128 / total) as u64;
+            !disk_room(n, share)
+        };
         let short: Vec<String> = eligible
             .iter()
-            .filter(|n| n.disk_short.is_some() || struck_out(&inner.strikes, &n.hello.node_id, now))
+            .filter(|n| {
+                n.disk_short.is_some() || no_room_for_share(n) || struck_out(&inner.strikes, &n.hello.node_id, now)
+            })
             .map(|n| n.hello.node_id.clone())
             .collect();
         let candidates = if short.is_empty() || self.cfg.policy.fixed_model.is_none() {
@@ -4789,6 +4808,35 @@ mod tests {
         let _poke = join(&hub, "poke", 1);
         let first: Vec<String> = hub.inner.lock().unwrap().staged.values().map(|(m, _, _)| m.clone()).collect();
         assert!(!first.is_empty() && first.iter().all(|m| m == "big"), "{first:?}");
+    }
+
+    #[test]
+    fn a_member_without_disk_for_its_share_lets_the_pool_step_down() {
+        // 2026-12-02 23:00: the 125B fit in memory only with the PC, whose
+        // disk cap is 0. The hub held the fixed model as "fitting", never
+        // stepped down, and the pool sat idle. Negative control: with room
+        // on the PC, the fixed model is the one placed.
+        for room in [false, true] {
+            let cat = Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40), spec("big", 30, 60)]).unwrap();
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2),
+                fallback_after: Some(Duration::ZERO),
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let hub = Arc::new(PoolHub::new(cat, cfg));
+            let mut nodes = vec![join(&hub, "a", 24), join(&hub, "b", 24), join(&hub, "pc", 16)];
+            let pc = nodes[2].id();
+            for (id, n) in hub.inner.lock().unwrap().nodes.iter_mut() {
+                let limit = if *id == pc && !room { 0 } else { 900 * GIB };
+                n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(limit) });
+            }
+            hub.tick();
+            hub.tick();
+            bring_up_all(&hub, &mut nodes);
+            let want = if room { "big" } else { "mid" };
+            assert_eq!(hub.status().model_id.as_deref(), Some(want), "room={room}");
+        }
     }
 
     /// Production, 2026-12-02: make-before-break sent the PC a 6 GB share
