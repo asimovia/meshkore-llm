@@ -2710,6 +2710,11 @@ impl PoolHub {
             })
             .map(|n| n.hello.node_id.clone())
             .collect();
+        // The fixed model fits in memory only with machines that cannot
+        // take it (no disk for their share, or struck out): the pool steps
+        // down at once instead of after `fallback_after`. That grace is for
+        // machines that come back (a hub restart); a full disk does not.
+        let mut blocked_by_short = false;
         let candidates = if short.is_empty() || self.cfg.policy.fixed_model.is_none() {
             candidates
         } else {
@@ -2727,6 +2732,9 @@ impl PoolHub {
                     .is_empty()
             };
             if step_down_without || self.cfg.policy.fixed_fits(&self.catalog, &without) {
+                blocked_by_short = step_down_without
+                    && self.cfg.policy.fixed_fits(&self.catalog, &candidates)
+                    && !self.cfg.policy.fixed_fits(&self.catalog, &without);
                 without
             } else {
                 candidates
@@ -2765,8 +2773,8 @@ impl PoolHub {
             } else if since.is_none() {
                 *since = Some(now);
             }
-            let step_down =
-                matches!((self.cfg.fallback_after, *since), (Some(after), Some(t)) if now.duration_since(t) >= after);
+            let step_down = (blocked_by_short && since.is_some())
+                || matches!((self.cfg.fallback_after, *since), (Some(after), Some(t)) if now.duration_since(t) >= after);
             let policy = self.cfg.policy.clone().with_step_down(step_down);
             let d = placement::decide_clusters_with(&self.catalog, &cands, &plans, upgrade_allowed, &policy, demand);
             let d = placement::ClusterDecision { keep: d.keep.into_iter().map(|k| idx[k]).collect(), start: d.start };
@@ -2835,6 +2843,34 @@ impl PoolHub {
         cands: &[Candidate],
     ) -> placement::ClusterDecision {
         let here = |id: &str| cands.iter().any(|c| c.node_id == id);
+        // A copy that serves is kept while a member is away within its
+        // grace (INT-6), whatever placement now prefers: a head that drops
+        // for 30 s must not cost the pool its copy (production,
+        // 2026-12-02 23:00: released 4 s after the head left, with the
+        // 125B fixed). A start that needs its members waits; when the
+        // grace ends the node is dropped and the pool replans.
+        let away = |id: &str| cands.iter().any(|c| c.node_id == id && c.away);
+        let held: Vec<usize> = idx
+            .iter()
+            .copied()
+            .filter(|i| !d.keep.contains(i))
+            .filter(|&i| {
+                let g = &inner.clusters[i];
+                (g.serving || g.served)
+                    && g.plan.members.iter().all(|m| here(&m.node_id))
+                    && g.plan.members.iter().any(|m| away(&m.node_id))
+            })
+            .collect();
+        let d = if held.is_empty() {
+            d
+        } else {
+            let busy: std::collections::HashSet<&str> =
+                held.iter().flat_map(|&i| inner.clusters[i].plan.members.iter().map(|m| m.node_id.as_str())).collect();
+            let mut keep = d.keep;
+            keep.extend(held.iter().copied());
+            let start = d.start.into_iter().filter(|p| p.members.iter().all(|m| !busy.contains(m.node_id.as_str()))).collect();
+            placement::ClusterDecision { keep, start }
+        };
         // Only a switch to another model: a new layout of the same model
         // reads the same files.
         let by_choice = idx.iter().filter(|i| !d.keep.contains(i)).any(|&i| {
@@ -4810,17 +4846,124 @@ mod tests {
         assert!(!first.is_empty() && first.iter().all(|m| m == "big"), "{first:?}");
     }
 
+    /// The production setup of 2026-12-02 23:00: "big" fixed, the copy
+    /// serving "mid" while "big" is staged (make-before-break), the default
+    /// three-minute fallback and ten-minute grace.
+    fn mid_copy_with_big_fixed() -> (Arc<PoolHub>, Vec<FakeNode>, u64) {
+        let cat = Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40), spec("big", 30, 60)]).unwrap();
+        let cfg = PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2),
+            fallback_after: Some(Duration::from_secs(180)),
+            reconnect_grace: Duration::from_secs(600),
+            upgrade_after: Duration::ZERO,
+            ..Default::default()
+        };
+        let hub = Arc::new(PoolHub::new(cat, cfg));
+        hub.inner.lock().unwrap().fixed_unfit_since = [Some(Instant::now() - Duration::from_secs(400)); 2];
+        let disk = |hub: &PoolHub| {
+            for n in hub.inner.lock().unwrap().nodes.values_mut() {
+                n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(900 * GIB) });
+                n.hello.cached_models = vec!["mid".into()];
+            }
+        };
+        let mut nodes = vec![join(&hub, "a", 24), join(&hub, "b", 24)];
+        disk(&hub);
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        nodes.push(join(&hub, "c", 16));
+        disk(&hub);
+        hub.tick();
+        bring_up_all(&hub, &mut nodes);
+        let st = hub.status();
+        assert_eq!((st.state, st.model_id.as_deref()), (PoolState::Serving, Some("mid")));
+        let gen = st.generation.unwrap();
+        (hub, nodes, gen)
+    }
+
+    fn reconnect(hub: &Arc<PoolHub>, nodes: &mut Vec<FakeNode>, id: &str) {
+        let i = nodes.iter().position(|n| n.id() == id).unwrap();
+        let old = nodes.remove(i);
+        nodes.insert(i, rejoin(hub, old.key, "again", None));
+        hub.inner.lock().unwrap().nodes.get_mut(id).unwrap().hello.cached_models = vec!["mid".into()];
+        hub.tick();
+        bring_up_all(hub, nodes);
+    }
+
+    /// Production, 2026-12-02 23:00: the head dropped for 30 s and the hub
+    /// released the serving copy 4 s later (the fixed model did not fit
+    /// without it, and the copy was not the fixed model), leaving the pool
+    /// idle. A copy is kept while a member is away within its grace, and
+    /// serves again when it returns. Negative control: once the grace is
+    /// over the member is dropped and the copy goes.
+    #[test]
+    fn a_head_away_for_seconds_keeps_the_serving_copy() {
+        let (hub, mut nodes, gen) = mid_copy_with_big_fixed();
+        let head = hub.inner.lock().unwrap().clusters[0].plan.head().to_string();
+        let session = nodes.iter().find(|n| n.id() == head).unwrap().session;
+        hub.disconnect(&head, session);
+        for _ in 0..5 {
+            hub.tick();
+        }
+        assert!(hub.inner.lock().unwrap().clusters.iter().any(|g| g.id == gen), "kept while the head is away");
+        reconnect(&hub, &mut nodes, &head);
+        let st = hub.status();
+        assert_eq!((st.state, st.generation), (PoolState::Serving, Some(gen)), "the same copy serves again");
+        // Negative control: the grace runs out.
+        let session = nodes.iter().find(|n| n.id() == head).unwrap().session;
+        hub.disconnect(&head, session);
+        hub.inner.lock().unwrap().nodes.get_mut(&head).unwrap().away_since = Some(Instant::now() - Duration::from_secs(601));
+        hub.tick();
+        hub.tick();
+        assert!(!hub.inner.lock().unwrap().clusters.iter().any(|g| g.id == gen), "dropped after the grace");
+    }
+
+    /// Property: whatever sequence of short absences the members go
+    /// through (head or worker, one or several ticks, back to back), the
+    /// serving copy is never released, and it serves again each time
+    /// everyone is back.
+    #[test]
+    fn short_disconnects_never_release_the_serving_copy() {
+        for seed in 0..64u64 {
+            let (hub, mut nodes, gen) = mid_copy_with_big_fixed();
+            let members: Vec<String> =
+                hub.inner.lock().unwrap().clusters[0].plan.members.iter().map(|m| m.node_id.clone()).collect();
+            let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut next = |n: u64| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 33) % n
+            };
+            for step in 0..12 {
+                // The head half the time: it is the one that matters.
+                let who = if next(2) == 0 { members[0].clone() } else { members[next(members.len() as u64) as usize].clone() };
+                let session = nodes.iter().find(|n| n.id() == who).unwrap().session;
+                hub.disconnect(&who, session);
+                for _ in 0..=next(4) {
+                    hub.tick();
+                    assert!(
+                        hub.inner.lock().unwrap().clusters.iter().any(|g| g.id == gen),
+                        "seed {seed} step {step}: released while {} was away",
+                        short(&who)
+                    );
+                }
+                reconnect(&hub, &mut nodes, &who);
+                let st = hub.status();
+                assert_eq!((st.state, st.generation), (PoolState::Serving, Some(gen)), "seed {seed} step {step}");
+            }
+        }
+    }
+
     #[test]
     fn a_member_without_disk_for_its_share_lets_the_pool_step_down() {
         // 2026-12-02 23:00: the 125B fit in memory only with the PC, whose
         // disk cap is 0. The hub held the fixed model as "fitting", never
-        // stepped down, and the pool sat idle. Negative control: with room
-        // on the PC, the fixed model is the one placed.
-        for room in [false, true] {
+        // stepped down, and the pool sat idle. It steps down at once, not
+        // after the three-minute fallback: a full disk does not come back.
+        // Negative control: with room on the PC, the fixed model is placed.
+        for (room, fallback) in [(false, 0), (false, 180), (true, 0), (true, 180)] {
             let cat = Catalog::from_models(vec![spec("small", 10, 20), spec("mid", 20, 40), spec("big", 30, 60)]).unwrap();
             let cfg = PoolConfig {
                 policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("big".into())).with_min_members(2),
-                fallback_after: Some(Duration::ZERO),
+                fallback_after: Some(Duration::from_secs(fallback)),
                 upgrade_after: Duration::ZERO,
                 ..Default::default()
             };
@@ -4835,7 +4978,7 @@ mod tests {
             hub.tick();
             bring_up_all(&hub, &mut nodes);
             let want = if room { "big" } else { "mid" };
-            assert_eq!(hub.status().model_id.as_deref(), Some(want), "room={room}");
+            assert_eq!(hub.status().model_id.as_deref(), Some(want), "room={room} fallback={fallback}");
         }
     }
 
