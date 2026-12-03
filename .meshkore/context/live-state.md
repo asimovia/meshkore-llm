@@ -59,7 +59,7 @@ time.
 
 ## Next steps to the 125B
 
-1. The worker PC needs about 30 GB free on its system disk (its share is
+1. (12-03: the worker PC's system disk now has far more than 30 GB free; the download cache was cleared. Check the admin view shows its disk cap above 0.) The worker PC needs about 30 GB free on its system disk (its share is
    about 6 GiB, plus the disk margin the node keeps). Once space is freed,
    the node reports a disk cap above 0 in the admin view.
 2. Deploy `111486d` and pin `HYVERK_POOL_MODEL=qwen3.8-flash-next-iq3xxs`
