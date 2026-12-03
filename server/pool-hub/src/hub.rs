@@ -2700,6 +2700,16 @@ impl PoolHub {
             if c.cached_models.iter().any(|x| *x == m.id) {
                 return false;
             }
+            // Already serving its share of this model in a live copy: its
+            // share is loaded, and leaving it out would re-lay that copy
+            // (production, 2026-12-03 11:09: an adopted copy of three was
+            // released and re-formed on two, 90 s without service).
+            let in_copy = inner.clusters.iter().any(|g| {
+                g.model.id == m.id && (g.serving || g.served) && g.plan.members.iter().any(|x| x.node_id == n.hello.node_id)
+            });
+            if in_copy {
+                return false;
+            }
             let share = (m.weights_bytes() as u128 * c.budget_bytes as u128 / total) as u64;
             !disk_room(n, share)
         };
@@ -4948,6 +4958,52 @@ mod tests {
                 reconnect(&hub, &mut nodes, &who);
                 let st = hub.status();
                 assert_eq!((st.state, st.generation), (PoolState::Serving, Some(gen)), "seed {seed} step {step}");
+            }
+        }
+    }
+
+    /// Production, 2026-12-03 11:09: a copy of the fixed model, adopted
+    /// after a hub restart, had the PC (disk cap 0, model not on its disk)
+    /// as a member. The disk rule left the PC out and the copy was
+    /// re-formed on two machines. A member that serves its share keeps its
+    /// place. Negative control: a PC outside the copy is still left out.
+    #[test]
+    fn a_member_serving_its_share_is_not_left_out_for_disk() {
+        for inside in [true, false] {
+            let cfg = PoolConfig {
+                policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2).with_spread(true),
+                fallback_after: Some(Duration::from_secs(180)),
+                upgrade_after: Duration::ZERO,
+                ..Default::default()
+            };
+            let hub = hub_with(cfg);
+            let mut nodes = vec![join(&hub, "a", 24), join(&hub, "b", 24), join(&hub, "pc", 8)];
+            let pc = nodes[2].id();
+            let set_disk = |hub: &PoolHub| {
+                for (id, n) in hub.inner.lock().unwrap().nodes.iter_mut() {
+                    let limit = if *id == pc { 0 } else { 900 * GIB };
+                    n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(limit) });
+                    n.hello.cached_models = if *id == pc { vec![] } else { vec!["mid".into()] };
+                }
+            };
+            if !inside {
+                set_disk(&hub);
+            }
+            hub.tick();
+            bring_up_all(&hub, &mut nodes);
+            set_disk(&hub);
+            let st = hub.status();
+            assert_eq!(st.state, PoolState::Serving, "inside={inside}");
+            let gen = st.generation.unwrap();
+            let pc_in = |hub: &PoolHub| hub.inner.lock().unwrap().clusters.iter().any(|g| g.plan.members.iter().any(|m| m.node_id == pc));
+            assert_eq!(pc_in(&hub), inside, "starting layout, inside={inside}");
+            for _ in 0..3 {
+                hub.tick();
+                bring_up_all(&hub, &mut nodes);
+            }
+            assert_eq!(pc_in(&hub), inside, "inside={inside}");
+            if inside {
+                assert_eq!(hub.status().generation, Some(gen), "the copy is not re-laid");
             }
         }
     }
