@@ -1,0 +1,101 @@
+diff --git a/client/node/src/pool/head.rs b/client/node/src/pool/head.rs
+index 93a9c01..1d52b40 100644
+--- a/client/node/src/pool/head.rs
++++ b/client/node/src/pool/head.rs
+@@ -260,4 +260,26 @@ mod tests {
+             EngineMetrics { prompt_tokens_total: 39, predicted_tokens_total: 397, predicted_tps: 22.6 }
+         );
+     }
++    /// AUDIT PROOF (not for main): reqwest's read_timeout also covers the
++    /// wait for the response head, so a non-streamed answer that takes longer
++    /// than the timeout to generate fails.
++    #[tokio::test]
++    async fn audit_read_timeout_cuts_slow_non_streamed_answers() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let app = axum::Router::new().route(
++            "/slow",
++            axum::routing::post(|| async {
++                tokio::time::sleep(Duration::from_secs(3)).await;
++                "done"
++            }),
++        );
++        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++        let client = |read: u64| reqwest::Client::builder().read_timeout(Duration::from_secs(read)).build().unwrap();
++        let cut = client(1).post(format!("http://{addr}/slow")).send().await;
++        println!("read_timeout 1 s, answer after 3 s: {:?}", cut.as_ref().map(|r| r.status()).map_err(|e| e.to_string()));
++        assert!(cut.is_err());
++        // Negative control: a timeout longer than the answer passes.
++        assert!(client(10).post(format!("http://{addr}/slow")).send().await.is_ok());
++    }
+ }
+diff --git a/server/pool-hub/src/hub.rs b/server/pool-hub/src/hub.rs
+index cc10c70..153a07e 100644
+--- a/server/pool-hub/src/hub.rs
++++ b/server/pool-hub/src/hub.rs
+@@ -2197,4 +2197,38 @@ mod tests {
+         assert_eq!(s.clusters.len(), 1);
+         assert_eq!(s.clusters[0].generation, busy);
+     }
++    /// AUDIT PROOF (not for main): an outsider with a made-up budget becomes
++    /// head of a cluster that the front door routes to.
++    #[test]
++    fn audit_outsider_with_fake_budget_becomes_front_door_head() {
++        let hub = hub_with(PoolConfig {
++            upgrade_after: Duration::from_secs(3600),
++            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2),
++            ..PoolConfig::default()
++        });
++        let (_head, _worker, honest_gen) = serving_pair(&hub);
++        let mut pc = join(&hub, "pc", 6);
++        assert_eq!(hub.status().clusters, 1, "the PC alone is a spare");
++
++        // The outsider: any key, a budget nobody checks, claims the model on disk.
++        let key = NodeKey::generate();
++        let (tx, mut rx) = unbounded_channel();
++        let mut h = hello(&key, "n", "evil", 1000);
++        h.cached_models = vec!["mid".into()];
++        hub.admit("n", h, None, tx).unwrap();
++        assert_eq!(hub.status().clusters, 2, "a second cluster formed at once");
++        let gen = in_gen(&pc.drain(), honest_gen + 1).expect("the PC is its worker").generation;
++        hub.on_message(&pc.id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
++        let mut msgs = vec![];
++        while let Ok(m) = rx.try_recv() {
++            msgs.push(m);
++        }
++        assert!(matches!(in_gen(&msgs, gen).unwrap().role, Role::Head { .. }), "the outsider is head");
++        hub.on_message(&key.node_id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
++
++        let slots: Vec<FrontSlot> = (0..4).map(|_| hub.reserve_front_slot().unwrap()).collect();
++        let to_outsider = slots.iter().filter(|s| s.head == key.node_id()).count();
++        println!("front-door slots handed to the outsider's cluster: {to_outsider} of 4");
++        assert!(to_outsider >= 1);
++    }
+ }
+diff --git a/shared/pool/src/placement.rs b/shared/pool/src/placement.rs
+index 59080a7..855ae6b 100644
+--- a/shared/pool/src/placement.rs
++++ b/shared/pool/src/placement.rs
+@@ -748,4 +748,22 @@ mod tests {
+         let d = decide_clusters(&catalog(), &[node("a", 4)], &[], true, &fixed("mid"));
+         assert_eq!(d, ClusterDecision::default());
+     }
++    /// AUDIT PROOF (not for main): cost of one reconcile as the pool grows.
++    #[test]
++    fn audit_decide_clusters_cost_grows_quadratically() {
++        let policy = Policy::new(DEFAULT_MAX_MEMBERS, Some("mid".into())).with_min_members(2);
++        let cat = catalog();
++        for n in [500usize, 1000, 2000, 4000] {
++            let nodes: Vec<Candidate> = (0..n).map(|i| node(&format!("{:064x}", i), 24)).collect();
++            let plans = decide_clusters(&cat, &nodes, &[], false, &policy).start;
++            let refs: Vec<&Plan> = plans.iter().collect();
++            let t = std::time::Instant::now();
++            let d = decide_clusters(&cat, &nodes, &refs, false, &policy);
++            let steady = t.elapsed();
++            let t = std::time::Instant::now();
++            let _ = decide_clusters(&cat, &nodes, &refs, true, &policy);
++            let stable = t.elapsed();
++            println!("nodes={n} clusters={} keep={} steady={:?} stable={:?}", plans.len(), d.keep.len(), steady, stable);
++        }
++    }
+ }

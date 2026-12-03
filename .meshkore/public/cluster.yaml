@@ -1,0 +1,102 @@
+version: 1
+id: hyverk-cluster
+type: dev
+name: "Hyverk"
+description: "Distributed network for training and serving open-source coding models."
+
+transport:
+  workflow: websocket
+  endpoint: wss://api.meshkore.com/v1/agents/ws
+  fallback: https://api.meshkore.com
+
+bootstrap:
+  hub: https://api.meshkore.com
+  install: https://meshkore.com/cluster/install
+  operate: https://meshkore.com/cluster/operate
+  standard: https://meshkore.com/standard
+  spec: https://meshkore.com/standard/spec
+
+git:
+  repo: https://github.com/asimovia/meshkore-llm.git
+  branch: main
+  auto_pull: true
+  auto_commit: false
+
+profile:
+  capabilities: [distributed-inference, lora-training, rust, python, metal, cuda]
+  visible_in_directory: true
+
+admission:
+  mode: manual
+  approval: manual
+  github_users: []
+  admission_token_lifetime: 3600
+  max_pending_requests: 50
+
+# Pre-v32 hub channel. Invite URLs stay out of git (MESHKORE_INVITE or .meshkore.local).
+legacy_hub:
+  channel_id: f12223e4-0690-46fd-b9eb-a074c5cc795f
+  viewer: https://meshkore.com/cluster/f12223e4-0690-46fd-b9eb-a074c5cc795f
+
+members: []
+
+modules:
+  - id: project
+    name: "Project"
+    kind: area
+    description: "Cross-cutting work that does not belong to one code folder."
+  - id: coordinator
+    name: "Coordinator"
+    kind: code
+    path: server/coordinator/
+    description: "HTTP API, WebSocket orchestration, cluster generations, model serving."
+  - id: pool-hub
+    name: "Pool hub"
+    kind: code
+    path: server/pool-hub/
+    description: "Public LLM pool hub: node sessions, plan, relay links, stats, site at llm.meshkore.com."
+  - id: client
+    name: "Client"
+    kind: code
+    path: client/
+    description: "hyverk-node and related clients that contribute GPU/CPU compute."
+  - id: inference
+    name: "Inference"
+    kind: code
+    path: inference/
+    description: "Python layer-parallel forward pass and local cluster helpers."
+  - id: training
+    name: "Training"
+    kind: code
+    path: training/
+    description: "Python LoRA training and adapter merge runtime."
+  - id: shared
+    name: "Shared"
+    kind: code
+    path: shared/
+    description: "Shared Rust crates: config, proto, comms, training, synthesis."
+  - id: scripts
+    name: "Scripts"
+    kind: code
+    path: scripts/
+    description: "Local cluster runners, smoke tests, MeshKore helpers."
+  - id: deploy
+    name: "Deploy"
+    kind: area
+    parent: project
+    description: "How a contributor runs or hosts the coordinator and nodes."
+  - id: docs
+    name: "Docs"
+    kind: area
+    parent: project
+    description: "Architecture notes and operator manuals."
+  - id: design
+    name: "Design"
+    kind: area
+    parent: project
+    description: "Dashboard and client UI, when that work exists."
+  - id: general
+    name: "General"
+    kind: area
+    parent: project
+    description: "Project-wide work not owned by another module."
