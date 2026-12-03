@@ -111,3 +111,7 @@ Follow-ups (open):
   `NotAllowed`.
 - Same key for signing and DH (accepted per eprint 2021/509; noted).
 
+
+## Release (2026-12-03)
+
+Code on main; ships with node 0.1.39 (version bumped, built and signed from the Mac) and the next hub deploy. Plan and checks: `.meshkore/context/live-state.md`, "Release 0.1.39". Close this task once the canary and the live checks pass.

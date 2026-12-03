@@ -60,3 +60,7 @@ No prompt/output logged to disk, model output never executed, every input bounde
   (POOL75 phase 2) must keep the job open or hand it over.
 - Ships with the next node release (W1 canary first).
 
+
+## Release (2026-12-03)
+
+Code on main; ships with node 0.1.39 (version bumped, built and signed from the Mac) and the next hub deploy. Plan and checks: `.meshkore/context/live-state.md`, "Release 0.1.39". Close this task once the canary and the live checks pass.

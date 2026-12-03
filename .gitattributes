@@ -1,1 +1,5 @@
 # (no git-crypt) — secrets live in gitignored .meshkore/credentials/ and .meshkore.local
+
+# Shell scripts run on macOS and Linux, and the hub serves install.sh verbatim:
+# keep them LF on every checkout, Windows included.
+*.sh text eol=lf

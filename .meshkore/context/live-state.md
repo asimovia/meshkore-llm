@@ -32,6 +32,31 @@ CUDA GPU, Windows).
   reload). Harmless today: the worker PC is not in the copy. Deploy it with
   the next hub deploy, announced beforehand.
 
+- llm `8f428c4` (POOL65 hub side): the hub offers an end-to-end link only
+  when both nodes advertise `e2e` in their hello; it then relays Noise IK
+  ciphertext. Nodes before 0.1.39 never advertise it, so they keep plain
+  links. Join docs and `llms.txt` (`c5736cf`) give the Linux and Windows
+  one-command installs.
+
+## Release 0.1.39 (prepared, built from the Mac)
+
+`tauri.conf.json` is at 0.1.39. Content: end-to-end node links (POOL65),
+Windows engines confined in a job object (POOL68 phase 2). Wire change is
+additive (`e2e` defaults to false, no `deny_unknown_fields`), so hub and
+node can go in either order; the order below keeps one change live at a
+time.
+
+1. Hub deploy (W1 §3) from a clean `llm` origin/main. Check `/pool/v1/status`
+   is `serving` and Try answers.
+2. Node 0.1.39 (W1 §2–2b): signed and notarized dmg and tarballs on the
+   Mac; Linux packages; the Windows setup from the CI `desktop` run plus
+   `scripts/package-node-windows.ps1` on the worker PC.
+3. Canary (W1 §2a) on one machine; then manifests last.
+4. E2E check: with two 0.1.39 nodes in a copy, the hub log shows the link
+   offered with `e2e`, and a real request answers.
+5. Windows check: on the worker PC, the engine process shows in a job
+   object (Process Explorer, or a child process it spawns is refused).
+
 ## Next steps to the 125B
 
 1. The worker PC needs about 30 GB free on its system disk (its share is
@@ -62,7 +87,9 @@ the fixed model, so the pool steps down at once instead of going idle.
 - **POOL74:** patched engines (share-only head) for Linux and Windows.
 - **Engine handover in 0.1.39:** POOL75 phase 2. A node update hands the
   running engine over instead of reloading the copy.
-- **B1** (POOL65): end-to-end encryption on hub-relayed links.
+- **POOL65 follow-ups** (in the task): an active hostile hub can still pick
+  peers or downgrade to plain links; pinning the expected head id on the
+  worker side and refusing downgrade between two e2e nodes are next.
 - **B3** (POOL66): the hub replays a sample of requests on trusted nodes.
 - **"Turn Off" in the tray menu** misbehaves; not yet documented in this
   repo. Open a task under `modules/client/tasks/` when it is picked up.
