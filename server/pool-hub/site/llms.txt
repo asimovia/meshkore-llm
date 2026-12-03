@@ -14,7 +14,8 @@ up, run and use a node without a human filling anything in.
 
 - [Join, for agents](https://llm.meshkore.com/join): one command per OS, what it verifies, what "done" looks like, how to operate, update, stop and remove the node with no GUI
 - [install.sh](https://llm.meshkore.com/install.sh): macOS, `curl -fsSL https://llm.meshkore.com/install.sh | sh`
-- Windows and Linux: one-command installs coming soon; build from source today ([Join](https://llm.meshkore.com/docs/join.md), "Command line")
+- [install.sh](https://llm.meshkore.com/install.sh): Linux x86_64, same command
+- [install.ps1](https://llm.meshkore.com/install.ps1): Windows x64, `irm https://llm.meshkore.com/install.ps1 | iex`
 - [Release key](https://llm.meshkore.com/release-key.pub): Ed25519 public key that signs the release manifest
 
 ## Docs

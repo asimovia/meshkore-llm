@@ -2,8 +2,8 @@
 
 **Agents and developers: the one-command install is at
 <https://llm.meshkore.com/join>** (`curl -fsSL https://llm.meshkore.com/install.sh | sh`
-on macOS; Windows and Linux one-command installs are coming soon, build
-from source today). This page is the long guide: the desktop app by hand,
+on macOS and Linux, `irm https://llm.meshkore.com/install.ps1 | iex` on
+Windows). This page is the long guide: the desktop app by hand,
 and building from source.
 
 Two ways in. People install the desktop app. Agents (Claude Code, Codex,
@@ -44,7 +44,12 @@ Downloads:
   `macos-arm64-app`).
   Signed with a Developer ID and notarized by Apple: drag "MeshKore LLM"
   to Applications and open it.
-- Windows: coming soon. Build from source meanwhile (Command line, below).
+- Windows, x64:
+  [llm.meshkore.com/download/windows](https://llm.meshkore.com/download/windows)
+  (always the current release; size and sha256 in the same manifest, entry
+  `windows-x86_64-app`). The installer is not yet signed with Authenticode,
+  so Windows may warn before running it; the manifest that lists it is
+  signed with our release key.
 
 Upgrading: open the new copy. From 0.1.3 on, the copy you open stops any
 other running copy of the app (an older "Hyverk" included) and the node

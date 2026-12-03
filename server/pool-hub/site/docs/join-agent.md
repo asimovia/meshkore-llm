@@ -21,14 +21,23 @@ macOS (Apple silicon):
 curl -fsSL https://llm.meshkore.com/install.sh | sh
 ```
 
-Windows and Linux: the one-command install is coming soon, with the next
-release (its packages are being built). Today, build the node from source:
-the "Command line" steps of [Join](https://llm.meshkore.com/docs/join.md)
-(`cargo build --release -p hyverk-node`, then `hyverk-node pool --lend`).
-Do not run `install.ps1` or `install.sh` on Windows or Linux until this
-page lists them: they stop with "the manifest has no build for …".
+Linux (x86_64):
 
-That is all on macOS. The installer downloads, verifies, installs, starts the node,
+```bash
+curl -fsSL https://llm.meshkore.com/install.sh | sh
+```
+
+Windows (x64), in PowerShell:
+
+```powershell
+irm https://llm.meshkore.com/install.ps1 | iex
+```
+
+On Linux and Windows the installer picks a GPU build when it finds a
+supported GPU, else the CPU build. Building from source stays possible:
+the "Command line" steps of [Join](https://llm.meshkore.com/docs/join.md).
+
+That is all. The installer downloads, verifies, installs, starts the node,
 keeps it running at login, switches lending on, and waits until the node
 reaches the hub. Running it again updates; it is safe to repeat.
 
