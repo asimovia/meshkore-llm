@@ -44,6 +44,18 @@ pub struct NodeKey {
     signing: SigningKey,
 }
 
+/// The X25519 public key of a node id (hex Ed25519 key), the counterpart of
+/// [`NodeKey::x25519_secret`]. `None` for a malformed id.
+pub fn x25519_public(node_id: &str) -> Option<[u8; 32]> {
+    let bytes: [u8; 32] = hex::decode(node_id).ok()?.try_into().ok()?;
+    let key = VerifyingKey::from_bytes(&bytes).ok()?;
+    // A small-order key gives a DH result anyone can predict.
+    if key.is_weak() {
+        return None;
+    }
+    Some(key.to_montgomery().to_bytes())
+}
+
 impl NodeKey {
     pub fn generate() -> Self {
         Self { signing: SigningKey::generate(&mut OsRng) }
@@ -56,6 +68,13 @@ impl NodeKey {
 
     pub fn secret_bytes(&self) -> [u8; 32] {
         self.signing.to_bytes()
+    }
+
+    /// This node's X25519 secret for end-to-end links (POOL65), derived
+    /// from its Ed25519 key, so a peer's link key follows from its node id
+    /// and no second registry exists. X25519 clamps it.
+    pub fn x25519_secret(&self) -> [u8; 32] {
+        self.signing.to_scalar_bytes()
     }
 
     /// Hex-encoded public key, 64 characters.

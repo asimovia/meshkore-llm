@@ -5,7 +5,7 @@
 //! endpoints, caps `max_tokens`, adds the engine key and counts traffic.
 //! The engine key never leaves this process.
 
-use super::link::{WsIo, Ws};
+use super::link::WsIo;
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use futures_util::StreamExt;
@@ -217,8 +217,8 @@ pub fn stream_back<G: Send + 'static>(resp: reqwest::Response, guard: G, stall: 
 }
 
 /// Serve HTTP from another node over an accepted API link.
-pub async fn serve_link(ctx: Arc<HeadCtx>, ws: Ws, from: String) {
-    let io = TokioIo::new(WsIo::new(ws));
+pub async fn serve_link(ctx: Arc<HeadCtx>, io: WsIo, from: String) {
+    let io = TokioIo::new(io);
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
         let ctx = ctx.clone();
         async move { Ok::<_, Infallible>(handle_link_request(ctx, req).await) }

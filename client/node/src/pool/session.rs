@@ -493,6 +493,7 @@ impl Session {
             }),
             wallet: self.rt.wallet.read().unwrap().clone(),
             lease: super::update::held_lease(self.rt.state_dir.root()),
+            e2e: true,
         };
         send(&mut sink, &ToCoordinator::Hello(hello)).await?;
         match next_msg(&mut stream).await? {
@@ -759,6 +760,12 @@ impl Session {
         }
         match (offer.purpose, role) {
             (LinkPurpose::Rpc, Some("worker")) => {
+                // Accept (and finish any handshake) before taking the
+                // engine's socket: a bogus link must not hold it.
+                let io = match link::accept(&self.rt, &offer).await {
+                    Ok(io) => io,
+                    Err(e) => return warn!(error = %e, "RPC link accept failed"),
+                };
                 let tcp = match TcpStream::connect((LOOPBACK, self.rpc_port)).await {
                     Ok(t) => t,
                     Err(e) => return warn!(error = %e, "RPC link: engine not reachable"),
@@ -770,18 +777,17 @@ impl Session {
                     .as_ref()
                     .filter(|(g, _)| *g == offer.generation)
                     .map(|(_, s)| s.clone());
-                match (link::accept(&self.rt, &offer.stream).await, seeder) {
-                    (Ok(ws), Some(s)) => link::splice_seeding(tcp, ws, s).await,
-                    (Ok(ws), None) => link::splice(tcp, ws).await,
-                    (Err(e), _) => warn!(error = %e, "RPC link accept failed"),
+                match seeder {
+                    Some(s) => link::splice_seeding(tcp, io, s).await,
+                    None => link::splice(tcp, io).await,
                 }
             }
             (LinkPurpose::Api, Some("head")) => {
                 let Some(ctx) = self.rt.head_ctx().filter(|c| c.generation == offer.generation) else {
                     return debug!("API link before the head is ready");
                 };
-                match link::accept(&self.rt, &offer.stream).await {
-                    Ok(ws) => head::serve_link(ctx, ws, offer.from).await,
+                match link::accept(&self.rt, &offer).await {
+                    Ok(io) => head::serve_link(ctx, io, offer.from.clone()).await,
                     Err(e) => warn!(error = %e, "API link accept failed"),
                 }
             }
@@ -1084,6 +1090,7 @@ impl Session {
                                 a.generation,
                                 direct,
                                 Some(meter),
+                                p.e2e,
                             )
                             .await
                             .map_err(|e| format!("RPC forwarder: {e}"))?;

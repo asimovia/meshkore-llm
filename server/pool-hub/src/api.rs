@@ -305,6 +305,9 @@ struct LinkQuery {
     purpose: Option<String>,
     generation: Option<u64>,
     accept: Option<String>,
+    /// `1`: the dialer opens with a Noise handshake (POOL65).
+    #[serde(default)]
+    e2e: Option<u8>,
 }
 
 async fn link(
@@ -336,7 +339,8 @@ async fn link(
     else {
         return error(StatusCode::BAD_REQUEST, "need to, purpose and generation, or accept");
     };
-    let (stream, mut guard) = match s.hub.open_link(&node, &to, purpose, generation) {
+    let e2e = q.e2e == Some(1);
+    let (stream, mut guard) = match s.hub.open_link_with(&node, &to, purpose, generation, e2e) {
         Ok(v) => v,
         Err(e) => {
             let code = match e {

@@ -266,7 +266,7 @@ impl Runtime {
                 return Ok(f.addr);
             }
         }
-        let f = link::Forwarder::bind(self.clone(), route.head.clone(), LinkPurpose::Api, route.generation, None).await?;
+        let f = link::Forwarder::bind(self.clone(), route.head.clone(), LinkPurpose::Api, route.generation, None, route.e2e).await?;
         let addr = f.addr;
         *slot = Some((route.generation, route.head.clone(), f));
         Ok(addr)

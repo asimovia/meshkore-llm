@@ -11,6 +11,7 @@
 
 pub mod budget;
 pub mod catalog;
+pub mod e2e;
 pub mod identity;
 pub mod order;
 pub mod placement;

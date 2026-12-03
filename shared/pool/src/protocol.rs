@@ -273,6 +273,10 @@ pub struct Hello {
     /// grants no second turn while this one runs. Older nodes leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<HeldLease>,
+    /// It speaks end-to-end encrypted links (POOL65). Older nodes leave it
+    /// out; links to or from them stay plain.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub e2e: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,10 +444,18 @@ pub struct RpcPeer {
     /// RPC devices of all peers in a row, so the head needs the count.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub devices: u8,
+    /// Both ends speak end-to-end links (POOL65): the head encrypts a link
+    /// to this worker that goes through the hub.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub e2e: bool,
 }
 
 fn one() -> u8 {
     1
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_one(n: &u8) -> bool {
@@ -496,6 +508,10 @@ pub struct LinkOffer {
     pub from: String,
     pub purpose: LinkPurpose,
     pub generation: u64,
+    /// The dialer opens with a Noise handshake (POOL65); the accepting side
+    /// answers it before any engine bytes flow.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub e2e: bool,
 }
 
 /// Counters from the head's engine, cumulative for the generation.
@@ -543,6 +559,9 @@ pub struct Route {
     /// Node id of the head. Equal to the caller's id when it is the head.
     pub head: String,
     pub context: u32,
+    /// The caller and the head both speak end-to-end links (POOL65).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub e2e: bool,
 }
 
 /// `GET /pool/v1/status`: aggregate view, no addresses.
@@ -734,6 +753,7 @@ mod tests {
             paused: None,
             ram_budget_bytes: None,
             running: None,
+            e2e: false,
         });
         let json = serde_json::to_string(&hello).unwrap();
         assert!(json.contains("\"type\":\"hello\""));
@@ -765,15 +785,33 @@ mod tests {
             from: "a".into(),
             purpose: LinkPurpose::Rpc,
             generation: 1,
+            e2e: false,
         });
         let json = serde_json::to_string(&link).unwrap();
         assert_eq!(json, r#"{"type":"link","stream":"s","from":"a","purpose":"rpc","generation":1}"#);
     }
 
     #[test]
+    fn e2e_flags_are_absent_unless_set() {
+        // Older nodes and hubs see the same messages; a plain link stays plain.
+        let offer = LinkOffer { stream: "s".into(), from: "a".into(), purpose: LinkPurpose::Api, generation: 2, e2e: false };
+        assert!(!serde_json::to_string(&offer).unwrap().contains("e2e"));
+        let old = r#"{"stream":"s","from":"a","purpose":"api","generation":2}"#;
+        assert_eq!(serde_json::from_str::<LinkOffer>(old).unwrap(), offer);
+        let on = LinkOffer { e2e: true, ..offer };
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains("\"e2e\":true"));
+        assert_eq!(serde_json::from_str::<LinkOffer>(&json).unwrap(), on);
+
+        let route = r#"{"generation":1,"model_id":"m","model_name":"M","head":"h","context":8}"#;
+        assert!(!serde_json::from_str::<Route>(route).unwrap().e2e);
+        assert!(!serde_json::from_str::<RpcPeer>(r#"{"node_id":"w"}"#).unwrap().e2e);
+    }
+
+    #[test]
     fn two_device_fields_are_absent_unless_used() {
         // An older head reads a one-device worker exactly as before.
-        let peer = RpcPeer { node_id: "w".into(), direct: None, peer: None, devices: 1 };
+        let peer = RpcPeer { node_id: "w".into(), direct: None, peer: None, devices: 1, e2e: false };
         let json = serde_json::to_string(&peer).unwrap();
         assert!(!json.contains("devices"));
         assert_eq!(serde_json::from_str::<RpcPeer>(r#"{"node_id":"w"}"#).unwrap(), peer);

@@ -8,11 +8,18 @@
 //! [`WsIo`] makes a WebSocket look like a byte stream (each binary frame is
 //! a chunk), so the same code splices it to a local TCP socket or runs HTTP
 //! over it.
+//!
+//! When both ends speak it (POOL65), a link opens with a Noise `IK`
+//! handshake and every frame after it is sealed ([`hyverk_pool::e2e`]): the
+//! hub relays ciphertext only. The dialer is the initiator and checks it
+//! reached the node it dialed; the accepting side checks the dialer is the
+//! node the hub named in the offer.
 
 use super::{unix_now, Runtime};
 use futures_util::{ready, Sink, Stream};
+use hyverk_pool::e2e;
 use hyverk_pool::identity;
-use hyverk_pool::protocol::{LinkPurpose, LINK_PATH};
+use hyverk_pool::protocol::{LinkOffer, LinkPurpose, LINK_PATH};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,23 +43,104 @@ const MAX_FRAME: usize = 256 * 1024;
 /// Splice buffers, one per direction.
 const COPY_BUF: usize = MAX_FRAME;
 
-pub struct WsIo {
-    ws: Ws,
+/// How long a link may take to finish its handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub struct WsIo<S = MaybeTlsStream<TcpStream>> {
+    ws: WebSocketStream<S>,
     rd: Vec<u8>,
     rd_pos: usize,
+    /// Set on an end-to-end link: frames are sealed and opened.
+    e2e: Option<e2e::Session>,
 }
 
-impl WsIo {
-    pub fn new(ws: Ws) -> Self {
-        Self { ws, rd: Vec::new(), rd_pos: 0 }
+impl<S> WsIo<S> {
+    pub fn new(ws: WebSocketStream<S>) -> Self {
+        Self { ws, rd: Vec::new(), rd_pos: 0, e2e: None }
     }
+
+    /// A link whose handshake finished: every frame is sealed.
+    pub fn secure(ws: WebSocketStream<S>, session: e2e::Session) -> Self {
+        Self { ws, rd: Vec::new(), rd_pos: 0, e2e: Some(session) }
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.e2e.is_some()
+    }
+}
+
+fn e2e_err(e: e2e::E2eError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// The next binary frame, skipping control frames.
+async fn next_binary<S>(ws: &mut WebSocketStream<S>) -> io::Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Binary(b))) if b.len() <= e2e::MAX_HANDSHAKE => return Ok(b),
+            Some(Ok(Message::Binary(_))) => return Err(io::Error::new(io::ErrorKind::InvalidData, "handshake too large")),
+            Some(Ok(Message::Close(_))) | None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "link closed in handshake")),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(io_err(e)),
+        }
+    }
+}
+
+/// Dialer's side of the handshake: reach `to` and nobody else.
+pub async fn handshake_dialer<S>(
+    key: &identity::NodeKey,
+    mut ws: WebSocketStream<S>,
+    to: &str,
+    purpose: LinkPurpose,
+    generation: u64,
+) -> io::Result<WsIo<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::SinkExt;
+    let (init, first) = e2e::initiate(key, to, purpose.as_str(), generation).map_err(e2e_err)?;
+    let answer = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        ws.send(Message::Binary(first)).await.map_err(io_err)?;
+        next_binary(&mut ws).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "link handshake timed out"))??;
+    let session = init.finish(&answer).map_err(e2e_err)?;
+    Ok(WsIo::secure(ws, session))
+}
+
+/// Accepting side: answer only the node the hub named in the offer.
+pub async fn handshake_acceptor<S>(
+    key: &identity::NodeKey,
+    mut ws: WebSocketStream<S>,
+    from: &str,
+    purpose: LinkPurpose,
+    generation: u64,
+) -> io::Result<WsIo<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::SinkExt;
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, next_binary(&mut ws))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "link handshake timed out"))??;
+    let (session, answer) = e2e::respond(key, from, purpose.as_str(), generation, &first).map_err(e2e_err)?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Binary(answer)))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "link handshake timed out"))?
+        .map_err(io_err)?;
+    Ok(WsIo::secure(ws, session))
 }
 
 fn io_err(e: tokio_tungstenite::tungstenite::Error) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, e)
 }
 
-impl AsyncRead for WsIo {
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> AsyncRead for WsIo<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.rd_pos < self.rd.len() {
@@ -64,7 +152,10 @@ impl AsyncRead for WsIo {
             }
             match ready!(Pin::new(&mut self.ws).poll_next(cx)) {
                 Some(Ok(Message::Binary(b))) => {
-                    self.rd = b;
+                    self.rd = match self.e2e.as_mut() {
+                        Some(s) => s.opener.open(&b).map_err(e2e_err)?,
+                        None => b,
+                    };
                     self.rd_pos = 0;
                 }
                 Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),
@@ -76,11 +167,15 @@ impl AsyncRead for WsIo {
     }
 }
 
-impl AsyncWrite for WsIo {
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> AsyncWrite for WsIo<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         ready!(Pin::new(&mut self.ws).poll_ready(cx)).map_err(io_err)?;
         let n = buf.len().min(MAX_FRAME);
-        Pin::new(&mut self.ws).start_send(Message::Binary(buf[..n].to_vec())).map_err(io_err)?;
+        let frame = match self.e2e.as_mut() {
+            Some(s) => s.sealer.seal(&buf[..n]).map_err(e2e_err)?,
+            None => buf[..n].to_vec(),
+        };
+        Pin::new(&mut self.ws).start_send(Message::Binary(frame)).map_err(io_err)?;
         Poll::Ready(Ok(n))
     }
 
@@ -118,24 +213,37 @@ async fn connect_signed(rt: &Runtime, path_and_query: &str) -> io::Result<Ws> {
     Ok(ws)
 }
 
-/// Open a link to `to`. Fails when the hub refuses the pair.
-pub async fn dial(rt: &Runtime, to: &str, purpose: LinkPurpose, generation: u64) -> io::Result<Ws> {
-    let pq = format!("{LINK_PATH}?to={to}&purpose={}&generation={generation}", purpose.as_str());
-    connect_signed(rt, &pq).await
+/// Open a link to `to`, end to end when `e2e` (both ends speak it, as the
+/// hub said in the route or assignment). Fails when the hub refuses the
+/// pair or the handshake does not reach `to`.
+pub async fn dial(rt: &Runtime, to: &str, purpose: LinkPurpose, generation: u64, e2e: bool) -> io::Result<WsIo> {
+    let flag = if e2e { "&e2e=1" } else { "" };
+    let pq = format!("{LINK_PATH}?to={to}&purpose={}&generation={generation}{flag}", purpose.as_str());
+    let ws = connect_signed(rt, &pq).await?;
+    if e2e {
+        handshake_dialer(&rt.key, ws, to, purpose, generation).await
+    } else {
+        Ok(WsIo::new(ws))
+    }
 }
 
 /// Accept a link the hub offered to this node.
-pub async fn accept(rt: &Runtime, stream: &str) -> io::Result<Ws> {
+pub async fn accept(rt: &Runtime, offer: &LinkOffer) -> io::Result<WsIo> {
+    let stream = &offer.stream;
     if !stream.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad stream id"));
     }
-    connect_signed(rt, &format!("{LINK_PATH}?accept={stream}")).await
+    let ws = connect_signed(rt, &format!("{LINK_PATH}?accept={stream}")).await?;
+    if offer.e2e {
+        handshake_acceptor(&rt.key, ws, &offer.from, offer.purpose, offer.generation).await
+    } else {
+        Ok(WsIo::new(ws))
+    }
 }
 
 /// Copy both ways between a local socket and a link until either closes.
-pub async fn splice(mut tcp: TcpStream, ws: Ws) {
+pub async fn splice(mut tcp: TcpStream, mut io: WsIo) {
     let _ = tcp.set_nodelay(true);
-    let mut io = WsIo::new(ws);
     match tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut io, COPY_BUF, COPY_BUF).await {
         Ok((up, down)) => debug!(up, down, "Link closed"),
         Err(e) => debug!(error = %e, "Link ended"),
@@ -145,11 +253,11 @@ pub async fn splice(mut tcp: TcpStream, ws: Ws) {
 /// [`splice`] for an RPC link into the local worker, with the head's
 /// commands read on the way in so weights the worker already holds are
 /// served from its own GGUF (see [`super::seed`]).
-pub async fn splice_seeding(tcp: TcpStream, ws: Ws, seeder: Arc<super::seed::Seeder>) {
+pub async fn splice_seeding(tcp: TcpStream, io: WsIo, seeder: Arc<super::seed::Seeder>) {
     use tokio::io::AsyncWriteExt;
     let _ = tcp.set_nodelay(true);
     let (tcp_rd, tcp_wr) = tcp.into_split();
-    let (ws_rd, mut ws_wr) = tokio::io::split(WsIo::new(ws));
+    let (ws_rd, mut ws_wr) = tokio::io::split(io);
     let inbound = super::seed::forward_commands(ws_rd, tcp_wr, seeder);
     let outbound = async move {
         let mut tcp_rd = tcp_rd;
@@ -240,12 +348,13 @@ where
 }
 
 /// [`splice`] for the head's side of an RPC link, measured by `meter`.
-pub async fn splice_metered(tcp: TcpStream, ws: Ws, meter: Arc<LinkMeter>) {
+pub async fn splice_metered(tcp: TcpStream, io: WsIo, meter: Arc<LinkMeter>) {
     use tokio::io::AsyncWriteExt;
     let _ = tcp.set_nodelay(true);
     *meter.path.lock().unwrap() = "hub";
+    debug!(e2e = io.is_secure(), "RPC link through the hub");
     let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
-    let (mut ws_rd, mut ws_wr) = tokio::io::split(WsIo::new(ws));
+    let (mut ws_rd, mut ws_wr) = tokio::io::split(io);
     let (m_up, m_down) = (meter.clone(), meter);
     let up = async move {
         let r = copy_noting(&mut tcp_rd, &mut ws_wr, || m_up.sent()).await;
@@ -270,15 +379,17 @@ pub struct Forwarder {
 
 impl Forwarder {
     /// With `direct`, each connection first tries a direct link to that
-    /// peer and falls back to the hub link (POOL20).
+    /// peer and falls back to the hub link (POOL20). With `e2e`, a hub link
+    /// is end to end (POOL65).
     pub async fn bind(
         rt: Arc<Runtime>,
         to: String,
         purpose: LinkPurpose,
         generation: u64,
         direct: Option<(Arc<super::p2p::P2p>, iroh::EndpointAddr)>,
+        e2e: bool,
     ) -> io::Result<Self> {
-        Self::bind_metered(rt, to, purpose, generation, direct, None).await
+        Self::bind_metered(rt, to, purpose, generation, direct, None, e2e).await
     }
 
     /// [`Forwarder::bind`] whose connections report to `meter` (RPC links
@@ -290,6 +401,7 @@ impl Forwarder {
         generation: u64,
         direct: Option<(Arc<super::p2p::P2p>, iroh::EndpointAddr)>,
         meter: Option<Arc<LinkMeter>>,
+        e2e: bool,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
@@ -305,10 +417,10 @@ impl Forwarder {
                         },
                         None => tcp,
                     };
-                    match dial(&rt, &to, purpose, generation).await {
-                        Ok(ws) => match meter {
-                            Some(m) => splice_metered(tcp, ws, m).await,
-                            None => splice(tcp, ws).await,
+                    match dial(&rt, &to, purpose, generation, e2e).await {
+                        Ok(io) => match meter {
+                            Some(m) => splice_metered(tcp, io, m).await,
+                            None => splice(tcp, io).await,
                         },
                         Err(e) => debug!(error = %e, purpose = purpose.as_str(), "Link refused"),
                     }
@@ -379,6 +491,99 @@ mod tests {
         assert!(rest.is_empty());
     }
 
+    /// POOL65: the dialer and the accepting side over a relay that sees
+    /// every frame. Returns what the relay saw after the handshake.
+    #[tokio::test]
+    async fn e2e_link_carries_only_ciphertext() {
+        use hyverk_pool::identity::NodeKey;
+        let (dialer, acceptor) = (NodeKey::generate(), NodeKey::generate());
+        let (client, server) = ws_pair().await;
+        let (a_id, b_id) = (dialer.node_id(), acceptor.node_id());
+        let accept = tokio::spawn(async move {
+            handshake_acceptor(&acceptor, server, &a_id, LinkPurpose::Api, 9).await
+        });
+        let mut d = handshake_dialer(&dialer, client, &b_id, LinkPurpose::Api, 9).await.unwrap();
+        let mut a = accept.await.unwrap().unwrap();
+        assert!(d.is_secure() && a.is_secure());
+
+        let secret = b"POST /v1/chat/completions {\"messages\":[\"my private prompt\"]}";
+        d.write_all(secret).await.unwrap();
+        d.flush().await.unwrap();
+        let mut got = vec![0u8; secret.len()];
+        a.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, secret);
+        a.write_all(b"answer").await.unwrap();
+        a.flush().await.unwrap();
+        let mut back = [0u8; 6];
+        d.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"answer");
+    }
+
+    #[tokio::test]
+    async fn e2e_frames_on_the_wire_hide_the_request() {
+        use hyverk_pool::identity::NodeKey;
+        let (dialer, acceptor) = (NodeKey::generate(), NodeKey::generate());
+        let (client, mut server) = ws_pair().await;
+        let a_id = dialer.node_id();
+        let b_id = acceptor.node_id();
+        // The relay's view: answer the handshake by hand, then read raw frames.
+        let relay = tokio::spawn(async move {
+            let first = match server.next().await.unwrap().unwrap() {
+                Message::Binary(b) => b,
+                m => panic!("{m:?}"),
+            };
+            let (mut session, answer) = e2e::respond(&acceptor, &a_id, "rpc", 4, &first).unwrap();
+            server.send(Message::Binary(answer)).await.unwrap();
+            let raw = match server.next().await.unwrap().unwrap() {
+                Message::Binary(b) => b,
+                m => panic!("{m:?}"),
+            };
+            (raw.clone(), session.opener.open(&raw).unwrap())
+        });
+        let mut d = handshake_dialer(&dialer, client, &b_id, LinkPurpose::Rpc, 4).await.unwrap();
+        d.write_all(b"my private prompt").await.unwrap();
+        d.flush().await.unwrap();
+        let (raw, opened) = relay.await.unwrap();
+        assert!(!raw.windows(7).any(|w| w == b"private"), "plaintext on the wire");
+        assert_eq!(opened, b"my private prompt");
+
+        // Negative control: a plain link carries it as is.
+        let (client, mut server) = ws_pair().await;
+        let mut plain = WsIo::new(client);
+        plain.write_all(b"my private prompt").await.unwrap();
+        plain.flush().await.unwrap();
+        match server.next().await.unwrap().unwrap() {
+            Message::Binary(b) => assert_eq!(b, b"my private prompt"),
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_dialer_refuses_a_node_it_did_not_dial() {
+        use hyverk_pool::identity::NodeKey;
+        let (dialer, meant, impostor) = (NodeKey::generate(), NodeKey::generate(), NodeKey::generate());
+        let (client, server) = ws_pair().await;
+        let a_id = dialer.node_id();
+        // The relay hands the link to the impostor, which answers as itself.
+        let imp = tokio::spawn(async move { handshake_acceptor(&impostor, server, &a_id, LinkPurpose::Rpc, 1).await });
+        let r = handshake_dialer(&dialer, client, &meant.node_id(), LinkPurpose::Rpc, 1).await;
+        assert!(r.is_err(), "the dialer accepted a node it did not dial");
+        // The impostor cannot read the dialer's first message either.
+        assert!(imp.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn e2e_acceptor_refuses_a_dialer_the_hub_did_not_name() {
+        use hyverk_pool::identity::NodeKey;
+        let (named, other, acceptor) = (NodeKey::generate(), NodeKey::generate(), NodeKey::generate());
+        let (client, server) = ws_pair().await;
+        let (named_id, b_id) = (named.node_id(), acceptor.node_id());
+        let acc = tokio::spawn(async move { handshake_acceptor(&acceptor, server, &named_id, LinkPurpose::Api, 2).await });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handshake_dialer(&other, client, &b_id, LinkPurpose::Api, 2)).await;
+        let e = acc.await.unwrap().err().expect("acceptor must refuse");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
     #[tokio::test]
     async fn splice_carries_bytes_both_ways() {
         let (client, mut server) = ws_pair().await;
@@ -386,7 +591,7 @@ mod tests {
         let addr = local.local_addr().unwrap();
         let mut app = TcpStream::connect(addr).await.unwrap();
         let (tcp, _) = local.accept().await.unwrap();
-        let task = tokio::spawn(splice(tcp, client));
+        let task = tokio::spawn(splice(tcp, WsIo::new(client)));
 
         app.write_all(b"ping").await.unwrap();
         match server.next().await.unwrap().unwrap() {

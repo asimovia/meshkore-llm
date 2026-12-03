@@ -1757,12 +1757,14 @@ impl PoolHub {
                 la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal).then(b.model.rank.cmp(&a.model.rank))
             })
             .ok_or(RouteError::NotServing)?;
+        let speaks = |id: &str| inner.nodes.get(id).is_some_and(|n| n.hello.e2e);
         Ok(Route {
             generation: g.id,
             model_id: g.model.id.clone(),
             model_name: g.model.name.clone(),
             head: g.plan.head().to_string(),
             context: g.model.context,
+            e2e: speaks(node_id) && speaks(g.plan.head()),
         })
     }
 
@@ -1775,9 +1777,26 @@ impl PoolHub {
         purpose: LinkPurpose,
         generation: u64,
     ) -> Result<(String, LinkGuard), LinkError> {
+        self.open_link_with(from, to, purpose, generation, false)
+    }
+
+    /// [`PoolHub::open_link`] for a dialer that opens with a Noise handshake
+    /// when `e2e` (POOL65). Both ends must have said they speak it, or the
+    /// accepting side would hand the handshake to its engine.
+    pub fn open_link_with(
+        self: &Arc<Self>,
+        from: &str,
+        to: &str,
+        purpose: LinkPurpose,
+        generation: u64,
+        e2e: bool,
+    ) -> Result<(String, LinkGuard), LinkError> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         let Inner { nodes, clusters, traffic, active, .. } = &mut *inner;
+        if e2e && !(nodes.get(from).is_some_and(|n| n.hello.e2e) && nodes.get(to).is_some_and(|n| n.hello.e2e)) {
+            return Err(LinkError::NotAllowed);
+        }
         let opener_api_links = {
             let opener = nodes.get_mut(from).ok_or(LinkError::UnknownNode)?;
             if !opener.links.take(now, self.cfg.link_rate_per_sec, self.cfg.link_burst) {
@@ -1812,7 +1831,7 @@ impl PoolHub {
             }
         }
         let stream = identity::random_nonce();
-        let offer = ToNode::Link(LinkOffer { stream: stream.clone(), from: from.to_string(), purpose, generation });
+        let offer = ToNode::Link(LinkOffer { stream: stream.clone(), from: from.to_string(), purpose, generation, e2e });
         let target = nodes.get(to).ok_or(LinkError::TargetGone)?;
         let accepted = self.offer(target, &stream, to, offer)?;
         let mut slot = None;
@@ -1964,6 +1983,8 @@ impl PoolHub {
             from: FRONT_OPENER.to_string(),
             purpose: LinkPurpose::Api,
             generation,
+            // The hub is the caller here and must read the request.
+            e2e: false,
         });
         let accepted = self.offer(nodes.get(&head).ok_or(LinkError::TargetGone)?, &stream, &head, offer)?;
         traffic.links_active += 1;
@@ -2041,6 +2062,7 @@ impl PoolHub {
             from: DEMO_OPENER.to_string(),
             purpose: LinkPurpose::Api,
             generation: g.id,
+            e2e: false,
         });
         let generation = g.id;
         let accepted = self.offer(nodes.get(&head).ok_or(LinkError::TargetGone)?, &stream, &head, offer)?;
@@ -3676,6 +3698,7 @@ fn maybe_send_head(nodes: &HashMap<String, NodeEntry>, g: &mut Generation) {
                 .map(|d| format!("{}:{}", url_host(&d.host), d.port)),
             peer: n.hello.peer.clone(),
             devices: if m.ram_bytes > 0 { 2 } else { 1 },
+            e2e: head.hello.e2e && n.hello.e2e,
         });
     }
     let _ = head.tx.send(ToNode::Assign(Assignment {
@@ -3963,6 +3986,7 @@ mod tests {
             caps: Some(hyverk_pool::protocol::HostCaps { share_only_head: Some(true), ..Default::default() }),
             lease: None,
             wallet: None,
+            e2e: false,
             protocol: PROTOCOL_VERSION,
             node_id: key.node_id(),
             sig: key.sign_hello(nonce),
@@ -4465,7 +4489,7 @@ mod tests {
                 generation: 7,
                 model: model.clone(),
                 role: Role::Head {
-                    peers: vec![RpcPeer { node_id: "w".into(), direct: None, peer: None, devices: 2 }],
+                    peers: vec![RpcPeer { node_id: "w".into(), direct: None, peer: None, devices: 2, e2e: false }],
                     split_bytes: split,
                 },
             };
@@ -6068,7 +6092,7 @@ mod tests {
         let msgs = head.drain();
         let asg = in_gen(&msgs, gen).expect("head assigned after worker ready");
         let Role::Head { peers, split_bytes } = &asg.role else { panic!("expected head") };
-        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None, peer: None, devices: 1 }]);
+        assert_eq!(peers, &vec![RpcPeer { node_id: worker.id(), direct: None, peer: None, devices: 1, e2e: false }]);
         assert_eq!(split_bytes.iter().sum::<u64>(), 40 * GIB);
     }
 
@@ -6095,6 +6119,56 @@ mod tests {
         let msgs = head.drain();
         let Role::Head { peers, .. } = &in_gen(&msgs, gen).unwrap().role else { panic!() };
         assert!(peers[0].direct.as_deref().unwrap().starts_with("192.168.7."));
+    }
+
+    /// POOL65: a pair of nodes that both speak end-to-end links. Returns the
+    /// hub's view of the head's peers and the two nodes (head first).
+    fn e2e_pair(hub: &Arc<PoolHub>, speaks: [bool; 2]) -> (Vec<RpcPeer>, FakeNode, FakeNode, u64) {
+        let mut nodes = vec![];
+        for (name, e2e) in ["x", "y"].into_iter().zip(speaks) {
+            let key = NodeKey::generate();
+            let (tx, rx) = unbounded_channel();
+            let mut h = hello(&key, "n", name, 23);
+            h.e2e = e2e;
+            let session = hub.admit("n", h, None, tx).unwrap();
+            nodes.push(FakeNode { key, rx, session });
+        }
+        let gen = hub.status().generation.unwrap();
+        let workers: Vec<bool> = nodes.iter_mut().map(|n| in_gen(&n.drain(), gen).is_some()).collect();
+        let worker_idx = workers.iter().position(|w| *w).unwrap();
+        hub.on_message(&nodes[worker_idx].id(), ToCoordinator::Engine { generation: gen, state: EngineState::Ready });
+        let worker = nodes.remove(worker_idx);
+        let mut head = nodes.remove(0);
+        let msgs = head.drain();
+        let Role::Head { peers, .. } = &in_gen(&msgs, gen).unwrap().role else { panic!() };
+        (peers.clone(), head, worker, gen)
+    }
+
+    #[test]
+    fn e2e_links_only_when_both_ends_speak_it() {
+        let both = hub(Duration::ZERO);
+        let (peers, mut head, worker, gen) = e2e_pair(&both, [true, true]);
+        assert!(peers[0].e2e, "both speak it: the head is told to encrypt");
+        let (_, _g) = both.open_link_with(&head.id(), &worker.id(), LinkPurpose::Rpc, gen, true).unwrap();
+        // The worker is told the link opens with a handshake.
+        let mut worker = worker;
+        let offer = worker.drain().into_iter().find_map(|m| match m {
+            ToNode::Link(o) => Some(o),
+            _ => None,
+        });
+        assert!(offer.expect("offer").e2e);
+        head.drain();
+
+        // Negative control: one end is an older node.
+        let mixed = hub(Duration::ZERO);
+        let (peers, head, worker, gen) = e2e_pair(&mixed, [true, false]);
+        assert!(!peers[0].e2e);
+        assert_eq!(
+            mixed.open_link_with(&head.id(), &worker.id(), LinkPurpose::Rpc, gen, true).err(),
+            Some(LinkError::NotAllowed),
+            "a handshake must never reach an engine that does not expect it"
+        );
+        assert!(mixed.open_link_with(&head.id(), &worker.id(), LinkPurpose::Rpc, gen, false).is_ok(), "plain still works");
     }
 
     #[test]
@@ -6134,7 +6208,7 @@ mod tests {
         });
         assert_eq!(
             offer,
-            Some(LinkOffer { stream, from: consumer.id(), purpose: LinkPurpose::Api, generation: gen })
+            Some(LinkOffer { stream, from: consumer.id(), purpose: LinkPurpose::Api, generation: gen, e2e: false })
         );
         // The second slot stays free for a Try it visitor (POOL55).
         assert_eq!(hub.open_link(&consumer.id(), &head.id(), LinkPurpose::Api, gen).err(), Some(LinkError::Busy));

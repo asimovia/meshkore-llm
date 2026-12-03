@@ -65,11 +65,20 @@ anything you would not post publicly.
 - **Traffic through the hub.** When two machines of a copy can reach each
   other, the head talks to the worker over a direct QUIC link keyed by both
   machines' keys: end to end, even through our relay. Otherwise the link
-  is TLS between each node and the hub, so the network cannot read it, but
-  the hub relays clear bytes. Planned:
-  end-to-end encryption between the two nodes of a link and from caller
-  to head (Noise, keys derived from each node's identity), so the hub only
-  copies ciphertext (POOL65).
+  goes through the hub over TLS. From node 0.1.39, when both machines of
+  such a link run 0.1.39 or later, the link opens with a Noise `IK`
+  handshake keyed by each node's identity, and the hub only copies
+  ciphertext: a hub that relays honestly cannot read the bytes, and a
+  changed, dropped or replayed frame ends the link. The dialer checks it
+  reached the node it dialed; the other side checks the dialer is the node
+  the hub named. This covers the head's links to its workers and a node's
+  own requests to its head (POOL65). Links with an older node stay TLS to
+  the hub, and the hub relays them in clear.
+  Limits: the hub still decides which machines form a copy and tells each
+  node whether its peer speaks end to end, so a hub that is itself
+  compromised could pick the peers or turn encryption off for a link.
+  This protects against reading by the relay, not against an active,
+  hostile hub.
 
 ### Not solvable without hardware attestation
 
@@ -218,15 +227,21 @@ of the manifest and of the update archives, happens on that machine.
 
 Open now, each with its roadmap task:
 
-- **Privacy.** See the threat model: the head and the hub see clear text
-  today. End-to-end links (POOL65) remove the hub; nothing removes the
-  head except the trusted tier or your own machines.
+- **Privacy.** See the threat model: the head always sees clear text.
+  End-to-end links (POOL65, node 0.1.39) take the hub out of a node's own
+  requests and of relayed head-to-worker links; the front door and the
+  Try it page still reach the head through the hub, which then reads the
+  request. Nothing removes the head except the trusted tier or your own
+  machines.
 - **Honest compute.** No result is verified yet (POOL66).
 - **Many identities.** Keys are free; limits slow farming, verification
   (POOL66) closes it.
 - **Node hardening.** An audit that no node path writes prompts or answers
-  to disk, never executes model output and bounds every input is under way
-  (POOL68); a sandbox around llama-server comes after.
+  to disk, never executes model output and bounds every input is done
+  (POOL68). From node 0.1.39 on Windows, each engine runs in a job object
+  that allows one process only (it cannot start a shell or another
+  program), dies with the node, and has no access to the clipboard,
+  desktop or system settings. Sandboxes for macOS and Linux come next.
 - **Updates.**
   - Windows packages have no Authenticode signature yet (a code-signing
     certificate is pending). The Store build is not affected.
