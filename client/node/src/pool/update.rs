@@ -50,7 +50,7 @@ const GOOD_AFTER: Duration = Duration::from_secs(120);
 /// does not answer; the node then goes on its own stagger.
 const LEASE_ANSWER: Duration = Duration::from_secs(60);
 /// The longest a head waits for the requests it holds before restarting
-/// (operator, POOL43: never mid-request, at most 30 min).
+/// (POOL43: never mid-request, at most 30 min).
 const DRAIN_WAIT: Duration = Duration::from_secs(30 * 60);
 const EXE: &str = if cfg!(windows) { "hyverk-node.exe" } else { "hyverk-node" };
 
@@ -408,7 +408,7 @@ pub async fn fetch_manifest(http: &reqwest::Client) -> Result<Manifest, String> 
 fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        // No limit on the package download (operator, 2026-11-26); a
+        // No limit on the package download; a
         // connection that stays silent for five minutes is dead.
         .read_timeout(Duration::from_secs(300))
         .user_agent(concat!("hyverk-node-update/", env!("CARGO_PKG_VERSION")))

@@ -693,7 +693,7 @@ pub fn next_wait(failures: u32) -> Duration {
 }
 
 /// Keep the agent live on the registry until `shutdown`, without ever
-/// giving up (operator, 2026-11-27: no alerts; it heals itself). Beats at
+/// giving up (no alerts; it heals itself). Beats at
 /// start (so a restarted hub or host re-registers at once), every 4 min,
 /// and with a doubling backoff after a failure. Every 15 min it reads the
 /// registry's own view and beats at once if it does not show the agent

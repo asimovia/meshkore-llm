@@ -11,8 +11,8 @@
 //! events: `delta` with text, then `done` with the summary, or `error`),
 //! with the model's reasoning switched off so the first words show in
 //! seconds. There is no time limit: a slow copy answers slowly, it is not
-//! cut (operator, 2026-11-26). It is never refused for being busy
-//! (operator, 2026-11-30): it waits in the front door's queue as the
+//! cut. It is never refused for being busy
+//!: it waits in the front door's queue as the
 //! `demo` holder, one running at a time, and the page shows its place in
 //! line (`queued` events) until a slot frees. Only a full queue or a wait
 //! past [`MAX_QUEUE_WAIT`] ends it, with a time to retry. Limits that
@@ -421,7 +421,7 @@ mod tests {
         assert!(!admit(None, t0), "no address, no demo");
     }
 
-    /// Operator, 2026-11-30: the 11th try in an hour from one address is
+    /// The 11th try in an hour from one address is
     /// refused with the time to wait; one address holds one try at a time;
     /// the page as a whole has an hourly cap.
     #[test]

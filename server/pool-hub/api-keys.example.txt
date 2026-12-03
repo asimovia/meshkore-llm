@@ -1,0 +1,6 @@
+# Front-door API keys (POOL29): "<holder> <sha256 of the key> [internal] [wallet=mkw_<hex>] [overdraft]".
+# Only hashes live here; the keys themselves stay in the operator's private
+# credentials. The real list is `api-keys.txt` beside this file (gitignored);
+# build.rs compiles it in when present, this example otherwise. At runtime
+# HYVERK_API_KEYS_FILE replaces the compiled list (see deploy/README.md).
+# example-holder 0000000000000000000000000000000000000000000000000000000000000000

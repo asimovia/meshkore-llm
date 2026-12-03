@@ -7,7 +7,8 @@
 #                                     # fetched the engines once
 #
 # Needs in the keychain: "3rd Party Mac Developer Application" and
-# "3rd Party Mac Developer Installer" (team L8N2VZD89J), and the profile
+# "3rd Party Mac Developer Installer" (team L8N2VZD89J), HYVERK_APPLE_SIGNER
+# set to the certificate holder name, and the profile
 # at MAS_PROFILE (default: ../.meshkore/credentials/apple/meshkore-llm-mas.provisionprofile).
 # Upload: xcrun altool --upload-app -f dist/MeshKore-LLM_<v>.pkg -t macos
 #         --apiKey <id> --apiIssuer <issuer>   (key in ~/.appstoreconnect/private_keys)
@@ -18,8 +19,9 @@ BUNDLE_ID=com.meshkore.hyverk
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRAY="$ROOT/client/tray"
 SRC_TAURI="$TRAY/src-tauri"
-APP_ID="3rd Party Mac Developer Application: Example Developer ($TEAM)"
-PKG_ID="3rd Party Mac Developer Installer: Example Developer ($TEAM)"
+SIGNER="${HYVERK_APPLE_SIGNER:?set HYVERK_APPLE_SIGNER to the signing certificate holder name}"
+APP_ID="3rd Party Mac Developer Application: $SIGNER ($TEAM)"
+PKG_ID="3rd Party Mac Developer Installer: $SIGNER ($TEAM)"
 PROFILE="${MAS_PROFILE:-$ROOT/../.meshkore/credentials/apple/meshkore-llm-mas.provisionprofile}"
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC_TAURI/tauri.conf.json")"
 [ -f "$PROFILE" ] || { echo "no provisioning profile at $PROFILE" >&2; exit 1; }

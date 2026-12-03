@@ -1,4 +1,3 @@
-// @llm-context: _private/stack.md
 // @llm-depends: ../crates/hyverk/src/main.rs
 
 const { app, BrowserWindow, ipcMain } = require('electron');

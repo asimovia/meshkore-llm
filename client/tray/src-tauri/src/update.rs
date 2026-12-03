@@ -163,7 +163,7 @@ mod tests {
             assert!(jitter(MAX_JITTER_SECS) < Duration::from_secs(MAX_JITTER_SECS));
             assert!(jitter(OWN_STAGGER_SECS) < Duration::from_secs(OWN_STAGGER_SECS));
         }
-        // Checks every 10-14 min, as the operator asked (POOL43).
+        // Checks every 10-14 min (POOL43).
         assert!(EVERY + Duration::from_secs(MAX_JITTER_SECS) <= Duration::from_secs(14 * 60));
     }
 }

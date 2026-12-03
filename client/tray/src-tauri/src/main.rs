@@ -35,7 +35,7 @@ pub const API: &str = "http://127.0.0.1:17080";
 const DEFAULT_HUB: &str = "https://llm.meshkore.com";
 const SHARES: [u8; 4] = [25, 50, 75, 90];
 /// Shares of the whole disk the models may take, in % (5 % steps to 90);
-/// 0 leaves only the system's margin (POOL69, operator 2026-12-02).
+/// 0 leaves only the system's margin (POOL69).
 const DISK_STEPS: [u8; 19] = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90];
 /// Lines under the steps: free space, then what each model needs.
 const DISK_INFO_LINES: usize = 4;
@@ -570,7 +570,7 @@ fn main() {
                 .ok()
                 .map(|d| first_time(&d, "login-default-set"))
                 .unwrap_or(false);
-            // Lending starts on (operator, 2026-12-01): owners install the
+            // Lending starts on: owners install the
             // app to take part and do not look for a switch. Once per
             // machine, also on machines that installed an earlier build
             // with it off; an owner who turns it off later keeps it off.

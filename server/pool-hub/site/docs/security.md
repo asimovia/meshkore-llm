@@ -12,7 +12,7 @@ machines we do not control.
 - **Through `llm.meshkore.com`** (an API key, Try it, the network as an
   agent): only copies made entirely of machines MeshKore runs take these
   requests, and volunteers' machines are never placed in those copies
-  (`trusted-nodes.txt` in the hub source). Our head machine and our hub
+  (a trust list compiled into the hub). Our head machine and our hub
   see the prompt in clear text while they serve it; neither stores it.
 - **Through your own node** (`127.0.0.1:17080`): the request goes to a copy
   the pool chose, which can be made of other volunteers' machines. **That

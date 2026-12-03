@@ -23,8 +23,8 @@ use tracing::debug;
 /// catalog's 32768), so the cap never cuts what the engine could write.
 pub const MAX_TOKENS_CAP: u64 = 32_768;
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
-/// No limit on silence in a streamed answer, nor on a whole one (operator,
-/// 2026-11-26): a reasoning model on a slow copy may think for many
+/// No limit on silence in a streamed answer, nor on a whole one: a
+/// reasoning model on a slow copy may think for many
 /// minutes. A dead engine or a closed connection still ends it.
 pub const STREAM_STALL: Duration = hyverk_pool::NO_LIMIT;
 pub const NON_STREAM_TOTAL: Duration = hyverk_pool::NO_LIMIT;

@@ -482,7 +482,7 @@ mod relay_tests {
             assert!(is_lan(ip.parse().unwrap()), "{ip}");
         }
         // Negative controls: public addresses, a NAT hairpin's included.
-        for ip in ["203.0.113.10", "66.241.124.8", "2a01:4f8::1"] {
+        for ip in ["203.0.113.10", "198.51.100.8", "2001:db8::1"] {
             assert!(!is_lan(ip.parse().unwrap()), "{ip}");
         }
     }

@@ -71,7 +71,7 @@ urls = [
   "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K.gguf",
 ]
 
-# 2026-11-25 (operator: the strongest model the three machines can serve).
+# 2026-11-25 (the strongest model the three machines can serve).
 # Qwen3.8-Flash-Next: 125B total, 6B active, hybrid Gated DeltaNet (12 of
 # 48 layers full attention), llama.cpp arch `qwen4exp`. Split GGUF in four
 # files; the fourth is the per-layer token embedding (the 51B-entry n-gram

@@ -63,8 +63,8 @@ pub struct PoolConfig {
     /// bigger model.
     pub upgrade_after: Duration,
     /// How long the fixed model may not fit before the pool steps down to
-    /// the strongest model the lending machines hold (operator, 2026-11-28:
-    /// two machines always serve). `None` never steps down.
+    /// the strongest model the lending machines hold (two
+    /// machines always serve). `None` never steps down.
     pub fallback_after: Option<Duration>,
     /// How long a node that failed is left out of placement.
     pub failure_cooldown: Duration,
@@ -125,8 +125,8 @@ pub struct PoolConfig {
     /// While set, only nodes whose id starts with one of these may restart
     /// into an update (`HYVERK_UPDATE_ONLY`, comma separated): the canary.
     pub update_only: Option<Vec<String>>,
-    /// Machines updated last and never as canary (POOL75, the operator's
-    /// work Mac): id prefixes, `HYVERK_POOL_PROTECTED`.
+    /// Machines updated last and never as canary (POOL75, e.g. a
+    /// machine its owner works on): id prefixes, `HYVERK_POOL_PROTECTED`.
     pub protected: Vec<String>,
     /// The operator accepts one reload of the only serving copy for this
     /// release (`HYVERK_UPDATE_GAP_OK=1`): its members switch together.
@@ -140,7 +140,7 @@ pub struct PoolConfig {
     pub history_file: Option<std::path::PathBuf>,
     /// Share of what each machine lends that placement fills, in percent
     /// (`HYVERK_POOL_FILL_PCT`, default 100): below 100 every machine keeps
-    /// that much of its lent memory free (operator, 2026-11-26: slack).
+    /// that much of its lent memory free (slack).
     pub fill_pct: u8,
     /// Whether layers may go to system RAM next to a GPU (POOL28;
     /// `HYVERK_POOL_RAM=off` keeps every share on accelerators).
@@ -149,10 +149,10 @@ pub struct PoolConfig {
 
 /// `trusted-nodes.txt`: `<label> <node id hex>` per line.
 static PREFERRED_HEADS: std::sync::LazyLock<std::collections::HashSet<String>> =
-    std::sync::LazyLock::new(|| parse_preferred_heads(include_str!("../trusted-nodes.txt")));
+    std::sync::LazyLock::new(|| parse_preferred_heads(include_str!(env!("HYVERK_TRUSTED_NODES_SRC"))));
 
 /// Ids whose line in the trust list ends with `prefer-head`: the
-/// operator's preferred head (2026-12-02: the company Mac).
+/// operator's preferred head.
 pub fn parse_preferred_heads(text: &str) -> std::collections::HashSet<String> {
     text.lines()
         .map(str::trim)
@@ -180,8 +180,8 @@ impl Default for PoolConfig {
             fallback_after: None,
             failure_cooldown: Duration::from_secs(300),
             blocked_cooldown: Duration::from_secs(6 * 3600),
-            // A copy that loads is never cut for being slow (operator,
-            // 2026-11-26): a dead process (Failed) or a lost session ends it.
+            // A copy that loads is never cut for being slow: a
+            // dead process (Failed) or a lost session ends it.
             stall_timeout: hyverk_pool::NO_LIMIT,
             policy: Policy::new(DEFAULT_MAX_MEMBERS, None),
             max_nodes: 5000,
@@ -251,15 +251,14 @@ impl PoolConfig {
             // TLS handshake through a company proxy. It was 90 s, from
             // before nodes noticed a dead session themselves (POOL30).
             // A dropped session never re-forms a copy while its member can
-            // still come back (operator, 2026-11-26): ten minutes, whatever
+            // still come back: ten minutes, whatever
             // the way the session ended. The node keeps its engine through
             // it and gets the same role back.
             reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(600)),
             silent_grace: secs("HYVERK_POOL_SILENT_GRACE_SECS", Duration::from_secs(600)),
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
-            trusted: Some(parse_trusted(include_str!("../trusted-nodes.txt"))),
-            // A deploy must not tear down a serving copy (operator,
-            // 2026-12-02): members get 150 s to report it back, and no new
+            trusted: Some(parse_trusted(include_str!(env!("HYVERK_TRUSTED_NODES_SRC")))),
+            // A deploy must not tear down a serving copy: members get 150 s to report it back, and no new
             // copy starts for the first 90 s.
             adopt_window: secs("HYVERK_POOL_ADOPT_SECS", Duration::from_secs(150)),
             boot_grace: secs("HYVERK_POOL_BOOT_GRACE_SECS", Duration::from_secs(90)),
@@ -388,7 +387,7 @@ pub fn first_generation(unix_secs: u64) -> u64 {
 const LEASE_SPACING: Duration = Duration::from_secs(600);
 const LEASE_RETRY: Duration = Duration::from_secs(120);
 /// A node whose cluster keeps taking requests still gets its turn after
-/// asking this long (operator, POOL43: never mid-request, at most 30 min).
+/// asking this long (POOL43: never mid-request, at most 30 min).
 const LEASE_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 const MATE_RETURN_WINDOW: Duration = Duration::from_secs(60);
 /// llama.cpp aborts the head (SIGABRT) when an RPC peer goes away, so a head
@@ -964,7 +963,7 @@ impl PoolHub {
         // the hub who may use it. Until each node has said hello again it
         // would refuse them, its clients back off, and a copy whose RPC link
         // rides the relay loses it: llama.cpp aborts the head on a lost RPC
-        // peer (POOL54, five pool outages, most at a hub deploy). The pool's
+        // peer (POOL54; hub deploys were the usual trigger). The pool's
         // own nodes keep the relay through the restart.
         let cfg_links_present = cfg.links_file.is_some();
         let relay_guests: HashMap<String, Instant> =
@@ -1319,7 +1318,7 @@ impl PoolHub {
                 });
                 // A head that aborted on a lost RPC peer: the first time in
                 // the window it forms again at once instead of sitting out
-                // the cooldown (POOL54: each outage cost five minutes more).
+                // the cooldown (POOL54: otherwise each abort adds five minutes).
                 let peer_abort = !mate_missing
                     && inner.clusters.iter().find(|g| g.id == generation).is_some_and(|g| node_id == g.plan.head())
                     && matches!(&state, EngineState::Failed { detail } if detail.contains("SIGABRT"));
@@ -1866,7 +1865,7 @@ impl PoolHub {
 
     /// Whether the pool serves now or will by itself soon: a copy serves,
     /// a copy is forming, or no copy runs and at least two trusted machines
-    /// lend enough to hold the model (operator, 2026-11-27: the agent stays
+    /// lend enough to hold the model (the agent stays
     /// online whenever two machines can run the model; a call waits while
     /// the copy wakes). False only when the machines are not there.
     pub fn is_available(&self) -> bool {
@@ -1924,8 +1923,8 @@ impl PoolHub {
 
     /// A front-door slot that leaves `keep_free` slots of its cluster free
     /// (never all of a one-slot cluster): batch work keeps one slot open for
-    /// the try-it page, which cannot cut a running answer (operator,
-    /// 2026-11-30: a try starts in seconds).
+    /// the try-it page, which cannot cut a running answer (a
+    /// try starts in seconds).
     pub fn reserve_front_slot_keeping(self: &Arc<Self>, keep_free: u32) -> Option<FrontSlot> {
         let mut inner = self.inner.lock().unwrap();
         let Inner { nodes, clusters, active, front_in_flight, .. } = &mut *inner;
@@ -2657,7 +2656,7 @@ impl PoolHub {
                 budget_bytes: fill(n, n.budget_bytes + if two_devices { n.ram_budget_bytes.unwrap_or(0) } else { 0 }),
                 accel_bytes: fill(n, n.budget_bytes),
                 free_ram_bytes: n.hello.caps.as_ref().and_then(|c| c.free_ram_bytes),
-                // Operator, 2026-12-02: a node without our patched engine
+                // A node without our patched engine
                 // heads only a model complete on its disk.
                 // Nodes before 0.1.37 do not say: they head as before until
                 // they update, so a release never strands a forming copy.
@@ -2980,7 +2979,7 @@ impl PoolHub {
             }
         }
         inner.warm = warm;
-        // Both models always ready (operator, 2026-12-02): every machine of
+        // Both models always ready: every machine of
         // the plan that would serve the main model, and of the plan that
         // would serve the fallback, holds its share of each on disk, so a
         // switch either way loads from disk. Each plan is the planner's own
@@ -3789,7 +3788,7 @@ fn gib(bytes: u64) -> f64 {
 }
 
 /// Machines earn the prompt tokens their cluster processed as well as the
-/// ones it generated (operator, 2026-11-26; POOL47). `HYVERK_EARN_PROMPT=0`
+/// ones it generated (POOL47). `HYVERK_EARN_PROMPT=0`
 /// goes back to generated tokens only: see [`crate::credits::earned_tokens`].
 fn earn_prompt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4022,7 +4021,7 @@ mod tests {
         (head, worker, gen)
     }
 
-    /// POOL46, standard §27, operator 2026-11-27: the agent answers whenever
+    /// POOL46, standard §27: the agent answers whenever
     /// two machines can run the model. A probe with no credentials always
     /// gets 401 (the route exists; never 503 for it). With no machines a
     /// signed caller gets 503 at once and is granted nothing. While a copy
@@ -4692,7 +4691,7 @@ mod tests {
         }
     }
 
-    /// Operator, 2026-12-02: a node without the patched engine never heads
+    /// A node without the patched engine never heads
     /// a model it does not hold whole; with the file on disk it may.
     /// Negative control: two stock nodes without the file form nothing.
     #[test]
@@ -4716,7 +4715,7 @@ mod tests {
         assert_eq!(plan_head, Some(a.id()), "the node that holds the file heads");
     }
 
-    /// Operator, 2026-12-02: the small model is always ready. While a copy
+    /// The small model is always ready. While a copy
     /// serves the larger model, every member of the plan that would serve
     /// the smaller one is asked to stage its share (with its place in the
     /// split, for 0.1.37+ nodes). Negative control: a copy that already
@@ -5166,7 +5165,7 @@ mod tests {
         }
     }
 
-    /// Operator, 2026-12-02: a switch between models loads only from disk.
+    /// A switch between models loads only from disk.
     /// Three machines serve the main model; both models are staged by
     /// shares. One machine lends less: the pool steps down to the fallback,
     /// every member of which already holds it. It lends again: the pool
@@ -5234,7 +5233,7 @@ mod tests {
         }
     }
 
-    /// Operator acceptance for 0.1.38: autonomous with 2–4 machines. Random
+    /// Acceptance for 0.1.38: autonomous with 2–4 machines. Random
     /// joins, departures, crashes and memory changes; nodes answer their
     /// staging. After the pool settles at each step, a copy serves whenever
     /// one fits. Negative control: without the fallback, some step leaves a
@@ -5483,7 +5482,7 @@ mod tests {
         assert!(at() > t1, "so does a lender that lends more");
     }
 
-    /// Operator, 2026-11-26: a dropped session never re-forms the copy while
+    /// A dropped session never re-forms the copy while
     /// the member can come back. With the shipped defaults a member silent
     /// for five minutes still holds its place (the same generation when it
     /// returns); only past ten minutes does the copy re-form without it
@@ -5594,7 +5593,7 @@ mod tests {
         assert!(!sustained(&hub));
     }
 
-    /// POOL30, the operator's churn rules with three machines (two hold a
+    /// POOL30, the churn rules with three machines (two hold a
     /// copy): one down keeps serving on the other two, two down stands by
     /// (no queue, 503), all back serves again; no step needs a human.
     #[test]
@@ -5778,7 +5777,7 @@ mod tests {
         assert!(s2.is_err(), "the second waits: the last slot is kept for a try");
     }
 
-    /// Operator, 2026-11-30: a try starts in seconds even when batch work
+    /// A try starts in seconds even when batch work
     /// fills the queue, because batch never takes the last slot. Negative
     /// control: with nothing kept free, batch takes both.
     #[tokio::test]
@@ -6455,7 +6454,7 @@ mod tests {
         }
     }
 
-    /// Operator, 2026-11-28: the fixed model needed three machines, one
+    /// The fixed model needed three machines, one
     /// left, the other two served nothing. With a fallback delay the two
     /// step down to what they can hold; without one (negative control) the
     /// pool stays idle.
@@ -6862,12 +6861,12 @@ mod tests {
         assert!(heads.iter().all(|h| trusted.contains(h)));
     }
 
-    /// The v66 to v67 deploy, as it happened: head on this Mac, worker on
-    /// the PC, the work Mac (0.1.19, reports no `running`) in reserve. The
+    /// A hub deploy with a serving pair: head on one Mac, worker on
+    /// a PC, a second Mac (an older node, reports no `running`) in reserve. The
     /// old hub drains; its sessions close one by one, the worker's first
     /// (with no grace, or after the grace runs out during a long drain).
     /// The old hub must not release the cluster to the head that is still
-    /// connected; the new hub then adopts it as it runs, and the work Mac
+    /// connected; the new hub then adopts it as it runs, and the second Mac
     /// that came in between the two reports stays out of it.
     ///
     /// Negative control: the same closes on a hub that is not stopping
@@ -6909,12 +6908,12 @@ mod tests {
             assert!(!released(&told, gen) && told.is_empty(), "{case}: the stopping hub tells the head nothing: {told:?}");
             old.disconnect_as(&head.id(), head.session, Departure::Closed);
 
-            // The new hub: the PC at 12:02:06, the work Mac at :08, this Mac at :09.
+            // The new hub: the PC rejoins first, the second Mac next, the head last.
             let new = restarted_hub(pair_cfg(), gen);
             let mut pc2 = rejoin(&new, pc.key, "pc", Some(wa.clone()));
             let mut work2 = rejoin(&new, work.key, "work", None);
             assert!(!new.has_clusters(), "{case}: nothing forms while the head has not reported");
-            assert!(assignment(&work2.drain()).is_none(), "{case}: the work Mac is not placed alone");
+            assert!(assignment(&work2.drain()).is_none(), "{case}: the second Mac is not placed alone");
             let mut head2 = rejoin(&new, head.key, "head", Some(ha.clone()));
             assert!(new.is_serving(), "{case}: adopted, serving without a reload");
             assert_eq!(new.status().generation, Some(gen), "{case}");
@@ -7336,8 +7335,8 @@ mod tests {
         let mut y = join(&hub, "y", 23);
         x.drain();
         y.drain();
-        // Both models are kept ready even before anything serves (operator,
-        // 2026-12-02): a machine in the small model's plan stages it.
+        // Both models are kept ready even before anything serves: a
+        // machine in the small model's plan stages it.
         let mut early = join_with_disk(&hub, "early", 10, 500);
         assert_eq!(staged_model(&early.drain()).as_deref(), Some("small"), "before anything serves too");
     }

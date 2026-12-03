@@ -96,3 +96,11 @@ CLAUDE.md
 # Pool hub build recipe: tracked, it holds no secret. Fly's builders read it.
 !/server/pool-hub/deploy/Dockerfile
 !/.dockerignore
+
+# personal notes: kept in the private project repo, never here
+_rjj/
+
+# Pool hub deployment data (node ids, key hashes, wallets): local only.
+# build.rs falls back to the *.example.txt files beside them.
+/server/pool-hub/api-keys.txt
+/server/pool-hub/trusted-nodes.txt

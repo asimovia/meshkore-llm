@@ -111,7 +111,7 @@ pub enum ToCoordinator {
     /// every check and when a session starts. Older hubs ignore it.
     UpdateCheck(UpdateCheck),
     /// The node has no room on its disk for the model the hub assigned it:
-    /// its owner has to free space (operator, 2026-11-26: the machines are
+    /// its owner has to free space (the machines are
     /// theirs). `None` once it fits again. Older hubs ignore it.
     ///
     /// A struct variant: an internally tagged enum cannot serialize a

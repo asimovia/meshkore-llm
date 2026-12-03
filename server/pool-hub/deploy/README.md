@@ -43,6 +43,17 @@ The hub reads it within 15 s of a change. Same format as
 on the machine is lost on the next deploy, and until it is put back the
 hub uses the list compiled in. A file with no valid line is ignored.
 
+## Trust lists are local, not in git
+
+`server/pool-hub/api-keys.txt` (key hashes) and
+`server/pool-hub/trusted-nodes.txt` (the node ids trusted with keyed
+traffic, and the preferred head) are gitignored deployment data, kept with
+the operator's private credentials. `build.rs` compiles them in when they
+are present and otherwise falls back to the `*.example.txt` files, which
+trust no node and accept no key (it prints a cargo warning). Deploy only
+from a checkout that has both real files: `fly deploy` uploads the local
+directory, so they reach Fly's builder without being committed.
+
 ## Stopping
 
 On SIGTERM the hub refuses new front-door requests (503 with

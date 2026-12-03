@@ -20,7 +20,7 @@ CALL=0
 BASE="${1:-https://llm.meshkore.com}"; BASE="${BASE%/}"
 AGENT="${2:-meshkore-llm}"
 API="${MESHKORE_API:-https://api.meshkore.com}"
-ORACLE="${MESHKORE_ORACLE:-https://meshkore-oracle.example.workers.dev}"
+ORACLE="${MESHKORE_ORACLE:-https://oracle.meshkore.com}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FAIL=0
 ok()   { printf '  ok    %s\n' "$*"; }

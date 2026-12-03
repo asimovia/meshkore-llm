@@ -103,7 +103,7 @@ fn pong_timeout() -> Duration {
     std::env::var("HYVERK_POOL_PONG_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(PONG_TIMEOUT)
 }
 const STATS_EVERY: Duration = Duration::from_secs(5);
-/// No limit on an engine's start (operator, 2026-11-26): only its process
+/// No limit on an engine's start: only its process
 /// exiting ends the wait.
 const WORKER_START_TIMEOUT: Duration = hyverk_pool::NO_LIMIT;
 /// A worker that took its share over the link because its disk holds the
@@ -181,7 +181,7 @@ impl Keep {
 }
 
 /// How long an engine keeps running without a hub session: until a hub
-/// says otherwise (operator, 2026-11-26: a dropped session never takes the
+/// says otherwise (a dropped session never takes the
 /// engine down). The next session hands the same role back, or releases it.
 const KEEP_ENGINE_FOR: Duration = hyverk_pool::NO_LIMIT;
 
@@ -316,7 +316,7 @@ impl Session {
                     }
                 } else if !me.direct && me.store.room_for(&model).0 > 0 {
                     // A worker's share of a copy staged ahead (the small model
-                    // always ready, operator 2026-12-02): only its tensors.
+                    // always ready): only its tensors.
                     if let Some(files) = shard_indexes(&model).await {
                         if let (Some(n_layer), Ok(http)) = (super::seed::layer_count(&files), reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()) {
                             let mine = super::seed::layers_for(&l.split_bytes, n_layer, l.first_device as usize, l.devices as usize);

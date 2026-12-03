@@ -18,7 +18,7 @@
 //!    lend system RAM; layers go there only when the GPUs of the chosen
 //!    machines cannot hold the copy, and never on the head, whose engine
 //!    drives its own GPU only.
-//! 6. Every machine adds or stays out (operator, 2026-11-24; audit ESC-2).
+//! 6. Every machine adds or stays out (audit ESC-2).
 //!    A node whose measured RPC link would slow any copy it joins stays in
 //!    reserve while copies form without it; it joins only when no copy
 //!    would form otherwise, or when demand needs one more copy. A copy
@@ -99,8 +99,7 @@ pub struct Candidate {
     /// `Some(false)`: only as head of a model already complete on its disk.
     /// `None`: not known (tests, older hubs), no restriction.
     pub share_only_head: Option<bool>,
-    /// The operator prefers it as head when it can be one (the company
-    /// Mac, 2026-12-02): after a member holding the model, before free RAM.
+    /// The operator prefers it as head when it can be one: after a member holding the model, before free RAM.
     pub preferred_head: bool,
 }
 
@@ -188,14 +187,14 @@ pub struct Policy {
     /// Fewest machines in one copy. 0 and 1 both mean no floor.
     pub min_members: usize,
     /// Every lending machine joins the one copy, each up to what it lends
-    /// (operator, 2026-11-26: "we only have these machines"), instead of
+    /// ("we only have these machines"), instead of
     /// the fewest machines that hold it. A machine that leaves shrinks the
     /// copy; one that comes back grows it once the pool is stable. Link
     /// speed does not keep a machine out.
     pub spread: bool,
     /// With a fixed model that does not fit the lending machines, run the
-    /// strongest model that does instead of nothing (operator, 2026-11-28:
-    /// two machines always serve). The hub turns it on after a delay.
+    /// strongest model that does instead of nothing (two
+    /// machines always serve). The hub turns it on after a delay.
     pub step_down: bool,
     /// Plan every lending machine, holders or not: the hub's staging plans
     /// (POOL72), which decide who downloads its share ahead. Forming a copy
@@ -340,7 +339,7 @@ fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
             return None;
         }
         // A head without our patched engine reads the whole file: it heads
-        // only a model already complete on its disk (operator, 2026-12-02).
+        // only a model already complete on its disk.
         let cached = chosen[head].cached_models.iter().any(|m| m == &model.id);
         if chosen[head].share_only_head == Some(false) && !cached {
             return None;
@@ -431,7 +430,7 @@ pub fn decide_clusters_with(
     let mut sorted: Vec<&Candidate> = candidates.iter().filter(|c| c.budget_bytes > 0 && !c.away).collect();
     sorted.sort_by(|a, b| b.budget_bytes.cmp(&a.budget_bytes).then_with(|| a.node_id.cmp(&b.node_id)));
     // A step-down never downloads when something on disk can serve
-    // (POOL72, operator 2026-12-02: the Q6 on disk beats downloading the
+    // (POOL72: the Q6 on disk beats downloading the
     // Q8). The strongest model that fits on the machines already holding
     // it wins, and only those machines take part.
     let mut cached_target: Option<&ModelSpec> = None;
@@ -473,7 +472,7 @@ pub fn decide_clusters_with(
         // The fixed model is the one to run while it fits. When machines
         // leave and it no longer does, the pool steps down the ladder to
         // the strongest model the rest can hold, and climbs back once the
-        // fixed one fits again (operator, 2026-11-28: two machines always
+        // fixed one fits again (two machines always
         // serve something).
         // `step_down` is set by the hub once the fixed model has not fitted
         // for a while, so a machine reconnecting does not trigger it.
@@ -521,7 +520,7 @@ pub fn decide_clusters_with(
     let free: Vec<&Candidate> = sorted.iter().copied().filter(|c| !used.contains(c.node_id.as_str())).collect();
     // Copies on fast nodes first; slow ones only when nothing would serve
     // otherwise, or when the queue needs the capacity.
-    // From disk first (operator, 2026-12-02: a PC fetching its share at
+    // From disk first (a PC fetching its share at
     // 0.75 MB/s held a copy for 90 min): when the machines that hold the
     // model can form the copy on their own, a machine that would first
     // download stays out of it. It joins once it holds its share (staged
@@ -1337,7 +1336,7 @@ mod tests {
         assert_eq!(d, ClusterDecision::default());
     }
 
-    /// Operator, 2026-11-28: the big fixed model needed three machines, one
+    /// The big fixed model needed three machines, one
     /// left, and two machines served nothing. The fixed model is a ceiling,
     /// not a must: the pool steps down to what the rest can hold, then
     /// climbs back to the fixed model when it fits again.
@@ -1362,7 +1361,7 @@ mod tests {
         assert!(pol.fixed_fits(&catalog(), &back));
     }
 
-    /// Operator, 2026-12-02: a node without the patched engine heads only
+    /// A node without the patched engine heads only
     /// a model complete on its disk; one with it heads any. Negative
     /// control: with neither, no plan.
     #[test]
@@ -1385,7 +1384,7 @@ mod tests {
         assert_eq!(fit_model(&m, &pref.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "q");
     }
 
-    /// Operator, 2026-12-02: a machine that would first download its share
+    /// A machine that would first download its share
     /// stays out of a copy the machines holding the model can form alone
     /// (the PC at 0.75 MB/s held the 35B for 90 min). Negative controls:
     /// when the holders cannot form it, the downloader is taken; with
@@ -1626,8 +1625,8 @@ mod qwen38_slack {
     }
 
     /// The head goes to the Mac whose owner's work leaves the most memory
-    /// free, not the one that lends the most (2026-11-26: the work Mac lent
-    /// as much but ran at 14 % free and its head crashed). Negative control:
+    /// free, not the one that lends the most (a Mac that
+    /// lent as much but ran at 14 % free crashed its head). Negative control:
     /// with no free-memory figure the order is the plan's.
     #[test]
     fn the_head_goes_where_most_memory_is_free() {
@@ -1647,7 +1646,7 @@ mod qwen38_slack {
         assert_eq!(p.head(), "head-mac", "plan order without figures");
     }
 
-    /// Spread (operator, 2026-11-26): IQ3_XXS on all three machines, the
+    /// Spread: IQ3_XXS on all three machines, the
     /// PC on its GPU only, each Mac with slack. Without the PC it still
     /// serves on the two Macs; once the PC is back and the pool stable, the
     /// copy grows to take it again (negative control: not before).
@@ -1676,7 +1675,7 @@ mod qwen38_slack {
         assert_eq!(decide_clusters(&c, &slow, &[], true, &pol).start[0].members.len(), 3);
     }
 
-    /// The operator's three machines, 2026-11-26: with the n-gram table
+    /// Two 48 GB Macs and an 8 GB-GPU PC: with the n-gram table
     /// mapped (not reserved), Q3_K_XL fits the two Macs; with 15 % of each
     /// machine's lent memory kept free and no layers in the PC's RAM it
     /// takes the PC's GPU as a third member, and every Mac stays under 85 %.

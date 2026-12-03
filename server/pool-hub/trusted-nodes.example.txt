@@ -1,0 +1,8 @@
+# Nodes the operator trusts (SEC-1): "<label> <node id> [prefer-head]".
+# prefer-head: the head of choice when it can be one.
+# Only copies made entirely of these take front-door (keyed) traffic, and
+# the hub never mixes them with other nodes. Node ids are public keys
+# (curl -s http://127.0.0.1:17080/status -> node_id).
+# The real list is `trusted-nodes.txt` beside this file (gitignored);
+# build.rs compiles it in when present, this example otherwise.
+# head-mac 0000000000000000000000000000000000000000000000000000000000000000 prefer-head

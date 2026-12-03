@@ -30,7 +30,7 @@ async fn hub() -> String {
 /// A hub with no machines: the card says it is not available now. The
 /// mesh's probe (§27: an empty, unsigned POST) still gets 401 from both
 /// skills, so the route is seen served and the agent is never marked broken
-/// for a pool that is resting (operator, 2026-11-27); a signed caller gets
+/// for a pool that is resting; a signed caller gets
 /// 503 with Retry-After. Negative control: a path the card does not
 /// advertise is 404.
 #[tokio::test]

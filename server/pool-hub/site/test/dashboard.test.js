@@ -180,10 +180,10 @@ test("versions: short form, newest, update pending", () => {
 });
 
 test("privacy: a node shows by its key's alias, never by the name it sent", () => {
-  assert.strictEqual(publicAlias("<node-id>"), "node-<node-id>");
+  assert.strictEqual(publicAlias("AB12CD34EF56"), "node-ab12cd");
   assert.strictEqual(publicAlias(undefined), "node-?");
   // Negative control: the host name an older hub sends is not what shows.
-  const n = { id: "<node-id>", name: "DESKTOP-EXAMPLE" };
+  const n = { id: "ab12cd34ef56", name: "DESKTOP-EXAMPLE1" };
   assert.ok(!publicAlias(n.id).includes("DESKTOP"));
   const hay = filterNodes([n], "desktop", "", []);
   assert.strictEqual(hay.length, 0, "the host name is not even searchable");

@@ -4,7 +4,7 @@
 //! issued. Behind it, any number of clusters and machines; the client sees
 //! one OpenAI-compatible endpoint.
 //!
-//! Rules, from the operator:
+//! Rules:
 //!
 //! - While no cluster serves, a new request is refused at once (503 with
 //!   `Retry-After`). Nothing is queued while the pool is down.
@@ -50,7 +50,7 @@ pub const BATCH_KEEPS_FREE: u32 = 1;
 /// Requests waiting at once; past this a new one is told the pool is busy.
 pub const MAX_QUEUE: usize = 64;
 /// How long an accepted request waits for a slot, reforms included: as
-/// long as it takes (operator, 2026-11-26). A copy that loads for forty
+/// long as it takes. A copy that loads for forty
 /// minutes answers after forty minutes; the client may hang up.
 pub const MAX_WAIT: Duration = hyverk_pool::NO_LIMIT;
 /// Attempts on a cluster that failed before answering.
@@ -178,7 +178,7 @@ impl KeyStore {
 
 pub static KEYS: LazyLock<KeyStore> = LazyLock::new(|| {
     let path = std::env::var_os("HYVERK_API_KEYS_FILE").filter(|p| !p.is_empty()).map(Into::into);
-    KeyStore::new(include_str!("../api-keys.txt"), path)
+    KeyStore::new(include_str!(env!("HYVERK_API_KEYS_SRC")), path)
 });
 
 /// Wait until no front-door request is queued or running, or `limit`
@@ -314,7 +314,7 @@ struct QueueState {
     /// Keys with a running cap of their own (the demo, POOL39).
     active_caps: std::collections::HashMap<String, u32>,
     /// Keys whose waiting requests take a free slot before anyone else's
-    /// (the try-it page, operator 2026-11-30: a person trying it goes
+    /// (the try-it page: a person trying it goes
     /// ahead of batch work; nothing running is cut).
     priority: std::collections::HashSet<String>,
     len: usize,
@@ -787,7 +787,7 @@ pub(crate) async fn serve(s: AppState, holder: String, plan: KeyPlan, body: Byte
         // An issued key bound to a wallet (POOL47): no free tier and no
         // daily quota; the wallet's balance is the limit.
         let b = s.hub.ledger.balance(&wallet);
-        // Our own consumers never stop (operator: "que nada se pare"): a
+        // Internal consumers never stop: a
         // key marked `overdraft` is served in the red, uncapped, and the
         // wallet carries the debt. Any other bound key stops at zero.
         if !s.hub.ledger.may_overdraw(holder) {
@@ -1246,7 +1246,7 @@ mod tests {
 
     /// POOL39: the demo key runs one request at a time while others pass.
     /// The try-it page shows this place while every slot is busy
-    /// (operator, 2026-11-30: queue, never refuse for being busy).
+    /// (queue, never refuse for being busy).
     #[test]
     fn a_waiting_request_knows_its_place() {
         let q = Queue::default();
@@ -1260,7 +1260,7 @@ mod tests {
         assert_eq!(q.position(DEMO_HOLDER, d.id), 1);
     }
 
-    /// Operator, 2026-11-30: 30 batch requests wait, a person tries the
+    /// 30 batch requests wait, a person tries the
     /// page: the try goes first when a slot frees. Without priority
     /// (negative control) it waits its round-robin turn behind the batch key.
     #[test]
@@ -1302,7 +1302,7 @@ mod tests {
         assert!(!retry_elsewhere(StatusCode::OK, &marked));
     }
 
-    /// No time limit on a request (operator, 2026-11-26): a request an hour
+    /// No time limit on a request: a request an hour
     /// or a day into its wait still has the whole allowance. Negative
     /// control: the budget is still one total, not per attempt, so it
     /// shrinks by what the request has already used.
@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn the_shipped_key_file_parses() {
         // Every non-comment line of the real file must be a valid entry.
-        let text = include_str!("../api-keys.txt");
+        let text = include_str!(env!("HYVERK_API_KEYS_SRC"));
         let lines = text.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).count();
         assert_eq!(parse_keys(text).len(), lines);
     }

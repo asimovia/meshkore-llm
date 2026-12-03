@@ -114,7 +114,7 @@ const WRITE_BUFFER: usize = 8 * 1024 * 1024;
 /// Free space kept on top of a download: 2 GiB plus 2% of the file.
 const SPACE_MARGIN: u64 = 2 * GIB;
 /// Attempts per URL while a download keeps breaking mid-stream: no limit
-/// (operator, 2026-11-26). It resumes from its `.part` each time, after
+///. It resumes from its `.part` each time, after
 /// a pause that grows to a minute. A source that refuses (404, a blocked
 /// network, a hash that does not match) is left at once, as before.
 const ATTEMPTS_PER_URL: u32 = u32::MAX;
@@ -808,7 +808,7 @@ impl ModelStore {
 /// whole disk chosen in the app (5 % steps), else pool.toml's
 /// `max_disk_gb`, and in every case no more than what leaves the system
 /// its margin free: 10 % of the disk, at least 20 GB and at most 50 GB
-/// (operator, 2026-12-02), even on a machine given 90 %.
+///, even on a machine given 90 %.
 static APP_PCT: AtomicU64 = AtomicU64::new(0);
 static FILE_LIMIT_GB: AtomicU64 = AtomicU64::new(0);
 const GB: u64 = 1_000_000_000;
@@ -1463,7 +1463,7 @@ mod tests {
     }
 
     /// The cap is the owner's share of the disk, never past the system's
-    /// margin: 10 % of the disk, between 20 and 50 GB (operator, 12-02).
+    /// margin: 10 % of the disk, between 20 and 50 GB.
     #[test]
     fn the_cap_keeps_the_system_margin() {
         let tb = 1_000 * GB;
