@@ -319,6 +319,8 @@ pub struct Engine {
     stop: Option<oneshot::Sender<()>>,
     exited: watch::Receiver<Option<String>>,
     task: tokio::task::JoinHandle<()>,
+    /// Keeps the process confined; dropped after the process is stopped.
+    _jail: Option<super::sandbox::Jail>,
 }
 
 impl Engine {
@@ -356,6 +358,7 @@ impl Engine {
         lower_priority(&mut cmd);
         let child = cmd.spawn()?;
         info!(generation, role, pid = child.id(), program = %program.display(), "Engine started");
+        let jail = super::sandbox::confine_child(&child, role);
         let pid_file = log_path.with_extension("pid");
         if let Some(pid) = child.id() {
             let _ = std::fs::write(&pid_file, pid.to_string());
@@ -367,7 +370,7 @@ impl Engine {
             supervise(child, stop_rx, exit_tx, role).await;
             let _ = std::fs::remove_file(&pid_file);
         });
-        Ok(Self { generation, role, stop: Some(stop_tx), exited: exit_rx, task })
+        Ok(Self { generation, role, stop: Some(stop_tx), exited: exit_rx, task, _jail: jail })
     }
 
     /// `Some(reason)` once the process has exited.

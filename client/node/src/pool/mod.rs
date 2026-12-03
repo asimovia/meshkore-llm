@@ -27,6 +27,7 @@ pub mod memory;
 pub mod models;
 pub mod p2p;
 pub mod power;
+pub mod sandbox;
 pub mod seed;
 pub mod session;
 pub mod source_update;
