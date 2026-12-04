@@ -4,10 +4,10 @@
 # Prints the folder holding llama-server, ggml-rpc-server and their dylibs.
 # Cached per tag and patch: a second run builds nothing.
 #
-#   scripts/build-llama-macos.sh            # LLAMA_BUILD defaults to b12606
+#   scripts/build-llama-macos.sh            # LLAMA_BUILD defaults to b12977
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LLAMA_BUILD="${LLAMA_BUILD:-b12606}"
+LLAMA_BUILD="${LLAMA_BUILD:-b12977}"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/hyverk"
 PATCH="$ROOT/packaging/llama.cpp/meshkore-$LLAMA_BUILD.patch"
 [ -f "$PATCH" ] || { echo "no patch for $LLAMA_BUILD at $PATCH" >&2; exit 1; }

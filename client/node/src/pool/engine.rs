@@ -27,6 +27,9 @@ const KV_CACHE_TYPE: &str = "q8_0";
 pub struct Binaries {
     pub server: PathBuf,
     pub rpc: PathBuf,
+    /// The llama.cpp build number of these engines (POOL15), when it could
+    /// be read: the hub plans a copy only from nodes on one build.
+    pub build: Option<u32>,
 }
 
 /// Beside the engines of a packaged build: `<sha256>  <file name>` per
@@ -94,8 +97,61 @@ impl Binaries {
         for exe in [&server, &rpc] {
             check_pin(exe, packaged)?;
         }
-        Ok(Self { server, rpc })
+        let build = engine_build(&server);
+        Ok(Self { server, rpc, build })
     }
+}
+
+/// The build number of the engine at `server` (POOL15): the packaging
+/// scripts write it to `VERSION` beside the engines (`b12977`); a source
+/// build is asked with `--version`.
+fn engine_build(server: &Path) -> Option<u32> {
+    let dir = server.parent().unwrap_or(Path::new("."));
+    if let Some(b) = std::fs::read_to_string(dir.join(VERSION_FILE)).ok().and_then(|t| parse_build(&t)) {
+        return Some(b);
+    }
+    let out = std::process::Command::new(server)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let b = parse_build(&text);
+    if b.is_none() {
+        warn!("Could not read the engine's build number");
+    }
+    b
+}
+
+/// `b12977` (a `VERSION` file), `version: 1.1.1 (build 12977, commit ...)`
+/// (current `--version`) or `version: 12606 (abcdef0)` (older builds).
+pub fn parse_build(text: &str) -> Option<u32> {
+    let digits = |s: &str| -> Option<u32> {
+        let n: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        n.parse().ok().filter(|n| *n > 0)
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix('b') {
+            if let Some(n) = digits(rest).filter(|_| rest.chars().all(|c| c.is_ascii_digit())) {
+                return Some(n);
+            }
+        }
+        if let Some(i) = line.find("build ") {
+            if let Some(n) = digits(&line[i + 6..]) {
+                return Some(n);
+            }
+        }
+        if let Some(rest) = line.strip_prefix("version: ") {
+            let word = rest.split_whitespace().next().unwrap_or_default();
+            if word.chars().all(|c| c.is_ascii_digit()) {
+                if let Some(n) = digits(word) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `exe` matches the pin beside it. Required in a packaged build; from
@@ -238,6 +294,22 @@ pub struct HeadSpec {
     pub split_bytes: Vec<u64>,
     pub context: u32,
     pub parallel: u32,
+    /// A multi-token-prediction head for this model (POOL76 bake-off), run
+    /// on the head's own device as the draft for speculative decoding.
+    pub draft: Option<PathBuf>,
+}
+
+/// How many tokens the MTP draft proposes per step: 2 keeps acceptance near
+/// 0.7 on Qwen4 (reported 0.89 at 1, 0.68 at 2).
+const DRAFT_N_MAX: u32 = 2;
+
+/// The MTP head an operator placed beside a model to try speculative
+/// decoding: `<model id>.mtp.gguf` in the model's folder. Off unless that
+/// file is there; it belongs to that one model, so another model never
+/// picks it up.
+pub fn mtp_draft_for(model_path: &Path, model_id: &str) -> Option<PathBuf> {
+    let p = model_path.parent()?.join(format!("{model_id}.mtp.gguf"));
+    p.is_file().then_some(p)
 }
 
 /// Devices on the head's route: the local one, then `RPC0..` numbered in
@@ -308,6 +380,20 @@ pub fn head_args(h: &HeadSpec) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(","),
         );
+    }
+    if let Some(draft) = &h.draft {
+        // The draft runs on the head's own device: each proposed token must
+        // not cost a round trip of its own to a worker.
+        args.extend([
+            "--spec-type".into(),
+            "draft-mtp".into(),
+            "-md".into(),
+            draft.to_string_lossy().into(),
+            "-devd".into(),
+            h.local_device.clone(),
+            "--spec-draft-n-max".into(),
+            DRAFT_N_MAX.to_string(),
+        ]);
     }
     args
 }
@@ -543,6 +629,30 @@ pub async fn wait_healthy(engine: &Engine, base_url: &str, timeout: Duration) ->
 mod tests {
     use super::*;
 
+    #[test]
+    fn reads_the_engine_build() {
+        assert_eq!(parse_build("b12977\n"), Some(12977));
+        assert_eq!(
+            parse_build("ggml_cuda_init: found 1 CUDA devices\nversion: 1.1.1 (build 12977, commit 1579b02)\nbuilt with MSVC"),
+            Some(12977)
+        );
+        assert_eq!(parse_build("version: 12606 (abcdef0)\nbuilt with clang"), Some(12606));
+        // Negative controls: a semver alone, a stray "b" word, nothing.
+        assert_eq!(parse_build("version: 1.1.1\n"), None);
+        assert_eq!(parse_build("built with clang\nbad"), None);
+        assert_eq!(parse_build(""), None);
+    }
+
+    #[test]
+    fn a_packaged_engine_reports_its_version_file() {
+        let dir = std::env::temp_dir().join(format!("hyverk-build-{}", std::process::id()));
+        engines(&dir, None);
+        std::fs::write(dir.join(VERSION_FILE), "b12977\n").unwrap();
+        let b = Binaries::locate_in(Some(&dir), &[], false).unwrap();
+        assert_eq!(b.build, Some(12977));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn engines(dir: &Path, pins: Option<&str>) {
         std::fs::create_dir_all(dir).unwrap();
         for n in ["llama-server", "ggml-rpc-server"] {
@@ -621,7 +731,34 @@ mod tests {
             split_bytes: (0..=peers as u64).map(|i| (i + 1) * 1024 * MIB).collect(),
             context: 32768,
             parallel: 2,
+            draft: None,
         }
+    }
+
+    /// POOL76: an MTP head beside the model turns on speculative decoding,
+    /// drafted on the head's own device. Negative controls: no file, or a
+    /// file named for another model, leaves the arguments as before.
+    #[test]
+    fn an_mtp_head_beside_the_model_drafts_on_the_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("qwen4-35b-a3b-q8_0.gguf");
+        std::fs::write(&model, b"m").unwrap();
+        assert_eq!(mtp_draft_for(&model, "qwen4-35b-a3b-q8"), None);
+        std::fs::write(dir.path().join("other-model.mtp.gguf"), b"d").unwrap();
+        assert_eq!(mtp_draft_for(&model, "qwen4-35b-a3b-q8"), None, "another model's head is ignored");
+        let mtp = dir.path().join("qwen4-35b-a3b-q8.mtp.gguf");
+        std::fs::write(&mtp, b"d").unwrap();
+        assert_eq!(mtp_draft_for(&model, "qwen4-35b-a3b-q8"), Some(mtp.clone()));
+
+        let plain = head_args(&head(2));
+        assert!(!plain.contains(&"--spec-type".to_string()));
+        let mut h = head(2);
+        h.draft = Some(mtp.clone());
+        let args = head_args(&h);
+        assert_eq!(value_after(&args, "--spec-type"), Some("draft-mtp"));
+        assert_eq!(value_after(&args, "-md"), Some(mtp.to_string_lossy().as_ref()));
+        assert_eq!(value_after(&args, "-devd"), Some("MTL0"));
+        assert_eq!(value_after(&args, "--spec-draft-n-max"), Some("2"));
     }
 
     fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

@@ -60,7 +60,17 @@ pub struct ModelSpec {
     /// head disk, which the model files already take.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub head_mapped_bytes: u64,
+    /// The oldest llama.cpp build that loads this model (its architecture
+    /// landed then, POOL15/POOL76): `12969` for Qwen4. 0: any build the
+    /// pool runs. A copy is only planned on nodes whose engine is at least
+    /// this build.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub min_engine_build: u32,
     pub files: Vec<ModelFile>,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -229,6 +239,12 @@ impl Catalog {
     pub fn get(&self, id: &str) -> Option<&ModelSpec> {
         self.models.iter().find(|m| m.id == id)
     }
+
+    /// The models an engine of `build` loads (POOL15): what placement may
+    /// plan on a group of nodes on that build.
+    pub fn for_engine(&self, build: u32) -> Self {
+        Self { models: self.models.iter().filter(|m| m.min_engine_build <= build).cloned().collect() }
+    }
 }
 
 #[cfg(test)]
@@ -359,5 +375,21 @@ mod tests {
             .replace("\"ABC\"", &format!("\"{}\"", "a".repeat(64)))
             .replace("x.gguf", "../etc/passwd");
         assert!(Catalog::parse(&traversal).is_err());
+    }
+
+    /// POOL15/POOL76: Qwen4 needs an engine from b12969 on; an engine of
+    /// the old pin (b12606) is never offered it, and still gets every
+    /// model it loads. Negative control: the new pin gets the Qwen4 rungs.
+    #[test]
+    fn qwen4_rungs_need_a_new_engine() {
+        let c = Catalog::with_pending();
+        let qwen4: Vec<&ModelSpec> = c.ranked().iter().filter(|m| m.id.starts_with("qwen4-")).collect();
+        assert!(!qwen4.is_empty());
+        assert!(qwen4.iter().all(|m| m.min_engine_build >= 12969 && m.head_mapped_bytes == 21_760_487_424));
+        let old = c.for_engine(crate::protocol::LEGACY_ENGINE_BUILD);
+        assert!(old.ranked().iter().all(|m| !m.id.starts_with("qwen4-")));
+        assert_eq!(old.ranked().len(), c.ranked().len() - qwen4.len());
+        let new = c.for_engine(12977);
+        assert_eq!(new.ranked().len(), c.ranked().len());
     }
 }

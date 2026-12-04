@@ -56,3 +56,69 @@ urls = [
   "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf",
   "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00004-of-00004.gguf",
 ]
+
+# 2026-12-04 (POOL76): Qwen4-35B-A3B, the first open Qwen4 size. Same
+# llama.cpp graph as Qwen3.8-Flash-Next (arch `qwen4exp`), so it needs the
+# engine that knows its vocabulary and template: b12969 or later
+# (min_engine_build; the pool pins b12977). 35B total, 3B active, plus a
+# 20B-entry n-gram table (per_layer_token_embd, Q8_0 in every quant,
+# 21.76 GB) that stays mapped on the head like the 125B's: resident it is
+# ~34 GB of layers at Q8_0, about the Qwen3.6 Q8_0. Files from ggml-org
+# (the llama.cpp maintainers' own conversion).
+#
+# head_bytes: token_embd plus 2 GiB for the n-gram table's page cache.
+# overhead_pct at 32768 x 2: 10 of 40 layers are attention (2 KV heads x
+# 256+256, q8_0) ~0.7 GB, DeltaNet state small, compute buffers ~1 GB per
+# device incl. a 248K-vocab logits buffer: ~4 GB over ~34 GB, 15% kept
+# like Qwen3.6 until measured on the pool.
+#
+# Ranks are provisional (just above the Qwen3.6 rungs they would replace):
+# the ladder rule says it must beat the rung below on our own prompts.
+
+[[model]]
+id = "qwen4-35b-a3b-q8"
+name = "Qwen4 35B-A3B (Q8_0)"
+rank = 32
+license = "Apache-2.0"
+params_total_b = 35.0
+params_active_b = 3.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+head_bytes = 2687827968
+head_mapped_bytes = 21760487424
+min_engine_build = 12969
+
+[[model.files]]
+name = "qwen4-35b-a3b-q8_0.gguf"
+bytes = 59402710432
+sha256 = "346e63634df663c8356105ced2f1df51d477f6327b7e5591fb293fca817d23b0"
+urls = [
+  "https://data.meshkore.com/models/qwen4-35b-a3b-q8_0.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen4-35b-a3b-q8_0.gguf",
+  "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q8_0.gguf",
+]
+
+[[model]]
+id = "qwen4-35b-a3b-q6"
+name = "Qwen4 35B-A3B (Q6_K)"
+rank = 27
+license = "Apache-2.0"
+params_total_b = 35.0
+params_active_b = 3.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+head_bytes = 2564661248
+head_mapped_bytes = 21760487424
+min_engine_build = 12969
+
+[[model.files]]
+name = "qwen4-35b-a3b-q6_k.gguf"
+bytes = 51009596832
+sha256 = "6c23a97a50f2b56600118e494c5c9737aeb34f60212c33c5cc85ce2b52b63888"
+urls = [
+  "https://data.meshkore.com/models/qwen4-35b-a3b-q6_k.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen4-35b-a3b-q6_k.gguf",
+  "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q6_K.gguf",
+]

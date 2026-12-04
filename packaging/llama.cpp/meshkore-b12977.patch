@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index e4a84cb..78f07ee 100644
+index fe1a602..5d4ac42 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -865,6 +865,45 @@ static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_ten
+@@ -1001,6 +1001,45 @@ static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_ten
      return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
  }
  
@@ -45,51 +45,27 @@ index e4a84cb..78f07ee 100644
 +    return fnv_hash((const uint8_t *)data, size);
 +}
 +
- static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
-     rpc_tensor rpc_tensor = serialize_tensor(tensor);
-@@ -875,7 +914,8 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
-         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
-         request->tensor = rpc_tensor;
-         request->offset = offset;
--        request->hash = fnv_hash((const uint8_t*)data, size);
-+        bool remote_only = false;
-+        request->hash = rpc_tensor_hash(tensor, data, offset, size, &remote_only);
-         rpc_msg_set_tensor_hash_rsp response;
-         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
-         LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
-@@ -884,6 +924,9 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
-             // the server has the same data, no need to send it
-             return;
-         }
-+        if (remote_only) {
-+            GGML_ABORT("RPC worker lacks tensor %s, which this head does not hold", tensor->name);
-+        }
-         // the server has no cache entry for this tensor - ask it to save one
-         cache_flag = 1;
+ // true if the server loaded the data from its cache; on a miss, cache_flag asks it to cache the data sent next
+ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_tensor * tensor, const rpc_tensor & wire,
+                                       const void * data, size_t offset, size_t size, uint8_t & cache_flag) {
+@@ -1009,10 +1048,14 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
+         return false;
      }
-@@ -1184,7 +1227,8 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
-         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
-         request->tensor = rpc_tensor;
-         request->offset = offset;
--        request->hash = fnv_hash((const uint8_t*)data, size);
-+        bool remote_only = false;
-+        request->hash = rpc_tensor_hash(tensor, data, offset, size, &remote_only);
-         rpc_msg_set_tensor_hash_rsp response;
-         // TODO: make this async
-         ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), nullptr, 0, &response, sizeof(response));
-@@ -1194,6 +1238,9 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
-             // the server has the same data, no need to send it
-             return;
-         }
-+        if (remote_only) {
-+            GGML_ABORT("RPC worker lacks tensor %s, which this head does not hold", tensor->name);
-+        }
-         // the server has no cache entry for this tensor - ask it to save one
-         cache_flag = 1;
-     }
+     // TODO: make this async
+-    const rpc_msg_set_tensor_hash_req request = { wire, offset, fnv_hash((const uint8_t *) data, size) };
++    bool remote_only = false;
++    const rpc_msg_set_tensor_hash_req request = { wire, offset, rpc_tensor_hash(tensor, data, offset, size, &remote_only) };
+     const auto response = dispatcher.call<RPC_CMD_SET_TENSOR_HASH>(request);
+     LOG_DBG2("[%s] tensor: %s, hash: 0x%" PRIx64 ", cache: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+              request.hash, response.result ? "hit" : "miss");
++    if (!response.result && remote_only) {
++        GGML_ABORT("RPC worker lacks tensor %s, which this head does not hold", tensor->name);
++    }
+     cache_flag = response.result ? 0 : 1;
+     return response.result != 0;
+ }
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 808fb44..b6211d3 100644
+index ca75d58..d8e9728 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -11,6 +11,7 @@
@@ -100,7 +76,7 @@ index 808fb44..b6211d3 100644
  #include <future>
  #include <regex>
  #include <unordered_set>
-@@ -1793,6 +1794,30 @@ bool llama_model_loader::load_all_data(
+@@ -1879,6 +1880,30 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  

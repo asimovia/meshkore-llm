@@ -22,7 +22,7 @@ updated: 2026-11-27
   there is no direct path, keeps the credits ledger, serves the monitor, the
   docs, `/try` and the agent card.
 - **Node:** `hyverk-node` (CLI) or the desktop app (Tauri) on macOS and
-  Windows. Runs llama.cpp b12606 (`llama-server` head, `ggml-rpc-server`
+  Windows. Runs llama.cpp b12977 (`llama-server` head, `ggml-rpc-server`
   workers) on loopback and an OpenAI-compatible API on `127.0.0.1:17080`.
   Updates itself every ~10 min from our signed manifests; downloads the model
   the hub orders from R2 (`data.meshkore.com`).

@@ -90,11 +90,11 @@ message when the disk is short.
 ### 1. Get llama.cpp
 
 All members of a split must run the same llama.cpp build: the RPC wire
-format changes between versions. The pool pins release **b12606**. Use the
+format changes between versions. The pool pins release **b12977**. Use the
 official build for the machine; do not build another version.
 
 ```bash
-B=b12606
+B=b12977
 mkdir -p ~/.hyverk/engines && cd ~/.hyverk/engines
 # Apple silicon:
 curl -fL https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin-macos-arm64.tar.gz | tar -xz --strip-components 1
@@ -106,7 +106,7 @@ curl -fL https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin
 ./llama-server --list-devices
 ```
 
-`--version` must say `build 12606`. `--list-devices` must show a GPU
+`--version` must say `build 12977`. `--list-devices` must show a GPU
 (`MTL0`, `CUDA0` or `Vulkan0`); the node lends the first one listed.
 
 ### 2. Build the node

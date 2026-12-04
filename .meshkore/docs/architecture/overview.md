@@ -46,7 +46,7 @@ on three machines; the live state and versions are in
   LLM.app" on macOS).
   - Measures the machine and lends a share of GPU or unified memory.
   - Downloads only from `data.meshkore.com` and verifies sha256.
-  - Runs pinned llama.cpp b12606 engines: `llama-server` as head and
+  - Runs pinned llama.cpp b12977 engines: `llama-server` as head and
     `ggml-rpc-server` as worker.
   - Serves the owner a free OpenAI API on `127.0.0.1:17080`.
   - Updates itself from signed releases.

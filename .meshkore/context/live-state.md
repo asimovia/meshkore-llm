@@ -38,24 +38,47 @@ CUDA GPU, Windows).
   links. Join docs and `llms.txt` (`c5736cf`) give the Linux and Windows
   one-command installs.
 
-## Release 0.1.39 (prepared, built from the Mac)
+## Release 0.1.40 (engine b12977 + Qwen4; supersedes the unpublished 0.1.39)
 
-`tauri.conf.json` is at 0.1.39. Content: end-to-end node links (POOL65),
-Windows engines confined in a job object (POOL68 phase 2). Wire change is
-additive (`e2e` defaults to false, no `deny_unknown_fields`), so hub and
-node can go in either order; the order below keeps one change live at a
-time.
+`tauri.conf.json` is at 0.1.40. 0.1.39 was built and signed on the Mac but
+never published; do not publish it. 0.1.40 carries everything 0.1.39 had
+(end-to-end node links, POOL65; Windows engines in a job object, POOL68
+phase 2) plus:
+- **Engine llama.cpp b12977** (Qwen4 support). RPC protocol 11: a b12977
+  node and a b12606 node cannot share a copy.
+- **POOL15:** the node reports its engine build; the hub plans each build
+  apart and offers a build only the models it loads.
+- **MTP opt-in** on the head (`<model id>.mtp.gguf` beside the model).
 
-1. Hub deploy (W1 §3) from a clean `llm` origin/main. Check `/pool/v1/status`
-   is `serving` and Try answers.
-2. Node 0.1.39 (W1 §2–2b): signed and notarized dmg and tarballs on the
-   Mac; Linux packages; the Windows setup from the CI `desktop` run plus
-   `scripts/package-node-windows.ps1` on the worker PC.
-3. Canary (W1 §2a) on one machine; then manifests last.
-4. E2E check: with two 0.1.39 nodes in a copy, the hub log shows the link
-   offered with `e2e`, and a real request answers.
-5. Windows check: on the worker PC, the engine process shows in a job
-   object (Process Explorer, or a child process it spawns is refused).
+**Order is not optional this time:**
+
+1. Hub deploy (W1 §3) from a clean `llm` origin/main, **before any 0.1.40
+   node**. Without the build grouping, an old hub would put a b12977 node
+   in a copy with b12606 nodes and the copy would never load. Check
+   `/pool/v1/status` is `serving` (nothing changes while every node is on
+   b12606) and Try answers.
+2. Patched macOS engine: `scripts/build-llama-macos.sh` (b12977, applies
+   `meshkore-b12977.patch`), then node 0.1.40 (W1 §2–2b) on every
+   platform; the Windows engines come from the official b12977 zip.
+3. Canary on the worker PC first: it is outside the serving copy, so the
+   Macs keep serving on b12606. Its admin row must show `llama.cpp b12977`.
+4. Then the Macs, with `HYVERK_UPDATE_GAP_OK=1` (already set): while one
+   Mac is on each build there is one reload gap (POOL75 "engine change
+   without POOL28"); the copy re-forms on b12977 once both are updated.
+5. Checks: E2E links offered with `e2e`; the PC's engine in a job object;
+   every node's admin row shows b12977; a real request answers.
+6. Measure (decision 2026-12-04-engine-b12977-and-faster-engine): b12606
+   vs b12977 on the same model, then Qwen4 Q8_0 with and without MTP.
+
+**Before step 2, put Qwen4 in the release.** A node runs only models in
+its own compiled catalog (`session.rs`, "not in this node's catalog"), so
+Qwen4 left out of 0.1.40 means another node release. Upload
+`qwen4-35b-a3b-q8_0.gguf` and `qwen4-35b-a3b-q6_k.gguf` to R2 `models/`
+(S3 multipart, keys in the credentials catalog; from a machine with a fast
+link), check both sha256 by reading back from `data.meshkore.com`, then
+move the two entries from `catalog-pending.toml` to `catalog.toml`. The
+hub keeps serving the 125B / Qwen3.6 until the operator pins a Qwen4 rung
+or the 125B stops fitting.
 
 ## Next steps to the 125B
 

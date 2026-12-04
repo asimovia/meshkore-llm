@@ -16,13 +16,13 @@ head reach a worker's RPC server without the hub.
 
 Every node needs `llama-server` and `ggml-rpc-server` from the same build on
 every member (the RPC wire format changes between versions). The pool pins
-the official release **b12606**; the desktop packages bundle it, and
+the official release **b12977**; the desktop packages bundle it, and
 `server/pool-hub/site/docs/join.md` step 1 lists the archive per platform.
 Homebrew builds usually ship without RPC.
 
 ```bash
 mkdir -p ~/.hyverk/engines && cd ~/.hyverk/engines
-curl -fL https://github.com/ggml-org/llama.cpp/releases/download/b12606/llama-b12606-bin-macos-arm64.tar.gz | tar -xz --strip-components 1
+curl -fL https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-bin-macos-arm64.tar.gz | tar -xz --strip-components 1
 ```
 
 Moving the pin means a new desktop release too: `LLAMA_BUILD` in

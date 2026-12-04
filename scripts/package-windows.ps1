@@ -13,7 +13,7 @@
 # the app, the node and both installers.
 $ErrorActionPreference = "Stop"
 
-$LlamaBuild = if ($env:LLAMA_BUILD) { $env:LLAMA_BUILD } else { "b12606" }
+$LlamaBuild = if ($env:LLAMA_BUILD) { $env:LLAMA_BUILD } else { "b12977" }
 $Triple = "x86_64-pc-windows-msvc"
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..")
 $Tray = Join-Path $Root "client\tray"

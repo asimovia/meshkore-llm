@@ -26,7 +26,7 @@ for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
   [ -n "${!v:-}" ] || unset "$v"
 done
 
-LLAMA_BUILD="${LLAMA_BUILD:-b12606}"
+LLAMA_BUILD="${LLAMA_BUILD:-b12977}"
 TRIPLE=aarch64-apple-darwin
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRAY="$ROOT/client/tray"

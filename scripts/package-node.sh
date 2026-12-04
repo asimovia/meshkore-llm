@@ -33,7 +33,7 @@ for v in APPLE_SIGNING_IDENTITY NOTARY_PROFILE; do
   [ -n "${!v:-}" ] || unset "$v"
 done
 
-LLAMA_BUILD="${LLAMA_BUILD:-b12606}"
+LLAMA_BUILD="${LLAMA_BUILD:-b12977}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/hyverk"
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/client/tray/src-tauri/tauri.conf.json")"

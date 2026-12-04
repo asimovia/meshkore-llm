@@ -312,9 +312,25 @@ pub struct HostCaps {
     /// free (2026-11-26). Older nodes leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_ram_bytes: Option<u64>,
+    /// The llama.cpp build number of its engines (`12977` for `b12977`,
+    /// POOL15). llama.cpp RPC changes its wire format between builds, so a
+    /// copy is only formed from nodes on one build. Nodes before 0.1.40 leave
+    /// it out; every packaged one of them runs [`LEGACY_ENGINE_BUILD`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_build: Option<u32>,
 }
 
+/// The engine build every node before 0.1.40 shipped (POOL15): a node that
+/// does not report one is taken to run it.
+pub const LEGACY_ENGINE_BUILD: u32 = 12606;
+
 impl HostCaps {
+    /// The engine build this node runs, [`LEGACY_ENGINE_BUILD`] when it
+    /// does not say.
+    pub fn engine_build_or_legacy(caps: Option<&HostCaps>) -> u32 {
+        caps.and_then(|c| c.engine_build).unwrap_or(LEGACY_ENGINE_BUILD)
+    }
+
     /// Bound what a stranger's node may put on the public monitor: short,
     /// printable text only.
     pub fn sanitized(mut self) -> Self {
@@ -679,7 +695,7 @@ mod tests {
         old["host"] = serde_json::to_value(crate::budget::HostMemory { total_ram_bytes: 1, accelerator: crate::budget::Accelerator::AppleUnified }).unwrap();
         let h: Hello = serde_json::from_value(old).unwrap();
         assert!(h.caps.is_none());
-        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5), free_ram_bytes: None, share_only_head: None }.sanitized();
+        let c = HostCaps { gpu: Some("\u{1b}[31m".into()), cpu: Some("  Apple M5 Pro  ".into()), cpu_cores: Some(0), os_version: None, disk_free_bytes: Some(5), free_ram_bytes: None, share_only_head: None, engine_build: None }.sanitized();
         assert_eq!(c.gpu, Some("[31m".into()), "control characters dropped");
         assert_eq!(c.cpu.as_deref(), Some("Apple M5 Pro"));
         assert_eq!(c.cpu_cores, None);

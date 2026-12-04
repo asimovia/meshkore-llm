@@ -489,6 +489,8 @@ impl Session {
                 share_only_head: Some(
                     !self.direct && !cfg!(windows) && self.device.is_some() && self.binaries.as_ref().is_some_and(|b| b.holds_share_only()),
                 ),
+                // The hub forms a copy only from one engine build (POOL15).
+                engine_build: self.binaries.as_ref().and_then(|b| b.build),
                 ..super::host::caps(self.store.disk_free_bytes(), Some(self.rt.free_ram_bytes))
             }),
             wallet: self.rt.wallet.read().unwrap().clone(),
@@ -1105,6 +1107,11 @@ impl Session {
                 let key = identity::random_secret();
                 let key_file = self.rt.state_dir.root().join("head.key");
                 engine::write_key_file(&key_file, &key).map_err(|e| e.to_string())?;
+                // Opt-in speculative decoding for the bake-off (POOL76).
+                let draft = super::engine::mtp_draft_for(&model_path, &a.model.id);
+                if let Some(d) = &draft {
+                    info!(model = %a.model.id, draft = %d.display(), "Head drafts with an MTP head");
+                }
                 let spec = HeadSpec {
                     model_path,
                     model_id: a.model.id.clone(),
@@ -1117,6 +1124,7 @@ impl Session {
                     split_bytes: split_bytes.clone(),
                     context: a.model.context,
                     parallel: a.model.parallel,
+                    draft,
                 };
                 let engine = Engine::spawn_with_env(
                     a.generation,
@@ -1213,7 +1221,7 @@ fn check_worker_share(share: u64, ram: u64, gpu_budget: u64, ram_budget: u64) ->
 }
 
 /// Environment for an engine. Over hub links the RPC stream must stay on
-/// the TCP socket the link carries: the b12606 release negotiates RDMA over
+/// the TCP socket the link carries: the b12606 and b12977 releases negotiate RDMA over
 /// Thunderbolt on its own during HELLO, which would move the stream off the
 /// link (and off the tensor seeding) whenever both ends happen to share a
 /// Thunderbolt fabric, and cannot work across the internet anyway. On a

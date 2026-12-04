@@ -1135,6 +1135,8 @@ function boot() {
     add("Free disk when it joined", Number.isFinite(caps.disk_free_bytes) ? `${fmt.gib(caps.disk_free_bytes)} GiB` : "not reported");
     add("Link", n.link ? `${n.link.net || n.link.path}${n.link.rtt_ms ? ` · RTT ${n.link.rtt_ms} ms` : ""}${n.link.ms_per_wait ? ` · ${fmt.num(n.link.ms_per_wait, 0)} ms waited per round trip (network and its compute)` : ""}` : n.role === "head" ? "runs the engine" : "–");
     add("Version", shortVersion(n.version) || "unknown");
+    // POOL15: copies form only among nodes on one engine build; older nodes do not report it and run b12606.
+    add("Engine", caps.engine_build ? `llama.cpp b${caps.engine_build}` : "llama.cpp b12606 (not reported)", "txt");
     const upd = updateLine(n);
     if (upd) add("Updates", upd, "txt");
     // Credits: the hub ledger's account of this machine's key (1 credit = 1 token).

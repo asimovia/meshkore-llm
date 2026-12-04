@@ -801,6 +801,7 @@ mod tests {
             overhead_pct: 0,
             head_bytes: 0,
             head_mapped_bytes: 0,
+            min_engine_build: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights_gib * GIB,
@@ -1491,6 +1492,7 @@ mod pool59_failover {
             overhead_pct: 0,
             head_bytes: 0,
             head_mapped_bytes: 0,
+            min_engine_build: 0,
             files: vec![ModelFile { name: format!("{id}.gguf"), bytes: gib * GIB, sha256: "0".repeat(64), urls: vec![] }],
         }
     }
@@ -1696,5 +1698,29 @@ mod qwen38_slack {
         let full = decide_clusters(&c, &pool(100, false, id), &[], true, &pol);
         assert_eq!(full.start[0].members.len(), 2, "no slack: the two Macs alone");
         assert!(full.start[0].members.iter().any(|m| m.share_bytes * 100 > 37_580_963_840 * 85));
+    }
+
+    /// POOL76: Qwen4-35B-A3B Q8_0 on the machines of today, 15 % slack, no
+    /// RAM layers: its 21.76 GB n-gram table stays mapped on the head, so
+    /// the resident part (~40 GB with overhead) fits the two Macs alone,
+    /// each under 85 %. Negative control: with the table reserved like
+    /// loaded tensors it needs more than the two Macs.
+    #[test]
+    fn qwen4_35b_q8_fits_the_two_macs_with_slack() {
+        let c = Catalog::with_pending();
+        let id = "qwen4-35b-a3b-q8";
+        let pol = Policy::new(DEFAULT_MAX_MEMBERS, Some(id.into())).with_min_members(2);
+        let p = &decide_clusters(&c, &pool(85, false, id), &[], true, &pol).start[0];
+        assert_eq!(p.model_id, id);
+        assert_eq!(p.members.len(), 2, "{p:?}");
+        assert!(!p.contains("pc"));
+        assert!(p.members.iter().all(|m| m.share_bytes * 100 <= 37_580_963_840 * 85));
+
+        let mut loaded = c.get(id).unwrap().clone();
+        loaded.head_bytes += loaded.head_mapped_bytes;
+        loaded.head_mapped_bytes = 0;
+        let only = Catalog::from_models(vec![loaded]).unwrap();
+        let two_macs: Vec<Candidate> = pool(85, false, id).into_iter().filter(|c| c.node_id != "pc").collect();
+        assert_eq!(best_fit(&only, &two_macs, &pol), None);
     }
 }

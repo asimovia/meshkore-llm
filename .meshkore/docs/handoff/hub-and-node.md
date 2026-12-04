@@ -52,7 +52,7 @@ All of it is in this repo (`asimovia/meshkore-llm`, branch `main`).
     `trusted-nodes.txt` lists the nodes admitted as members.
 - `client/node/` is `hyverk-node`. Under `src/pool/`:
   - `session.rs`: the link to the hub; pong timeout 60 s.
-  - `engine.rs`: llama.cpp b12606 `llama-server` and `ggml-rpc-server`,
+  - `engine.rs`: llama.cpp b12977 `llama-server` and `ggml-rpc-server`,
     with pinned sha256.
   - `models.rs`: model store, downloads, `same_files`.
   - `seed.rs`: RPC cache seeding.
@@ -84,7 +84,7 @@ the pool. Nothing deploys it.
   23:53 CET.
   - Macs: the signed app. Headless Macs: `hyverk-node-0.1.32-macos-arm64.tar.gz`.
   - Worker PC: a source build, updated by itself (POOL44).
-- **Engine:** llama.cpp b12606 (Metal on the Macs, CUDA on the PC).
+- **Engine:** llama.cpp b12977 (Metal on the Macs, CUDA on the PC).
 
 ## Hub configuration (production)
 

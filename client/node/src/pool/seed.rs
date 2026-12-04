@@ -39,7 +39,7 @@ use tracing::{debug, info, warn};
 
 /// `HASH_THRESHOLD` in ggml-rpc.cpp: smaller tensors are always sent.
 pub const HASH_THRESHOLD: u64 = 10 * 1024 * 1024;
-/// `RPC_CMD_SET_TENSOR_HASH` in ggml-rpc.cpp (b12606).
+/// `RPC_CMD_SET_TENSOR_HASH` in ggml-rpc.cpp (b12606 and b12977).
 const CMD_SET_TENSOR_HASH: u8 = 7;
 /// A hash request is a few hundred bytes; anything bigger is not one.
 const MAX_HASH_REQ: u64 = 4096;
@@ -504,7 +504,7 @@ pub async fn lay_out_head(
 }
 
 /// The layers devices `first..first + devices` get from llama.cpp's split
-/// (b12606, `llama_model::load_tensors`, every layer offloaded): with the
+/// (b12606 and b12977 alike, `llama_model::load_tensors`, every layer offloaded): with the
 /// `-ts` values made cumulative and normalized, layer `il` of
 /// `0..=n_layer` (`n_layer` is the output layer) goes to the first device
 /// whose cumulative share exceeds `il / (n_layer + 1)`. `split_bytes` are

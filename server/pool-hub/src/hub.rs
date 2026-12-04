@@ -543,9 +543,9 @@ struct Inner {
     /// churn of nodes that do not lend, or that come straight back, never
     /// holds an upgrade or a repack off for good.
     pool_changed_at: Instant,
-    /// Since when the fixed model has not fitted, per trust group
-    /// (trusted, others).
-    fixed_unfit_since: [Option<Instant>; 2],
+    /// Since when the fixed model has not fitted, per planning group
+    /// (trusted or not, engine build).
+    fixed_unfit_since: HashMap<(bool, u32), Instant>,
     /// Fingerprint of that set: ids and what each lends.
     candidate_set: u64,
     benched_until: HashMap<String, Instant>,
@@ -994,7 +994,7 @@ impl PoolHub {
                 next_session: 1,
                 clusters: Vec::new(),
                 pool_changed_at: now,
-                fixed_unfit_since: [None, None],
+                fixed_unfit_since: HashMap::new(),
                 candidate_set: 0,
                 benched_until: HashMap::new(),
                 relay_guests,
@@ -2789,34 +2789,60 @@ impl PoolHub {
         // cannot mix them either, and a copy of strangers that never forms
         // does not hold back a change among trusted nodes.
         let trusted = |id: &str| self.is_trusted(id);
+        // Nodes on different llama.cpp builds are planned apart as well
+        // (POOL15): RPC changes its wire format between builds (b12606
+        // speaks protocol 10, b12977 protocol 11), so a mixed copy never
+        // loads. Each group plans only the models its build loads.
+        let builds: HashMap<String, u32> = inner
+            .nodes
+            .iter()
+            .map(|(id, n)| (id.clone(), hyverk_pool::protocol::HostCaps::engine_build_or_legacy(n.hello.caps.as_ref())))
+            .collect();
+        let build_of = |id: &str| builds.get(id).copied().unwrap_or(hyverk_pool::protocol::LEGACY_ENGINE_BUILD);
+        let cluster_key = |g: &Generation| {
+            let first = g.plan.members.first().map(|m| build_of(&m.node_id)).unwrap_or(hyverk_pool::protocol::LEGACY_ENGINE_BUILD);
+            (g.plan.members.iter().all(|m| trusted(&m.node_id)), first)
+        };
+        let mut groups: Vec<(bool, u32)> = candidates
+            .iter()
+            .map(|c| (trusted(&c.node_id), build_of(&c.node_id)))
+            .chain(inner.clusters.iter().map(cluster_key))
+            .collect();
+        // Trusted first, then the newest build: the order only decides
+        // which group's log lines come first.
+        groups.sort_by(|a, b| b.cmp(a));
+        groups.dedup();
+        inner.fixed_unfit_since.retain(|k, _| groups.contains(k));
         let mut decision = placement::ClusterDecision::default();
         let mut drain: Vec<usize> = Vec::new();
-        for group in [true, false] {
-            let cands: Vec<Candidate> = candidates.iter().filter(|c| trusted(&c.node_id) == group).cloned().collect();
-            let idx: Vec<usize> = (0..inner.clusters.len())
-                .filter(|&i| inner.clusters[i].plan.members.iter().all(|m| trusted(&m.node_id)) == group)
-                .collect();
+        for group in groups {
+            let (_, build) = group;
+            let catalog = self.catalog.for_engine(build);
+            let cands: Vec<Candidate> =
+                candidates.iter().filter(|c| (trusted(&c.node_id), build_of(&c.node_id)) == group).cloned().collect();
+            let idx: Vec<usize> = (0..inner.clusters.len()).filter(|&i| cluster_key(&inner.clusters[i]) == group).collect();
             let plans: Vec<&Plan> = idx.iter().map(|&i| &inner.clusters[i].plan).collect();
-            let slot = usize::from(!group);
-            let since = &mut inner.fixed_unfit_since[slot];
-            if self.cfg.policy.fixed_fits(&self.catalog, &cands) {
-                *since = None;
-            } else if since.is_none() {
-                *since = Some(now);
+            // An engine too old for the fixed model will not load it however
+            // long the pool waits: that group steps down at once.
+            let fixed_loads = self.cfg.policy.fixed_model.as_deref().is_none_or(|id| catalog.get(id).is_some());
+            let fits = fixed_loads && self.cfg.policy.fixed_fits(&catalog, &cands);
+            if fits {
+                inner.fixed_unfit_since.remove(&group);
+            } else {
+                inner.fixed_unfit_since.entry(group).or_insert(now);
             }
-            let step_down = (blocked_by_short && since.is_some())
-                || matches!((self.cfg.fallback_after, *since), (Some(after), Some(t)) if now.duration_since(t) >= after);
+            let since = inner.fixed_unfit_since.get(&group).copied();
+            let step_down = !fixed_loads
+                || (blocked_by_short && since.is_some())
+                || matches!((self.cfg.fallback_after, since), (Some(after), Some(t)) if now.duration_since(t) >= after);
             let policy = self.cfg.policy.clone().with_step_down(step_down);
-            let d = placement::decide_clusters_with(&self.catalog, &cands, &plans, upgrade_allowed, &policy, demand);
+            let d = placement::decide_clusters_with(&catalog, &cands, &plans, upgrade_allowed, &policy, demand);
             let d = placement::ClusterDecision { keep: d.keep.into_iter().map(|k| idx[k]).collect(), start: d.start };
             let (d, draining) = roll_out(inner, &idx, d, &cands);
             let d = self.make_before_break(inner, &idx, d, &cands);
             decision.keep.extend(d.keep);
             decision.start.extend(d.start);
             drain.extend(draining);
-            if self.cfg.trusted.is_none() {
-                break;
-            }
         }
         for (i, g) in inner.clusters.iter_mut().enumerate() {
             g.draining = drain.contains(&i);
@@ -3942,6 +3968,7 @@ mod tests {
             overhead_pct: 0,
             head_bytes: 0,
             head_mapped_bytes: 0,
+            min_engine_build: 0,
             files: vec![ModelFile {
                 name: format!("{id}.gguf"),
                 bytes: weights * GIB,
@@ -4892,7 +4919,13 @@ mod tests {
             ..Default::default()
         };
         let hub = Arc::new(PoolHub::new(cat, cfg));
-        hub.inner.lock().unwrap().fixed_unfit_since = [Some(Instant::now() - Duration::from_secs(400)); 2];
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            let t = Instant::now() - Duration::from_secs(400);
+            for trusted in [true, false] {
+                inner.fixed_unfit_since.insert((trusted, hyverk_pool::protocol::LEGACY_ENGINE_BUILD), t);
+            }
+        }
         let disk = |hub: &PoolHub| {
             for n in hub.inner.lock().unwrap().nodes.values_mut() {
                 n.disk = Some(hyverk_pool::protocol::DiskUse { models_bytes: 0, free_bytes: Some(900 * GIB), limit_bytes: Some(900 * GIB) });
@@ -6871,6 +6904,118 @@ mod tests {
         drop(strangers);
     }
 
+    /// A hub with `old` (any engine) and `new` (needs build 12969, like
+    /// Qwen4), 30 GiB each, and an admit helper that sets the engine build.
+    fn engine_hub() -> (Arc<PoolHub>, impl Fn(&str, u64, Option<u32>) -> FakeNode) {
+        let mut new = spec("new", 20, 30);
+        new.min_engine_build = 12969;
+        let cat = Catalog::from_models(vec![spec("old", 10, 30), new]).unwrap();
+        let hub = Arc::new(PoolHub::new(cat, PoolConfig { upgrade_after: Duration::ZERO, ..PoolConfig::default() }));
+        let h2 = hub.clone();
+        let admit = move |name: &str, gib: u64, build: Option<u32>| {
+            let key = NodeKey::generate();
+            let (tx, rx) = unbounded_channel();
+            let mut h = hello(&key, "nonce-1", name, gib);
+            h.caps.as_mut().unwrap().engine_build = build;
+            let session = h2.admit("nonce-1", h, None, tx).unwrap();
+            FakeNode { key, rx, session }
+        };
+        (hub, admit)
+    }
+
+    fn copies(hub: &PoolHub) -> Vec<(String, Vec<String>)> {
+        let inner = hub.inner.lock().unwrap();
+        inner.clusters.iter().map(|g| (g.model.id.clone(), g.plan.members.iter().map(|m| m.node_id.clone()).collect())).collect()
+    }
+
+    /// POOL15: llama.cpp RPC changes its wire format between builds, so a
+    /// copy never mixes them, and a model is only planned on an engine that
+    /// loads it. A node that does not report a build counts as b12606.
+    /// Negative control: two nodes on one new build do form the copy that
+    /// one old and one new node, with the same memory, cannot.
+    #[test]
+    fn a_copy_never_mixes_engine_builds() {
+        let (hub, admit) = engine_hub();
+        let old = admit("old", 20, None);
+        let new = admit("new", 20, Some(12977));
+        hub.tick();
+        assert!(copies(&hub).is_empty(), "one old and one new engine form no copy: {:?}", copies(&hub));
+        drop((old, new));
+
+        let (hub, admit) = engine_hub();
+        let (a, b) = (admit("a", 20, Some(12977)), admit("b", 20, Some(12977)));
+        hub.tick();
+        let c = copies(&hub);
+        assert_eq!(c.len(), 1, "two nodes on one build form a copy");
+        assert_eq!(c[0].0, "new", "and it runs the model their engine loads");
+        let mut m = c[0].1.clone();
+        m.sort();
+        let mut want = vec![a.id(), b.id()];
+        want.sort();
+        assert_eq!(m, want);
+    }
+
+    /// POOL15: nodes on the old engine still serve what it loads while the
+    /// new ones serve the new model; neither group borrows from the other.
+    #[test]
+    fn each_engine_build_serves_what_it_loads() {
+        let (hub, admit) = engine_hub();
+        let olds = [admit("o1", 20, None), admit("o2", 20, Some(12606))];
+        let news = [admit("n1", 20, Some(12977)), admit("n2", 20, Some(12977))];
+        hub.tick();
+        let mut c = copies(&hub);
+        c.sort();
+        assert_eq!(c.len(), 2, "{c:?}");
+        let ids = |nodes: &[FakeNode]| {
+            let mut v: Vec<String> = nodes.iter().map(|n| n.id()).collect();
+            v.sort();
+            v
+        };
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        assert_eq!(c[0].0, "new");
+        assert_eq!(sorted(c[0].1.clone()), ids(&news));
+        assert_eq!(c[1].0, "old", "the old engine never gets the model it cannot load");
+        assert_eq!(sorted(c[1].1.clone()), ids(&olds));
+    }
+
+    /// POOL15: with a fixed model the old engine cannot load, the old group
+    /// steps down at once (waiting never fixes an engine), while the new
+    /// group runs the fixed model.
+    #[test]
+    fn a_fixed_model_too_new_for_an_engine_steps_that_group_down_at_once() {
+        let mut new = spec("new", 20, 30);
+        new.min_engine_build = 12969;
+        let cat = Catalog::from_models(vec![spec("old", 10, 30), new]).unwrap();
+        let cfg = PoolConfig {
+            policy: Policy::new(DEFAULT_MAX_MEMBERS, Some("new".into())),
+            fallback_after: Some(Duration::from_secs(3600)),
+            upgrade_after: Duration::ZERO,
+            ..PoolConfig::default()
+        };
+        let hub = Arc::new(PoolHub::new(cat, cfg));
+        let admit = |name: &str, build: Option<u32>| {
+            let key = NodeKey::generate();
+            let (tx, rx) = unbounded_channel();
+            let mut h = hello(&key, "nonce-1", name, 20);
+            h.caps.as_mut().unwrap().engine_build = build;
+            let session = hub.admit("nonce-1", h, None, tx).unwrap();
+            FakeNode { key, rx, session }
+        };
+        let _olds = [admit("o1", None), admit("o2", None)];
+        hub.tick();
+        let c = copies(&hub);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].0, "old", "the old engine serves what it loads, without waiting an hour");
+        let _news = [admit("n1", Some(12977)), admit("n2", Some(12977))];
+        hub.tick();
+        let mut models: Vec<String> = copies(&hub).into_iter().map(|(m, _)| m).collect();
+        models.sort();
+        assert_eq!(models, vec!["new".to_string(), "old".to_string()]);
+    }
+
     /// ESC-3 with SEC-1: the rolling repack stays inside each trust group.
     /// No step of it puts a stranger in a copy with trusted nodes, and a
     /// copy of strangers that never comes up does not hold the trusted
@@ -7239,6 +7384,7 @@ mod tests {
             share_only_head: None,
             disk_free_bytes: Some(120 * GIB),
             free_ram_bytes: None,
+            engine_build: None,
         });
         hub.admit("nonce-1", h, None, tx).unwrap();
         let old = join(&hub, "old", 23);

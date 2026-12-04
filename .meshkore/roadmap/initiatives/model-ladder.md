@@ -4,7 +4,7 @@ title: "Model ladder: which model the pool runs as it grows"
 status: active
 owner: llm
 created: 2026-11-25
-updated: 2026-11-27
+updated: 2026-12-04
 ---
 
 # Model ladder
@@ -58,6 +58,23 @@ support is a draft PR; Step 5 Preview (46.5) runs only on a fork.
 
 Rungs 1 and 0 have no HLE-with-tools number on the chart. Measure them on
 the same benchmark (or a proxy we can run) before rung 1 replaces rung 0.
+
+## Qwen4 sizes checked (2026-12-04, POOL76)
+
+Qwen4 runs on the same llama.cpp graph as Qwen3.8-Flash-Next (`qwen4exp`)
+and needs engine **b12969 or later** (the pool moves to b12977). Scores
+below are the vendor's (Qwen's chart on the model card), not measured by us.
+
+| Model | Open weights | Fits the pool | Beats the rung below | Verdict |
+|---|---|---|---|---|
+| Qwen4-35B-A3B Q8_0 (59.4 GB file, ~34 GB resident + 21.8 GB n-gram table mapped on the head) | yes, 2026-12-03 | yes: two 48 GB Macs, each under 85 % (placement test `qwen4_35b_q8_fits_the_two_macs_with_slack`) | vendor: GPQA 86.9 vs 86.0 and NL2Repo 51.7 vs 29.4 against Qwen3.6-35B-A3B; ties Flash-Next BF16 (6 wins, 6 losses) | **replaces Qwen3.6 as the fallback** once on R2 and measured on the pool (catalog-pending, rank 32) |
+| Qwen4-35B-A3B Q6_K (51.0 GB file) | yes | yes | KLD vs BF16 0.048 (Q8_0: 0.036), so close to Q8_0 | floor rung below the Q8_0 (rank 27), replaces the Qwen3.6 Q6_K |
+| Qwen4-27B (dense) | no (Hugging Face answers 401) | – | – | look again when public; only worth adding if it beats the 35B-A3B |
+| Qwen4 MoE larger than 35B (Flash-Next successor) | none announced | – | – | watch; Qwen4-Max is API only |
+| Qwen3.8-Flash-Next 125B (UD-IQ3_XXS) | yes | three machines only | vendor ties the 35B-A3B at BF16; at 3 bits not measured | **stays the top rung**; the Qwen4-35B-A3B Q8_0 vs the 125B IQ3_XXS is to be measured on our prompts |
+
+The Qwen4 rungs carry `min_engine_build = 12969` in the catalog: the hub
+plans them only on nodes whose engine loads them (POOL15).
 
 ## Rule to climb one rung (POOL35)
 
