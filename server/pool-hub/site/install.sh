@@ -25,6 +25,8 @@
 #   --headless      macOS: the background node instead of the desktop app
 #   --app           macOS: the desktop app (default on macOS)
 #   --name NAME     label on the dashboard (default: the host name)
+#   --wallet ID     earn into this wallet (mkw_ and 64 hex), the one made at
+#                   https://llm.meshkore.com/contribute (or MESHKORE_WALLET)
 #   --uninstall     stop and remove the node (keeps ~/.hyverk: identity, models)
 #   --purge         with --uninstall, also delete ~/.hyverk
 #   -h, --help
@@ -41,7 +43,7 @@ say() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-LEND=1 SHARE="" MODE="" NAME="" UNINSTALL=0 PURGE=0
+LEND=1 SHARE="" MODE="" NAME="" UNINSTALL=0 PURGE=0 WALLET="${MESHKORE_WALLET:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --lend) LEND=1 ;;
@@ -52,6 +54,8 @@ while [ $# -gt 0 ]; do
     --app) MODE=app ;;
     --name) [ $# -ge 2 ] || die "--name needs a value"; NAME="$2"; shift ;;
     --name=*) NAME="${1#*=}" ;;
+    --wallet) [ $# -ge 2 ] || die "--wallet needs a value"; WALLET="$2"; shift ;;
+    --wallet=*) WALLET="${1#*=}" ;;
     --uninstall) UNINSTALL=1 ;;
     --purge) PURGE=1 ;;
     -h | --help) sed -n '2,32p' "$0" 2>/dev/null || echo "see https://llm.meshkore.com/join"; exit 0 ;;
@@ -60,6 +64,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$SHARE" in "" | 0.[1-9] | 0.[1-9][0-9]) ;; *) die "--share takes 0.1 to 0.9" ;; esac
+if [ -n "$WALLET" ]; then
+  printf '%s' "$WALLET" | grep -Eq '^mkw_[0-9a-f]{64}$' || die "--wallet takes mkw_ and 64 lowercase hex characters"
+fi
 
 # Test hooks (scripts/test-install.sh), never needed for a real install.
 if [ -n "${HYVERK_INSTALL_TEST_KEY:-}${HYVERK_INSTALL_TEST_MIRROR:-}" ]; then
@@ -354,9 +361,22 @@ set_lending() {
     || warn "could not set lending through $API; run: hyverk-node ctl lend on"
 }
 
+# Earn into the wallet the person made on the site (POOL77). The node keeps
+# it; the hub groups this machine under that wallet's profile.
+set_wallet() {
+  [ -n "$WALLET" ] || return 0
+  if curl -fsS --max-time 5 -X POST "$API/control/wallet" -H 'content-type: application/json' -d "{\"wallet\":\"$WALLET\"}" >/dev/null 2>&1; then
+    nick="$(curl -fsS --max-time 5 "https://llm.meshkore.com/pool/v1/profile/$WALLET" 2>/dev/null | tr ',' '\n' | sed -n 's/^.*"nickname": *"\([^"]*\)".*$/\1/p' | head -1)"
+    say "Earning into $WALLET${nick:+ (profile: $nick)}"
+  else
+    warn "could not set the wallet; run: curl -s -X POST $API/control/wallet -H 'content-type: application/json' -d '{\"wallet\":\"$WALLET\"}'"
+  fi
+}
+
 report() {
   if wait_api 60; then
     set_lending
+    set_wallet
     say "Waiting for the node to reach the hub"
     i=0
     while [ "$i" -lt 120 ]; do

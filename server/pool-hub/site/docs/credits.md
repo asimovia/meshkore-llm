@@ -92,6 +92,29 @@ characters, is its name. There is nothing to register.
 - A lost wallet secret cannot be recovered and what it holds cannot be
   spent. Point the machines at a new wallet and they keep earning.
 
+## Profiles and the contributors list
+
+A wallet can carry a public profile, a nickname and an optional picture,
+set at [/contribute](https://llm.meshkore.com/contribute) or by API:
+
+- `PUT /pool/v1/profile`, signed by the wallet's key (`MeshKore-Sig` v1 over
+  method `PUT`, path `/pool/v1/profile` and the body), with
+  `{"nickname": "...", "avatar": "face:<seed>" | "data:image/webp;base64,..." | null}`.
+  Nicknames are 2 to 20 of ASCII letters, digits, space, `.`, `_`, `-`, and
+  unique even across look-alikes. Pictures are PNG, JPEG or WebP, up to
+  60,000 characters as a data URL; `"keep"` keeps the current one.
+  `DELETE /pool/v1/profile`, signed the same way, removes it.
+- `GET /pool/v1/profile/<wallet, mkw_..., or a machine id>`: one
+  contributor: nickname, avatar, machines, stats, and `listed`.
+- `GET /pool/v1/contributors`: the pool in one line, every listed
+  contributor (online first, then by credits earned) and the open seats.
+
+A profile is listed once a machine has earned into its wallet, or connected
+naming it; a profile no machine ever named is forgotten after seven days.
+Its picture is served only once it is listed. Machines with no profile are
+listed as "Anonymous". Profile writes are limited per network and each
+signature is good once.
+
 ## The idea
 
 - Lending earns credits in proportion to the tokens a machine helps

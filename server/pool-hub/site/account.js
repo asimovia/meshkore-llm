@@ -150,16 +150,60 @@
     ms.forEach((m) => box.append(machine(m)));
   }
 
+  // The person behind it, when they made a profile: avatar and nickname
+  // from GET /pool/v1/profile/<id>. Absent or failing, the page stays as it
+  // was. Text only (textContent); the avatar is drawn by avatars.js.
+  let person = null;
+  let personKey = "";
+  function renderProfile(p) {
+    const box = $("profile");
+    if (!box) return;
+    const ok = p && typeof p === "object" && typeof p.id === "string" && typeof p.nickname === "string" && p.nickname;
+    person = ok ? p : null;
+    box.classList.toggle("hidden", !ok);
+    if (!ok) return;
+    set("profile-nick", p.nickname);
+    const n = (p.machines || []).filter((m) => m && m.online !== false).length;
+    let state = p.serving ? "Helping the pool right now" : p.online ? "Online now" : "Offline now";
+    if (!p.anonymous && n > 1) state += ` · ${n} machines`;
+    if (p.anonymous) state += " · no profile yet";
+    set("profile-state", state);
+    $("profile-state").classList.toggle("on", !!p.online);
+    const key = `${p.avatar}|${p.id}|${!!p.online}`;
+    if (window.MKAvatar && key !== personKey) {
+      personKey = key;
+      $("profile-avatar").replaceChildren(window.MKAvatar.ring(window.MKAvatar.render(p.avatar, p.id, 72), !!p.online));
+    }
+    document.title = `${p.nickname} · MeshKore LLM`;
+  }
+  async function loadProfile() {
+    try {
+      const r = await fetch(`/pool/v1/profile/${encodeURIComponent(raw)}`, { cache: "no-store" });
+      if (r.status === 404) return renderProfile(null);
+      if (!r.ok) return; // keep what is shown
+      renderProfile(await r.json());
+    } catch {
+      /* the balance below still works without it */
+    }
+  }
+
   async function load() {
+    const profile = loadProfile();
     try {
       const r = await fetch(api, { cache: "no-store" });
       const v = await r.json();
       if (!r.ok) throw new Error(v.error || `HTTP ${r.status}`);
       $("err").classList.add("hidden");
       render(v);
+      await profile;
+      if (person) document.title = `${person.nickname} · MeshKore LLM`;
     } catch (e) {
-      set("title", "Not found");
-      set("err", e.message);
+      await profile;
+      // A profile whose machine has not connected yet has no balance: say
+      // that, instead of "not found".
+      set("title", person ? "No activity yet" : "Not found");
+      set("err", person ? "Nothing earned or spent yet. Credits appear here once a machine of this profile has helped the pool." : e.message);
+      $("err").classList.toggle("soft", !!person);
       $("err").classList.remove("hidden");
     }
   }

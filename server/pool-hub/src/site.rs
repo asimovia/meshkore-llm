@@ -27,6 +27,12 @@ const GET_JS: &str = include_str!("../site/get.js");
 const INSTALL_SH: &str = include_str!("../site/install.sh");
 const INSTALL_PS1: &str = include_str!("../site/install.ps1");
 const JOIN_AGENT_MD: &str = include_str!("../site/docs/join-agent.md");
+const PEOPLE_JS: &str = include_str!("../site/people.js");
+const PEOPLE_CSS: &str = include_str!("../site/people.css");
+const AVATARS_JS: &str = include_str!("../site/avatars.js");
+const CONTRIBUTE_HTML: &str = include_str!("../site/contribute.html");
+const CONTRIBUTE_JS: &str = include_str!("../site/contribute.js");
+const CONTRIBUTE_CSS: &str = include_str!("../site/contribute.css");
 
 /// The install scripts with the release key's public half put in: one
 /// source of truth, `shared/pool/release-key.pub`, for the node, the
@@ -36,10 +42,19 @@ const JOIN_AGENT_MD: &str = include_str!("../site/docs/join-agent.md");
 static INDEX_VERSIONED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     // FNV-1a over both assets: stable, no dependency.
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in APP_JS.bytes().chain(STYLE_CSS.bytes()) {
+    for b in APP_JS.bytes().chain(STYLE_CSS.bytes()).chain(PEOPLE_JS.bytes()).chain(PEOPLE_CSS.bytes()).chain(AVATARS_JS.bytes()) {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
     INDEX_HTML.replace("@ASSETS@", &format!("{:012x}", h & 0xffff_ffff_ffff))
+});
+
+/// The join wizard (POOL77), its assets named by content like the dashboard's.
+static CONTRIBUTE_VERSIONED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in CONTRIBUTE_JS.bytes().chain(CONTRIBUTE_CSS.bytes()).chain(STYLE_CSS.bytes()).chain(PEOPLE_CSS.bytes()).chain(AVATARS_JS.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    CONTRIBUTE_HTML.replace("@ASSETS@", &format!("{:012x}", h & 0xffff_ffff_ffff))
 });
 
 static INSTALL_SH_KEYED: std::sync::LazyLock<String> =
@@ -66,6 +81,12 @@ pub fn router() -> Router<AppState> {
         .route("/", get(|| async { page(INDEX_VERSIONED.as_str()) }))
         .route("/cluster", get(|| async { page(INDEX_VERSIONED.as_str()) }))
         .route("/try", get(|| async { asset("text/html; charset=utf-8", TRY_HTML) }))
+        .route("/contribute", get(|| async { page(CONTRIBUTE_VERSIONED.as_str()) }))
+        .route("/contribute.js", get(|| async { asset("text/javascript; charset=utf-8", CONTRIBUTE_JS) }))
+        .route("/contribute.css", get(|| async { asset("text/css; charset=utf-8", CONTRIBUTE_CSS) }))
+        .route("/people.js", get(|| async { asset("text/javascript; charset=utf-8", PEOPLE_JS) }))
+        .route("/people.css", get(|| async { asset("text/css; charset=utf-8", PEOPLE_CSS) }))
+        .route("/avatars.js", get(|| async { asset("text/javascript; charset=utf-8", AVATARS_JS) }))
         .route("/try.js", get(|| async { asset("text/javascript; charset=utf-8", TRY_JS) }))
         // One machine's or one wallet's balance (pool-trust-and-balance A2).
         .route("/node/{id}", get(|| async { asset("text/html; charset=utf-8", ACCOUNT_HTML) }))

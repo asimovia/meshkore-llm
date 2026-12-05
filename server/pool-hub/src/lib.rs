@@ -19,6 +19,7 @@ pub mod history;
 pub mod hub;
 pub mod linkbook;
 pub mod metrics;
+pub mod profiles;
 pub mod relay;
 pub mod site;
 
@@ -68,6 +69,7 @@ pub fn start(catalog: Catalog, cfg: PoolConfig, shutdown: CancellationToken) -> 
                     h.ledger.set_key_wallets(front::KEYS.wallets());
                     h.ledger.set_overdraft(front::KEYS.overdraft());
                     h.ledger.flush();
+                    profiles::PROFILES.flush();
                     h.flush_links();
                     h.history.flush();
                 }

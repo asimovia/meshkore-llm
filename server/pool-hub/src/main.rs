@@ -10,6 +10,9 @@
 //!   whenever it changes, instead of the list compiled in.
 //! - `HYVERK_CREDITS_FILE`: where the credits ledger is kept (POOL37);
 //!   unset keeps it in memory only.
+//! - `HYVERK_PROFILES_FILE`: contributor profiles (POOL77); default
+//!   `profiles.json` beside the credits file.
+//! - `HYVERK_OPEN_SEATS`: empty seats shown after the contributors (7).
 //! - `HYVERK_HUB_DRAIN_SECS`: on SIGTERM, how long the hub keeps answering
 //!   the front-door requests it already holds (default 240). The platform's
 //!   kill timeout must be longer.
@@ -71,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!(clean, "Front door drained; closing");
         hub.history.flush();
         hub.ledger.flush();
+        hyverk_pool_hub::profiles::PROFILES.flush();
         stop.cancel();
     });
     // Node sessions and links are WebSockets that never end on their own:

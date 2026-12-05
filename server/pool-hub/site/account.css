@@ -2,6 +2,13 @@
  * Emerald earned, amber spent, as on the monitor. */
 .ac { padding-top: 28px; padding-bottom: 40px; display: flex; flex-direction: column; gap: 20px; }
 .tl-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 18px 20px; min-width: 0; }
+.ac-profile { display: flex; align-items: center; gap: 18px; margin-bottom: 18px; }
+.ac-avatar { display: inline-flex; flex: none; padding: 5px; }
+.ac-who { min-width: 0; }
+.ac-nick { font-size: 30px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em; color: #fff; overflow-wrap: anywhere; }
+.ac-pstate { margin-top: 2px; color: var(--dim); font-size: 13.5px; }
+.ac-pstate.on { color: var(--emerald); }
+.ac-head .error.soft { color: var(--mut); }
 .ac-head h1 { font-size: 26px; color: #fff; margin: 4px 0 2px; }
 .ac-id { font-size: 12px; overflow-wrap: anywhere; margin: 0; }
 .mono { font-family: var(--mono); }

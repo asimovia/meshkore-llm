@@ -124,7 +124,7 @@ impl Nonces {
     }
 }
 
-static NONCES: LazyLock<Nonces> = LazyLock::new(Nonces::default);
+pub(crate) static NONCES: LazyLock<Nonces> = LazyLock::new(Nonces::default);
 
 /// The welcome rules this hub runs with, read once from the environment.
 pub static POLICY: LazyLock<WelcomePolicy> = LazyLock::new(WelcomePolicy::from_env);

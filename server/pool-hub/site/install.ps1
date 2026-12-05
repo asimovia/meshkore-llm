@@ -3,6 +3,8 @@
 #   irm https://llm.meshkore.com/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://llm.meshkore.com/install.ps1))) -NoLend
 #   & ([scriptblock]::Create((irm https://llm.meshkore.com/install.ps1))) -Uninstall
+#   $env:MESHKORE_WALLET='mkw_...'; irm https://llm.meshkore.com/install.ps1 | iex
+#     (earn into the wallet made at https://llm.meshkore.com/contribute)
 #
 # What it does, in order:
 #   1. Detects the GPU (NVIDIA: CUDA, else Vulkan, else CPU).
@@ -21,11 +23,13 @@ param(
   [switch]$NoLend,
   [ValidateRange(0.1, 0.9)][double]$Share = 0,
   [string]$Name = "",
+  [string]$Wallet = $env:MESHKORE_WALLET,
   [switch]$Uninstall,
   [switch]$Purge,
   [switch]$SelfTest
 )
 $ErrorActionPreference = "Stop"
+if ($Wallet -and $Wallet -cnotmatch '^mkw_[0-9a-f]{64}$') { throw "error: -Wallet takes mkw_ and 64 lowercase hex characters" }
 Add-Type -AssemblyName System.Numerics
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -303,6 +307,14 @@ $change = @{ lending = -not $NoLend }
 if ($Share -gt 0) { $change.memory_fraction = $Share }
 try { Invoke-RestMethod "$Api/control/settings" -Method Post -ContentType "application/json" -Body ($change | ConvertTo-Json) | Out-Null }
 catch { Write-Warning "could not set lending; run: hyverk-node ctl lend on" }
+if ($Wallet) {
+  # Earn into the wallet the person made on the site (POOL77).
+  try {
+    Invoke-RestMethod "$Api/control/wallet" -Method Post -ContentType "application/json" -Body (@{ wallet = $Wallet } | ConvertTo-Json) | Out-Null
+    $nick = try { (Invoke-RestMethod "https://llm.meshkore.com/pool/v1/profile/$Wallet" -TimeoutSec 5).nickname } catch { $null }
+    if ($nick) { Say "Earning into $Wallet (profile: $nick)" } else { Say "Earning into $Wallet" }
+  } catch { Write-Warning "could not set the wallet; run: hyverk-node ctl wallet $Wallet" }
+}
 Say "Waiting for the node to reach the hub"
 for ($i = 0; $i -lt 40; $i++) {
   $s = try { Invoke-RestMethod "$Api/status" -TimeoutSec 3 } catch { $null }

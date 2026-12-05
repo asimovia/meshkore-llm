@@ -8,7 +8,7 @@
 <title>Balance · MeshKore LLM</title>
 <meta name="description" content="What one machine or wallet earned and spent on the MeshKore collaborative LLM: balance, the last 30 days, latest activity.">
 <link rel="stylesheet" href="/style.css?v=3">
-<link rel="stylesheet" href="/account.css?v=1">
+<link rel="stylesheet" href="/account.css?v=2">
 </head>
 <body>
 <header class="top">
@@ -19,8 +19,9 @@
     <span class="brand-sub">Balance</span>
   </a>
   <nav class="actions">
-    <a href="/">Network monitor</a>
+    <a href="/">Contributors</a>
     <a href="/try">Try it</a>
+    <a href="/contribute">Join</a>
     <a href="/docs/credits.md">How credits work</a>
   </nav>
   </div>
@@ -28,6 +29,13 @@
 
 <main class="wrap ac">
   <section class="ac-head">
+    <div class="ac-profile hidden" id="profile">
+      <span class="ac-avatar" id="profile-avatar"></span>
+      <div class="ac-who">
+        <p class="ac-nick" id="profile-nick"></p>
+        <p class="ac-pstate" id="profile-state" role="status"></p>
+      </div>
+    </div>
     <p class="label" id="kind">Machine</p>
     <h1 id="title">Loading…</h1>
     <p class="muted mono ac-id" id="full-id"></p>
@@ -66,6 +74,7 @@
   <p class="muted ac-foot">1 credit = 1 token, prompt plus answer. Credits are not money. Data: <a id="api-link" href="#">the JSON behind this page</a>.</p>
 </main>
 
-<script src="/account.js?v=4" defer></script>
+<script src="/avatars.js?v=1" defer></script>
+<script src="/account.js?v=5" defer></script>
 </body>
 </html>

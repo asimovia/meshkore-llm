@@ -2273,6 +2273,38 @@ impl PoolHub {
         serde_json::json!({ "nodes": nodes, "clusters": stats.clusters })
     }
 
+    /// Every connected machine with its full id, for the contributors view
+    /// (POOL77). No host name: the public alias is made from the id.
+    pub fn machines(&self) -> Vec<crate::profiles::Machine> {
+        let inner = self.inner.lock().unwrap();
+        let ram = self.ram_counts(&*inner);
+        inner
+            .nodes
+            .values()
+            .map(|n| {
+                let id = &n.hello.node_id;
+                let member = inner
+                    .clusters
+                    .iter()
+                    .find_map(|g| g.plan.members.iter().position(|m| &m.node_id == id).map(|i| (g, i)));
+                crate::profiles::Machine {
+                    id: id.clone(),
+                    os: n.hello.os.clone(),
+                    hardware: n
+                        .hello
+                        .caps
+                        .clone()
+                        .and_then(|c| c.sanitized().gpu)
+                        .unwrap_or_else(|| accelerator_label(&n.hello.host.accelerator).to_string()),
+                    lending: n.lending,
+                    role: member.map(|(_, i)| if i == 0 { "head" } else { "worker" }),
+                    serving: member.is_some_and(|(g, _)| g.serving),
+                    lent_bytes: Self::counted_bytes(n, ram),
+                }
+            })
+            .collect()
+    }
+
     pub fn stats(&self) -> PoolStats {
         let now = Instant::now();
         let inner = self.inner.lock().unwrap();

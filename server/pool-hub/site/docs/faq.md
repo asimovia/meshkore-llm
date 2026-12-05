@@ -15,6 +15,9 @@ you could run alone.
 
 Pick one of these:
 
+- **Step by step, in the browser.** Open
+  [llm.meshkore.com/contribute](https://llm.meshkore.com/contribute): pick a
+  nickname, install the app or run one command, and watch your machine join.
 - **With a coding agent.** Give it this prompt: "Read
   https://llm.meshkore.com/llms.txt, install the MeshKore LLM node on this
   machine following docs/join.md, and join the pool with lending on."
@@ -23,6 +26,42 @@ Pick one of these:
 - **Desktop app.** macOS (Apple silicon) and Windows, from the links in
   [join.md](join.md). It starts lending on its own; "Turn Off" in the menu
   stops it.
+
+## Do I need an account? What is public?
+
+No account, no email, no password. At
+[llm.meshkore.com/contribute](https://llm.meshkore.com/contribute) you pick
+a nickname and, if you like, a picture. Your browser makes a key pair, your
+**wallet**. Its public half (`mkw_...`) names you; the secret half never
+leaves your browser and the backup file you keep. Your machine earns
+credits into the wallet, and the contributors list shows you under your
+nickname.
+
+What is public, on the monitor and through the API:
+
+- your nickname and picture (the picture only once a machine of yours has
+  connected; until then a drawn face stands in);
+- your wallet's public id;
+- each machine's alias (`node-` and six characters of its key, never its
+  host name), its system and its chip, and whether it is online;
+- credits earned and used, tokens served, and time lending over the last
+  30 days, counted per day. "Credits used" is public too: it shows how much
+  you asked the pool, never what.
+
+What stays private: your IP address (the hub uses it for rate limits and
+never publishes it or anything derived from it), your host name, and every
+prompt and answer (the pool keeps none, see "Is my data stored?").
+
+- **Stay anonymous.** Use a nickname that is not your name, and no photo.
+  The drawn face is fine.
+- **Change or delete.** Come back to /contribute in the same browser (or
+  load your backup file) to edit your profile or delete it. Deleting removes
+  the nickname and picture; the wallet's anonymous credit counts stay in the
+  ledger.
+- **Lose the secret, lose the wallet.** There is no recovery. Your machines
+  keep lending; make a new wallet and point them at it.
+- **No profile at all.** A machine without a wallet profile shows up as
+  "Anonymous" with a drawn face.
 
 ## How much of my machine does it take?
 

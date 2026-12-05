@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 pub const PATH: &str = "/pool/v1/balance/{id}";
 
-fn day_iso(day: u64) -> String {
+pub(crate) fn day_iso(day: u64) -> String {
     // Days since 1970 to YYYY-MM-DD (civil-from-days, H. Hinnant).
     let z = day as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -69,14 +69,19 @@ fn reply(status: StatusCode, body: Value) -> Response {
 /// variable the view is off.
 pub const ADMIN_PATH: &str = "/pool/v1/admin/nodes";
 
-pub async fn admin_nodes(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+/// The request carries the operator's bearer (`HYVERK_ADMIN_TOKEN`, at
+/// least 24 characters), compared in constant time.
+pub(crate) fn admin_ok(headers: &axum::http::HeaderMap) -> bool {
     let want = std::env::var("HYVERK_ADMIN_TOKEN").ok().filter(|t| t.len() >= 24);
     let got = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    let ok = match (want, got) {
+    match (want, got) {
         (Some(w), Some(g)) => w.len() == g.len() && w.bytes().zip(g.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0,
         _ => false,
-    };
-    if !ok {
+    }
+}
+
+pub async fn admin_nodes(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    if !admin_ok(&headers) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "admin view: bearer token required"}));
     }
     let mut r = reply(StatusCode::OK, s.hub.admin_nodes());

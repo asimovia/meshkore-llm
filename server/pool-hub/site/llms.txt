@@ -16,6 +16,7 @@ up, run and use a node without a human filling anything in.
 - [install.sh](https://llm.meshkore.com/install.sh): macOS, `curl -fsSL https://llm.meshkore.com/install.sh | sh`
 - [install.sh](https://llm.meshkore.com/install.sh): Linux x86_64, same command
 - [install.ps1](https://llm.meshkore.com/install.ps1): Windows x64, `irm https://llm.meshkore.com/install.ps1 | iex`
+- Earn into a wallet: add `--wallet mkw_...` to install.sh (`sh -s -- --wallet mkw_...`), or set `$env:MESHKORE_WALLET` before install.ps1. People make a wallet and a profile at https://llm.meshkore.com/contribute
 - [Release key](https://llm.meshkore.com/release-key.pub): Ed25519 public key that signs the release manifest
 
 ## Docs
@@ -35,6 +36,7 @@ up, run and use a node without a human filling anything in.
 - [Stats](https://llm.meshkore.com/pool/v1/stats): JSON with model, nodes, tokens per second, requests, capacity
 - [Events](https://llm.meshkore.com/pool/v1/events): the same JSON as server-sent events, every 2 s
 - [Status](https://llm.meshkore.com/pool/v1/status): short form
+- [Contributors](https://llm.meshkore.com/pool/v1/contributors): the people who lend (nickname, drawn or uploaded avatar, machines, credits, time lending) and the pool in one line; profiles are set with a wallet-signed `PUT /pool/v1/profile` (see Credits)
 - Balance of one machine or wallet: `GET https://llm.meshkore.com/pool/v1/balance/<node id or mkw_...>` (JSON, no key: balance, earned, spent, 30 days, latest activity); for humans `https://llm.meshkore.com/node/<node id>` and `/wallet/<mkw_...>`
 - [Try it](https://llm.meshkore.com/try): a demo page for humans, a few questions per hour (`POST /pool/v1/try` with `{"prompt": "..."}`). Not an API: to use the model, run a node, or call `POST /v1/chat/completions` here with a key we issue (see Use)
 

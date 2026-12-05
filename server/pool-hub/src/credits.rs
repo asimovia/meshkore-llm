@@ -572,7 +572,7 @@ impl Ledger {
         Self::wallet_in(&self.state.lock().unwrap().0, node)
     }
 
-    fn wallet_in(data: &LedgerData, node: &str) -> String {
+    pub fn wallet_in(data: &LedgerData, node: &str) -> String {
         let mut w = data.bindings.get(node).map_or(node, |b| b.wallet.as_str());
         // A retired wallet hands its nodes' earnings on. Chains are short;
         // the bound is against a loop written by hand into the file.
@@ -638,7 +638,7 @@ impl Ledger {
         Ok(movable)
     }
 
-    fn balance_in(data: &LedgerData, pubkey: &str) -> Balance {
+    pub fn balance_in(data: &LedgerData, pubkey: &str) -> Balance {
         let granted = data.accounts.get(pubkey).map_or(0, |a| a.granted);
         let own = data.nodes.get(pubkey).map_or(0.0, |n| (n.credits - n.to_wallet).max(0.0));
         let book = data.wallets.get(pubkey);

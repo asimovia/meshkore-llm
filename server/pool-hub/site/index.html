@@ -4,9 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>MeshKore LLM · Network Monitor</title>
-<meta name="description" content="Live monitor of the MeshKore LLM network: machines that pool their memory to run open models none of them could hold alone.">
+<title>MeshKore LLM · People running a big AI model together</title>
+<meta name="description" content="People lend their computers' spare memory and together run a big open AI model anyone can use. See who is in, join in a few minutes, or try the model now.">
 <link rel="stylesheet" href="/style.css?v=@ASSETS@">
+<link rel="stylesheet" href="/people.css?v=@ASSETS@">
 <link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
 </head>
 <body>
@@ -20,18 +21,22 @@
     <linearGradient id="g-grey" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop-grey"/><stop offset="1" class="stop-grey" stop-opacity="0"/></linearGradient>
   </defs>
 </svg>
-<header class="top">
+<a class="pp-skip" href="#contributors">Skip to content</a>
+<header class="top pp-top">
   <div class="wrap top-in">
-    <a class="brand" href="https://meshkore.com/llm" title="MeshKore LLM project page">
+    <a class="brand" href="/" title="MeshKore LLM">
       <span class="logo" aria-hidden="true"></span>
       <span class="brand-name">MeshKore LLM</span>
-      <span class="brand-sub">Network Monitor</span>
+      <span class="brand-sub">shared AI pool</span>
     </a>
-    <nav class="actions">
+    <nav class="actions" aria-label="Main">
+      <a href="#contributors">Contributors</a>
+      <a href="#network">Network</a>
       <a href="/try">Try it</a>
-      <a href="/get">Join network</a>
+      <a class="pp-nav-join" href="/contribute">Join</a>
+      <a href="https://meshkore.com/llm">About</a>
       <details class="menu" id="docs-menu">
-        <summary>Documentation</summary>
+        <summary>Docs</summary>
         <div class="menu-body">
           <p class="menu-title">For people</p>
           <a href="https://meshkore.com/llm">Project page</a>
@@ -53,13 +58,93 @@
 </header>
 
 <main class="wrap">
+  <!-- ============ Contributors: the people (people.js) ============ -->
+  <section id="contributors" class="pp" aria-labelledby="pp-title">
+    <div class="pp-hero">
+      <div class="pp-intro">
+        <p class="eyebrow">A shared AI, run by people</p>
+        <h1 id="pp-title" class="pp-title">Lend your computer's spare memory, and together we run <span class="kw">a big AI model anyone can use.</span></h1>
+        <p class="pp-lead">No company servers. Each person shares memory their computer is not using. You stay anonymous: a nickname is all you need.</p>
+        <div class="pp-cta">
+          <a class="pp-btn pp-btn-primary" href="/contribute" id="pp-join">Join · lend my computer</a>
+          <a class="pp-btn pp-btn-second" href="/try">Try it now</a>
+        </div>
+        <p id="pp-line" class="pp-line" role="status" aria-live="polite"><i class="pp-dot" aria-hidden="true"></i><span id="pp-line-text">Checking who is online…</span></p>
+      </div>
+
+      <aside class="card pp-pool" id="pp-pool" aria-labelledby="pp-pool-h">
+        <header class="card-h"><h2 id="pp-pool-h">The pool right now</h2><span class="pp-state" id="pp-state">Checking</span></header>
+        <p class="pp-model"><span class="pp-model-k">Model</span><span class="pp-model-v" id="pp-model">–</span></p>
+        <dl class="pp-facts">
+          <div><dt>Machines online</dt><dd><span class="num" id="pp-machines">–</span></dd></div>
+          <div><dt>Memory shared</dt><dd><span class="num t-mem" id="pp-memory">–</span><span class="unit">GB</span></dd></div>
+          <div><dt>Writing speed</dt><dd><span class="num t-out" id="pp-speed">–</span><span class="unit">tokens/s</span></dd></div>
+        </dl>
+        <p class="pp-pool-foot" id="pp-pool-foot">A token is a piece of text, about three quarters of a word.</p>
+        <p class="pp-note" id="pp-note" aria-live="polite"></p>
+      </aside>
+    </div>
+
+    <article class="card pp-people" aria-labelledby="pp-people-h">
+      <header class="card-h">
+        <h2 id="pp-people-h">Who is in <span class="count" id="pp-count"></span></h2>
+        <span class="window" id="pp-online-count"></span>
+      </header>
+      <ul class="pp-strip" id="pp-strip" aria-label="Contributors, online first">
+        <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+        <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+        <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+        <li><a class="pp-person pp-seat" href="/contribute"><span class="pp-skel-av pp-seat-ph" aria-hidden="true"></span><span class="pp-name">Open seat</span><span class="pp-join-chip">Join</span></a></li>
+      </ul>
+      <button type="button" class="pp-more hidden" id="pp-strip-more" aria-expanded="false">Show everyone</button>
+    </article>
+
+    <div class="pp-two">
+      <article class="card pp-ranks" aria-labelledby="pp-ranks-h">
+        <header class="card-h"><h2 id="pp-ranks-h">Rankings</h2><span class="window">top contributors</span></header>
+        <div class="pp-tabs" role="tablist" aria-label="Ranking" id="pp-tabs">
+          <button type="button" role="tab" id="pp-tab-time" data-metric="time" aria-selected="true" aria-controls="pp-board">Time lent</button>
+          <button type="button" role="tab" id="pp-tab-earned" data-metric="earned" aria-selected="false" aria-controls="pp-board" tabindex="-1">Credits earned</button>
+          <button type="button" role="tab" id="pp-tab-tokens" data-metric="tokens" aria-selected="false" aria-controls="pp-board" tabindex="-1">Tokens served</button>
+          <button type="button" role="tab" id="pp-tab-spent" data-metric="spent" aria-selected="false" aria-controls="pp-board" tabindex="-1">Credits used</button>
+        </div>
+        <div role="tabpanel" id="pp-board" aria-labelledby="pp-tab-time">
+          <p class="pp-board-what" id="pp-board-what">How long each person kept a machine in the pool, last 30 days.</p>
+          <ol class="pp-board" id="pp-board-rows"></ol>
+          <p class="pp-empty hidden" id="pp-board-empty">Nobody here yet. <a href="/contribute">Take the first place.</a></p>
+          <button type="button" class="pp-more hidden" id="pp-board-more" aria-expanded="false">Show more</button>
+        </div>
+      </article>
+
+      <article class="card pp-how" aria-labelledby="pp-how-h">
+        <header class="card-h"><h2 id="pp-how-h">How it works</h2></header>
+        <ol class="pp-steps">
+          <li><b>Join.</b> Pick a nickname and install the app. About three minutes. No email, no account.</li>
+          <li><b>Lend memory.</b> The app shares memory you are not using. Quit it any time and it stops.</li>
+          <li><b>Use the model.</b> While your machine helps, you earn credits. Credits let you ask the model.</li>
+        </ol>
+        <dl class="pp-words">
+          <div><dt>Model</dt><dd>The AI that answers. It is too big for one computer, so the machines hold it together.</dd></div>
+          <div><dt>Credits</dt><dd>Points, not money. One credit is one token of text, read or written.</dd></div>
+        </dl>
+        <p class="pp-how-links"><a href="/contribute">Join now</a> · <a href="/try">Ask a question</a> · <a href="/docs/use.md">Use it from your code</a></p>
+      </article>
+    </div>
+  </section>
+
+  <!-- ============ Network: the technical dashboard (app.js) ============ -->
+  <section id="network" class="pp-net" aria-labelledby="pp-net-h">
+  <header class="pp-net-h">
+    <h2 id="pp-net-h" class="eyebrow">Network · technical view</h2>
+    <p class="pp-net-sub">The same pool, in numbers: clusters, speed, memory, history and every machine. Live.</p>
+  </header>
   <!-- Status line -->
   <section class="hero" aria-labelledby="title">
     <div class="hero-top">
       <p class="eyebrow">MeshKore LLM · live network</p>
       <p id="status" class="status" role="status"><i class="mark" aria-hidden="true"></i><span id="status-text">Connecting</span></p>
     </div>
-    <h1 id="title" class="title">Collaborative pool monitor: <span class="kw">clusters of machines running AI models</span></h1>
+    <h3 id="title" class="title">Collaborative pool monitor: <span class="kw">clusters of machines running AI models</span></h3>
     <p id="sentence" class="sentence"><span class="skel w60"></span></p>
     <p id="note" class="note" aria-live="polite"></p>
   </section>
@@ -251,14 +336,17 @@
           <tbody id="node-rows"><tr class="skel-row"><td colspan="9"><span class="skel w100"></span></td></tr></tbody>
         </table>
       </div>
-      <p id="empty" class="note hidden">No machine is connected. <a href="/get">Join the network.</a></p>
+      <p id="empty" class="note hidden">No machine is connected. <a href="/contribute">Join the network.</a></p>
     </article>
+  </section>
   </section>
 </main>
 
 <footer>
   <div class="wrap foot-in">
     <span id="hub">MeshKore LLM</span>
+    <a href="/contribute">Join</a>
+    <a href="/try">Try it</a>
     <a href="/pool/v1/stats">Stats API</a>
     <a href="/llms.txt">llms.txt</a>
     <a href="/docs/protocol.md">Protocol</a>
@@ -266,6 +354,8 @@
     <a href="https://meshkore.com/llm">meshkore.com/llm</a>
   </div>
 </footer>
+<script src="/avatars.js?v=@ASSETS@" defer></script>
+<script src="/people.js?v=@ASSETS@" defer></script>
 <script src="/app.js?v=@ASSETS@" defer></script>
 </body>
 </html>
