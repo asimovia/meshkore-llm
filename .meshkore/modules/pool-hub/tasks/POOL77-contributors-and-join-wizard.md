@@ -1,7 +1,7 @@
 ---
 id: POOL77
 title: "Monitor for people: contributors, rankings, profiles and a join wizard"
-status: in_progress
+status: done
 priority: high
 owner: code-agent
 category: pool-hub
@@ -42,12 +42,19 @@ seconds what the pool is, who lends to it, and how to join.
 
 ## Acceptance
 
-- [ ] Profile writes are accepted only when signed by the wallet key. A nonce
+- [x] Profile writes are accepted only when signed by the wallet key. A nonce
   is good once. Nicknames are unique and checked. Avatars are only raster
   data URLs or `face:` seeds, within the size limit.
-- [ ] A profile with no machine stays out of the public list unless the
+- [x] A profile with no machine stays out of the public list unless the
   operator set it.
-- [ ] Contributors group machines by the wallet they earn into.
-- [ ] Tests cover each rule above, each with a negative control. The dashboard
+- [x] Contributors group machines by the wallet they earn into.
+- [x] Tests cover each rule above, each with a negative control. The dashboard
   JS tests stay green.
-- [ ] Deployed: `/`, `/contribute` and the API answer on llm.meshkore.com.
+- [x] Deployed: `/`, `/contribute` and the API answer on llm.meshkore.com.
+
+## Outcome
+
+Deployed to the hub on 2026-12-05. `/`, `/contribute`, `/pool/v1/contributors`
+and `/pool/v1/status` answer 200. The operator's curated profiles were seeded,
+each claiming its own machine through `nodes`, and production was checked in
+headless Chrome with no CSP or console errors.
