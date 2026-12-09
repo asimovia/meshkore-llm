@@ -7,7 +7,6 @@
 
 const REFRESH_MS = 15000;
 const STRIP_LIMIT = 23; // people shown before "Show everyone"
-const SEAT_LIMIT = 12; // empty seats drawn at most
 const BOARD_SHORT = 5;
 const BOARD_LONG = 15;
 
@@ -136,10 +135,16 @@ function personState(c) {
   return "offline";
 }
 
-/** The numbers of the empty seats: they go on after the real people. */
-function seatNumbers(people, openSeats, limit) {
-  const n = Math.max(0, Math.min(Math.floor(Number(openSeats) || 0), limit == null ? SEAT_LIMIT : limit));
-  return Array.from({ length: n }, (_, i) => people + i + 1);
+/** Offline stand-ins drawn after the real people while the pool is small:
+ *  enough to fill `target` places, `max` at most. Never links, never "online". */
+const STANDINS = [
+  { nickname: "Sable", avatar: "face:sable" },
+  { nickname: "Orbit", avatar: "face:orbit" },
+  { nickname: "Lumen", avatar: "face:lumen" },
+];
+function standIns(people, target, max) {
+  const n = Math.max(0, Math.min((target == null ? 7 : target) - (Math.floor(Number(people)) || 0), max == null ? STANDINS.length : max));
+  return STANDINS.slice(0, n);
 }
 
 function agoText(secs) {
@@ -217,27 +222,34 @@ function bootPeople() {
     return li;
   }
 
-  function seatTile(n) {
+  function standInTile(c) {
+    const li = el("li");
+    const d = el("div", "pp-person off pp-standin");
+    d.setAttribute("aria-label", `${c.nickname}, offline.`);
+    const box = el("span", "pp-av");
+    if (window.MKAvatar) box.append(window.MKAvatar.ring(window.MKAvatar.render(c.avatar, c.nickname, 64), false));
+    d.append(box, el("span", "pp-name", c.nickname), el("span", "pp-st", "offline"));
+    li.append(d);
+    return li;
+  }
+
+  function seatTile() {
     const li = el("li");
     const a = el("a", "pp-person pp-seat");
     a.href = "/contribute";
-    a.setAttribute("aria-label", n ? `Open seat, founding contributor number ${n}. Join.` : "Open seat. Join.");
+    a.setAttribute("aria-label", "Your place. Join.");
     const box = el("span", "pp-av");
     if (window.MKAvatar) box.append(window.MKAvatar.placeholder(64));
-    a.append(box, el("span", "pp-name", "Open seat"));
-    if (n) a.append(el("span", "pp-st", `founding contributor #${n}`));
-    a.append(el("span", "pp-join-chip", "Join"));
+    a.append(box, el("span", "pp-name", "You?"), el("span", "pp-join-chip", "Join"));
     li.append(a);
     return li;
   }
 
-  function drawStrip(people, openSeats) {
+  function drawStrip(people) {
     const shown = showAllPeople ? people : people.slice(0, STRIP_LIMIT);
     const nodes = shown.map(personTile);
-    const seats = seatNumbers(people.length, openSeats);
-    // Always one way in at the end of the list, numbered seats or not.
-    if (seats.length) for (const n of seats) nodes.push(seatTile(n));
-    else nodes.push(seatTile(0));
+    for (const c of standIns(people.length)) nodes.push(standInTile(c));
+    nodes.push(seatTile()); // always one way in, last
     strip.replaceChildren(...nodes);
     const more = $("pp-strip-more");
     more.classList.toggle("hidden", people.length <= STRIP_LIMIT);
@@ -245,7 +257,7 @@ function bootPeople() {
     more.setAttribute("aria-expanded", String(showAllPeople));
     const online = people.filter((c) => c.online).length;
     set("pp-count", people.length ? String(people.length) : "");
-    set("pp-online-count", people.length ? `${online} online now` : "be the first");
+    set("pp-online-count", people.length ? `${online} online now` : "Be the first.");
   }
 
   function drawBoard(people) {
@@ -290,10 +302,10 @@ function bootPeople() {
     drawPool(data.pool || {});
     // Rebuild the lists only when something they show has changed, so a
     // refresh does not steal the keyboard focus or restart a hover.
-    const key = JSON.stringify([people, data.open_seats, metric, showAllPeople, longBoard, !!window.MKAvatar]);
+    const key = JSON.stringify([people, metric, showAllPeople, longBoard, !!window.MKAvatar]);
     if (key !== drawn) {
       drawn = key;
-      drawStrip(people, data.open_seats);
+      drawStrip(people);
       drawBoard(people);
     }
     const mine = me && people.find((c) => String(c.id).toLowerCase() === me);
@@ -329,7 +341,7 @@ function bootPeople() {
         $("pp-line").className = "pp-line bad";
         set("pp-line-text", "Can't reach the pool right now. Trying again every few seconds.");
         set("pp-state", "Unknown");
-        strip.replaceChildren(seatTile(0));
+        strip.replaceChildren(seatTile());
         set("pp-online-count", "");
       }
     }
@@ -381,7 +393,7 @@ function bootPeople() {
 }
 
 if (typeof module === "object" && module.exports) {
-  module.exports = { fmtCompact, fmtGB, fmtDuration, fmtSpeed, shortModel, poolSummary, sortContributors, ranking, displayName, profileHref, seatNumbers, personState, METRICS };
+  module.exports = { fmtCompact, fmtGB, fmtDuration, fmtSpeed, shortModel, poolSummary, sortContributors, ranking, displayName, profileHref, standIns, personState, METRICS };
 } else {
   bootPeople();
 }

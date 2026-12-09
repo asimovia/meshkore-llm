@@ -6,7 +6,7 @@ const test = require("node:test");
 const assert = require("node:assert");
 const { webcrypto } = require("node:crypto");
 const {
-  fmtCompact, fmtGB, fmtDuration, fmtSpeed, shortModel, poolSummary, sortContributors, ranking, displayName, profileHref, seatNumbers,
+  fmtCompact, fmtGB, fmtDuration, fmtSpeed, shortModel, poolSummary, sortContributors, ranking, displayName, profileHref, standIns,
 } = require("../people.js");
 const {
   hex, unhex, b64, unb64, canonicalString, sha256Hex, signHeader, checkNickname, detectOS, installCommand, linkCommand, backupFile, parseBackup,
@@ -68,10 +68,11 @@ test("names, links and empty seats", () => {
   assert.strictEqual(displayName({ id: "abcdef123456", nickname: "Anonymous e9b0", anonymous: true }), "Anonymous e9b0");
   assert.strictEqual(profileHref("ab12"), "/wallet/ab12");
   assert.strictEqual(profileHref("a/b"), "/wallet/a%2Fb");
-  assert.deepStrictEqual(seatNumbers(3, 2), [4, 5], "seats count on after the real people");
-  assert.deepStrictEqual(seatNumbers(3, 0), []);
-  assert.deepStrictEqual(seatNumbers(0, 99, 4), [1, 2, 3, 4]);
-  assert.deepStrictEqual(seatNumbers(1, "junk"), []);
+  assert.strictEqual(standIns(4).length, 3, "4 real people: 3 offline stand-ins fill 7 places");
+  assert.strictEqual(standIns(6).length, 1);
+  assert.strictEqual(standIns(7).length, 0, "a full row needs no stand-in");
+  assert.strictEqual(standIns(0).length, 3, "never more than 3");
+  assert.strictEqual(standIns("junk").length, 3);
 });
 
 test("the pool in one sentence", () => {

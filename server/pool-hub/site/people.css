@@ -8,7 +8,7 @@
 header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18, 0.88); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 .actions a.pp-nav-join { color: #1a1300; background: var(--amber); padding: 5px 14px; border-radius: 999px; font-weight: 650; }
 .actions a.pp-nav-join:hover { color: #1a1300; background: #fcd34d; }
-#contributors, #network { scroll-margin-top: 76px; }
+#intro, #contributors, #pool, #try, #rankings, #network { scroll-margin-top: 76px; }
 
 /* --- buttons ---------------------------------------------------------------- */
 .pp-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 46px; padding: 11px 22px; border-radius: 12px; font: 650 15.5px/1.2 var(--sans); cursor: pointer; text-decoration: none; border: 1px solid transparent; }
@@ -49,9 +49,9 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
 .pp-state.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); }
 .pp-state.idle { color: var(--mut); }
 .pp-model { display: flex; flex-direction: column; gap: 4px; }
-.pp-model-k, .pp-facts dt { color: var(--dim); font: 500 11px/16px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; }
-.pp-model-v { font-size: 22px; line-height: 1.25; font-weight: 650; color: #fff; overflow-wrap: anywhere; }
-.pp-facts { margin-top: 18px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; border-top: 1px solid var(--rule); padding-top: 16px; }
+.pp-facts dt { color: var(--dim); font: 500 11px/16px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; }
+.pp-model-v { font-size: 26px; line-height: 1.25; font-weight: 650; color: #fff; overflow-wrap: anywhere; }
+.pp-facts { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); gap: 20px 32px; }
 .pp-facts > div { display: flex; flex-direction: column; justify-content: flex-end; }
 .pp-facts dd { margin-top: 4px; font-size: 28px; line-height: 1.2; white-space: nowrap; }
 .pp-facts dd .unit { font-size: 12px; margin-left: 5px; }
@@ -121,7 +121,7 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
 .pp-how-links { margin-top: 18px; font-size: 13.5px; color: var(--dim); }
 
 /* --- the technical section ------------------------------------------------------------- */
-.pp-net { margin-top: 88px; padding-top: 36px; border-top: 1px solid var(--line); }
+.pp-net { margin-top: 120px; padding-top: 36px; border-top: 1px solid var(--line); }
 .pp-net-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 18px; }
 .pp-net-h .eyebrow { font-size: 13px; color: var(--teal); }
 .pp-net-sub { color: var(--mut); font-size: 13.5px; }
@@ -145,4 +145,41 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
   .pp-top .actions { width: 100%; gap: 12px; font-size: 13px; justify-content: space-between; }
   .actions a.pp-nav-join { padding: 4px 11px; }
   #contributors, #network { scroll-margin-top: 110px; }
+}
+
+/* --- home: one idea per section, each with room to breathe -------------------- */
+.hm-hero { min-height: calc(100svh - 62px); display: flex; flex-direction: column; justify-content: center; padding: 48px 0 72px; max-width: 980px; }
+.hm-hero .pp-title { max-width: 22ch; font-size: clamp(34px, 4.6vw, 64px); line-height: 1.06; }
+.hm-hero .pp-lead { margin-top: 22px; font-size: clamp(16px, 1.4vw, 20px); }
+.hm-hero .pp-cta { margin-top: 34px; }
+.hm-sec { padding: 72px 0 24px; border-top: 1px solid var(--rule); }
+.hm-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin-bottom: 28px; }
+.hm-h h2, .hm-try h2 { font-size: clamp(24px, 2.4vw, 34px); line-height: 1.15; letter-spacing: -0.02em; font-weight: 720; color: #fff; }
+.hm-h h2 .count { color: var(--dim); font-weight: 500; margin-left: 6px; }
+.hm-sub { color: var(--mut); font-size: 15px; }
+.hm-more { margin-top: 18px; font-size: 14px; }
+.hm-more a { color: var(--mut); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-2); }
+.hm-more a:hover { color: var(--teal); }
+#pool .pp-pool { padding: 28px 32px; }
+.pp-fact-model dd { white-space: normal; }
+.hm-try-box { text-align: center; padding: 56px 24px; border-radius: 20px; background: radial-gradient(120% 140% at 50% 0%, rgba(45, 212, 191, 0.10), transparent 60%); }
+.hm-try-box .hm-sub { margin-top: 10px; }
+.hm-try-box .pp-cta { justify-content: center; margin-top: 26px; }
+#rankings .pp-ranks { max-width: 820px; }
+.pp-strip { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px 4px; }
+.pp-standin { cursor: default; }
+.pp-standin:hover { background: transparent; transform: none; }
+.pp-standin:hover .pp-av { opacity: 0.62; filter: saturate(0.55); }
+.pp-seat .pp-name { color: var(--ink); font-weight: 600; }
+@media (max-width: 900px) {
+  .pp-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .pp-fact-model { grid-column: 1 / -1; }
+}
+@media (max-width: 700px) {
+  .hm-hero { min-height: auto; padding: 40px 0 56px; }
+  .hm-sec { padding: 52px 0 16px; }
+  #pool .pp-pool { padding: 20px; }
+  .hm-try-box { padding: 40px 16px; }
+  .pp-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 0; }
+  .pp-top .actions .menu { display: none; }
 }

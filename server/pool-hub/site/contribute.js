@@ -1,10 +1,11 @@
-// The join wizard (/contribute): nickname and picture, the wallet key, the
-// install command for this system, and a live check that waits for the
-// machine to connect.
+// The join flow (/contribute): name, picture, download, thanks. Four steps,
+// one template each; the key is never shown on the way.
 //
-// The wallet is an Ed25519 key pair made by the browser. The secret is shown
-// once, as a backup; the browser then keeps it as a NON-extractable key in
-// IndexedDB (db "mk", store "wallet", key "current"), never in localStorage.
+// The wallet is an Ed25519 key pair made by the browser when the profile is
+// first published (after the picture). The browser keeps it as a
+// NON-extractable key in IndexedDB (db "mk", store "wallet", key "current"),
+// never in localStorage. A copy can be saved from "More info" on the last
+// step, while the page still holds the secret.
 // Profile writes are signed with the MeshKore-Sig header (see signHeader).
 // Every string from the API is written with textContent.
 (function () {
@@ -186,7 +187,6 @@
   let faceSeeds = [];
   let choice = null; // { kind: "face", seed } | { kind: "upload", data } | { kind: "keep" }
   let busy = false;
-  let backedUp = false;
   let poll = null;
   let pollStart = 0;
   let pollCount = 0;
@@ -250,15 +250,6 @@
     return `face:${choice.seed}`;
   }
 
-  function drawPreview() {
-    const box = $("preview-avatar");
-    const id = wallet ? wallet.pub_hex : "you";
-    if (A()) box.replaceChildren(A().ring(A().render(currentAvatar(), id, 96), true));
-    const nick = $("nick").value.trim();
-    set("preview-name", nick || "your nickname");
-    $("preview-name").classList.toggle("empty", !nick);
-  }
-
   function faceButton(label, avatar, selected, onPick) {
     const b = document.createElement("button");
     b.type = "button";
@@ -267,7 +258,7 @@
     b.setAttribute("aria-checked", String(selected));
     b.setAttribute("aria-label", label);
     b.tabIndex = selected ? 0 : -1;
-    if (A()) b.append(A().render(avatar, wallet ? wallet.pub_hex : "you", 56));
+    if (A()) b.append(A().render(avatar, wallet ? wallet.pub_hex : "you", 72));
     b.addEventListener("click", onPick);
     return b;
   }
@@ -289,7 +280,6 @@
     });
     box.replaceChildren(...items);
     if (!box.querySelector('[aria-checked="true"]') && items[0]) items[0].tabIndex = 0;
-    drawPreview();
   }
 
   function pick(next) {
@@ -301,7 +291,7 @@
   }
 
   function shuffleFaces(keepSeed) {
-    faceSeeds = Array.from({ length: 6 }, randomSeed);
+    faceSeeds = Array.from({ length: 5 }, randomSeed);
     if (keepSeed) faceSeeds[0] = keepSeed;
     if (!choice || choice.kind === "face") choice = { kind: "face", seed: faceSeeds[0] };
     drawFaces();
@@ -366,11 +356,17 @@
     }
     throw new Error("That picture could not be made small enough. Try another one.");
   }
-
   // --- steps ----------------------------------------------------------------------
 
   const STEPS = 4;
-  const nextLabel = () => (step === 1 && mode === "edit" ? "Save" : step === 3 ? "Next: connect" : "Next");
+  const OS_NAMES = { macos: "macOS", windows: "Windows", linux: "Linux" };
+  const nickOf = () => checkNickname($("nick").value).value;
+
+  function nextLabel() {
+    if (step === 2 && mode === "edit") return "Save";
+    return "Continue";
+  }
+
   function goto(n, focus) {
     step = Math.max(1, Math.min(STEPS, n));
     for (let i = 1; i <= STEPS; i++) show(`step-${i}`, i === step);
@@ -380,32 +376,54 @@
       if (s === step) li.setAttribute("aria-current", "step");
       else li.removeAttribute("aria-current");
     }
-    const pane = $(`step-${step}`);
-    set("step-count", `Step ${step} of ${STEPS}: ${pane.dataset.title}`);
+    // Editing touches only the name and the picture.
+    $("progress").classList.toggle("hidden", mode === "edit");
+    set("step-count", `Step ${step} of ${STEPS}: ${$(`step-${step}`).dataset.title}`);
     set("form-err", "");
-    show("prev", step > 1 || mode === "edit");
+    show("prev", step > 1 && step < STEPS ? true : step === 1 && mode === "edit");
     $("prev").textContent = step === 1 && mode === "edit" ? "Cancel" : "Back";
     show("next", step < STEPS);
+    show("finish", step === STEPS);
     $("next").textContent = nextLabel();
-    if (step === 2) drawKeyStep();
-    if (step === 3 || step === 4) {
+    $("info").open = false;
+    for (const box of document.querySelectorAll("[data-info]")) box.classList.toggle("hidden", Number(box.dataset.info) !== step);
+    if (step === 2 && !faceSeeds.length) shuffleFaces(null);
+    if (step >= 3) {
+      drawDownloads();
       drawInstall();
       startPolling();
     } else stopPolling();
-    if (step === 4 && !pollStart) pollStart = Date.now();
+    if (step === 4) drawThanks();
     if (focus !== false) {
-      const h = pane.querySelector(".cw-h");
+      const h = $(`step-${step}`).querySelector(".cw-h");
       if (h) h.focus({ preventScroll: true });
-      $("form").scrollIntoView({ block: "start", behavior: "auto" });
+      window.scrollTo(0, 0);
     }
   }
 
   function setBusy(on, label) {
     busy = on;
-    const next = $("next");
-    next.disabled = on;
-    if (on) next.textContent = label || "Working…";
-    $("form").setAttribute("aria-busy", String(on));
+    $("next").disabled = on;
+    $("next").textContent = on ? label || "One moment…" : nextLabel();
+    $("wizard").setAttribute("aria-busy", String(on));
+  }
+
+  function nickError(text) {
+    set("nick-err", text);
+    $("nick").setAttribute("aria-invalid", "true");
+  }
+
+  /** Step 1: only checks the name here; the pool sees it with the picture. */
+  function submitName() {
+    const nick = checkNickname($("nick").value);
+    if (!nick.ok) {
+      nickError(nick.error);
+      $("nick").focus();
+      return;
+    }
+    set("nick-err", "");
+    $("nick").removeAttribute("aria-invalid");
+    goto(2);
   }
 
   async function ensureWallet() {
@@ -417,21 +435,18 @@
     await keyStore.put(fresh);
     wallet = fresh;
     secret = { pkcs8_b64: b64(pkcs8), created: new Date().toISOString() };
-    backedUp = false;
     pkcs8.fill(0);
   }
 
+  /** Step 2: publish the name and the picture, signed by the browser's key. */
   async function submitProfile() {
     const nick = checkNickname($("nick").value);
     if (!nick.ok) {
-      set("nick-err", nick.error);
-      $("nick").setAttribute("aria-invalid", "true");
-      $("nick").focus();
+      goto(1);
+      nickError(nick.error);
       return;
     }
-    set("nick-err", "");
-    $("nick").removeAttribute("aria-invalid");
-    setBusy(true, mode === "edit" ? "Saving…" : "Creating your profile…");
+    setBusy(true, mode === "edit" ? "Saving…" : "One moment…");
     try {
       await ensureWallet();
       const payload = { nickname: nick.value };
@@ -440,65 +455,51 @@
       const r = await signedFetch("PUT", payload);
       if (!r.ok) {
         const text = await errorText(r);
-        if (r.status === 409 || r.status === 400) {
-          set("nick-err", text);
-          $("nick").setAttribute("aria-invalid", "true");
+        if (r.status === 409 || (r.status === 400 && /nick|name/i.test(text))) {
+          goto(1);
+          nickError(text);
           $("nick").focus();
-        } else set("form-err", text);
+        } else if (r.status === 400) set("pic-err", text);
+        else set("form-err", text);
         return;
       }
       profile = await r.json().catch(() => null);
       rememberMe(wallet.pub_hex);
       if (mode === "edit") {
-        showBack("Saved. Your profile is up to date.");
+        setBusy(false);
+        showBack("Saved.");
         return;
       }
-      goto(secret ? 2 : 3);
+      setBusy(false);
+      goto(3);
     } catch (e) {
       set("form-err", e && e.name === "TypeError" ? "Can't reach the pool right now. Check your connection and try again." : `Something went wrong: ${e && e.message ? e.message : "unknown error"}.`);
     } finally {
-      setBusy(false);
-      $("next").textContent = nextLabel();
+      if (busy) setBusy(false);
     }
   }
 
-  // --- step 2: the key --------------------------------------------------------------
+  // --- step 3: download -----------------------------------------------------------
 
-  function drawKeyStep() {
-    show("key-new", !!secret);
-    show("key-old", !secret);
-    set("wallet-id", wallet ? walletId(wallet.pub_hex) : "–");
-    const uploaded = !!choice && choice.kind === "upload";
-    show("pending-note", (profile && profile.picture_pending === true) || (uploaded && !(profile && profile.listed === true)));
-  }
+  const mb = (b) => `${(b / 2 ** 20).toFixed(0)} MB`;
+  const PLAT_NOTE = { macos: "Apple silicon", windows: "Windows 10 and 11", linux: "Background service" };
 
-  function downloadBackup() {
-    if (!secret) return;
-    const f = backupFile(wallet.pub_hex, secret.pkcs8_b64, secret.created);
-    const url = URL.createObjectURL(new Blob([f.text], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = f.name;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    backedUp = true;
-    set("backup-state", `Saved as ${f.name}. Keep it somewhere safe.`);
-  }
-
-  async function copyText(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
+  function drawDownloads() {
+    for (const k of Object.keys(OS_NAMES)) {
+      const box = document.querySelector(`[data-plat="${k}"]`);
+      box.classList.toggle("mine", k === os);
+      const d = downloads && downloads[k];
+      const link = d && typeof d.link === "string" && d.link.startsWith("/download/") ? d.link : `/download/${k}`;
+      $(`dl-${k}`).href = link;
+      set(`meta-${k}`, d && d.bytes ? `${PLAT_NOTE[k]} · ${mb(d.bytes)}` : PLAT_NOTE[k]);
     }
+    // On a phone: the app runs on a computer, so say where to go.
+    if (/iphone|ipad|android/i.test(navigator.userAgent)) set("dl-sub", "The app runs on a computer. Open llm.meshkore.com/contribute there to download it.");
+    // The detected system first on a phone-width screen.
+    const mine = document.querySelector(`[data-plat="${os}"]`);
+    if (mine && mine.parentNode.firstElementChild !== mine) mine.parentNode.prepend(mine);
   }
 
-  // --- steps 3 and 4: install, connect, check ------------------------------------------
-
-  const OS_NAMES = { macos: "macOS", windows: "Windows", linux: "Linux" };
   function drawOsTabs() {
     for (const box of document.querySelectorAll("[data-os-tabs]")) {
       const had = box.contains(document.activeElement);
@@ -518,7 +519,6 @@
     }
   }
 
-  const mb = (b) => `${(b / 2 ** 20).toFixed(0)} MB`;
   function drawInstall() {
     drawOsTabs();
     const w = wallet ? walletId(wallet.pub_hex) : "mkw_…";
@@ -528,21 +528,23 @@
     set(
       "install-note",
       os === "macos"
-        ? "It installs the MeshKore LLM app (Apple silicon Macs). Terminal is in Applications, Utilities."
+        ? "Installs the MeshKore LLM app (Apple silicon Macs). Terminal is in Applications, Utilities."
         : os === "windows"
-          ? "It installs the MeshKore LLM app. To open PowerShell: press the Windows key, type PowerShell, press Enter."
+          ? "Installs the MeshKore LLM app. To open PowerShell: press the Windows key, type PowerShell, press Enter."
           : "On Linux it runs as a background service, with no window."
     );
-    const d = downloads && (os === "macos" ? downloads.macos : os === "windows" ? downloads.windows : null);
-    show("app-alt", !!d);
-    if (d) {
-      const btn = $("app-btn");
-      btn.href = typeof d.link === "string" && d.link.startsWith("/download/") ? d.link : `/download/${os}`;
-      btn.textContent = `Download for ${OS_NAMES[os]}`;
-      set("app-meta", downloads.version && d.bytes ? `Version ${downloads.version} · ${mb(d.bytes)}` : "");
-    }
     set("link-cmd", linkCommand(os, w));
-    $("later-page").href = myPage();
+  }
+
+  // --- step 4: thanks, and the live check -----------------------------------------
+
+  function drawThanks() {
+    if (connected) return;
+    const nick = (profile && typeof profile.nickname === "string" && profile.nickname) || nickOf();
+    set("done-title", nick ? `Thanks, ${nick}!` : "Thank you!");
+    const mine = choice && choice.kind === "upload" ? choice.data : profile ? profile.avatar : currentAvatar();
+    if (A() && wallet) $("done-avatar").replaceChildren(A().ring(A().render(mine, wallet.pub_hex, 120), false));
+    show("backup-line", !!secret);
   }
 
   function stopPolling() {
@@ -554,6 +556,7 @@
     if (poll || connected || !wallet) return;
     baseline = new Set(((profile && profile.machines) || []).map((m) => m && m.id));
     pollCount = 0;
+    pollStart = Date.now();
     poll = setInterval(checkOnce, 5000);
     checkOnce();
   }
@@ -568,37 +571,50 @@
         const fresh = (p.machines || []).filter((m) => m && !baseline.has(m.id));
         if (fresh.length) return celebrate(p, fresh[0]);
       }
-      set("check-sub", `We look every 5 seconds. Checked ${pollCount} ${pollCount === 1 ? "time" : "times"} so far.`);
+      set("check-title", Date.now() - pollStart > 180000 ? "Still waiting for your computer. Is the app open?" : "Waiting for your computer…");
     } catch {
-      set("check-sub", "Can't reach the pool right now. Still trying.");
+      set("check-title", "Can't reach the pool right now. Still trying.");
     }
-    if (step === 4 && pollStart && Date.now() - pollStart > 180000) show("trouble", true);
   }
 
   function celebrate(p, machine) {
     connected = true;
     stopPolling();
     if (step !== 4) goto(4);
-    show("link-box", false);
-    show("check", false);
-    show("trouble", false);
-    show("later-line", false);
-    show("done", true);
-    show("prev", false);
     const nick = typeof p.nickname === "string" && p.nickname ? p.nickname : "friend";
     set("done-title", `You're in, ${nick}!`);
-    const name = machine && typeof machine.name === "string" && machine.name ? machine.name : "Your machine";
-    let sub = `${name} is connected to the pool. It starts earning credits as soon as it helps with a model.`;
-    if (p.picture_pending === true) sub += " Your picture appears in the list in a moment.";
-    set("done-sub", sub);
-    // Their own upload is shown to them at once, even while the list waits.
+    const name = machine && typeof machine.name === "string" && machine.name ? machine.name : "Your computer";
+    set("done-sub", `${name} is helping the pool now. You earn credits while it helps.`);
+    $("check").classList.add("ok");
+    set("check-title", "Connected");
     const mine = choice && choice.kind === "upload" ? choice.data : p.avatar;
     if (A()) $("done-avatar").replaceChildren(A().ring(A().render(mine, wallet.pub_hex, 120), true));
-    $("step-4").querySelector(".cw-h").textContent = "Connected";
-    show("nav", false);
-    $("done-page").href = myPage();
-    $("done-title").tabIndex = -1;
-    $("done-title").focus({ preventScroll: true });
+    $("finish").href = myPage();
+    $("finish").textContent = "See my page";
+    show("prev", false);
+  }
+
+  function downloadBackup() {
+    if (!secret) return;
+    const f = backupFile(wallet.pub_hex, secret.pkcs8_b64, secret.created);
+    const url = URL.createObjectURL(new Blob([f.text], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = f.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    set("backup-state", `Saved as ${f.name}. Keep it private.`);
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // --- returning visitor ------------------------------------------------------------
@@ -607,21 +623,17 @@
     stopPolling();
     show("wizard", false);
     show("back", true);
-    show("delete-confirm", false);
-    show("forget-confirm", false);
     flash(message || "");
     const p = profile || {};
-    const nick = typeof p.nickname === "string" && p.nickname ? p.nickname : "Your profile";
-    set("back-title", nick);
-    if (A()) $("back-avatar").replaceChildren(A().ring(A().render(p.avatar, wallet.pub_hex, 96), !!p.online));
+    const nick = typeof p.nickname === "string" && p.nickname ? p.nickname : "";
+    set("back-title", nick ? `Welcome back, ${nick}` : "Welcome back");
+    if (A()) $("back-avatar").replaceChildren(A().ring(A().render(p.avatar, wallet.pub_hex, 120), !!p.online));
     const n = (p.machines || []).length;
-    const parts = [];
-    parts.push(n ? `${n} ${n === 1 ? "machine" : "machines"} connected now.` : "No machine connected right now.");
-    if (p.listed === false) parts.push("You appear in the public list once a machine of yours has connected.");
-    if (p.picture_pending === true) parts.push("Your picture appears once your machine has connected.");
-    set("back-state", parts.join(" "));
+    let line = n ? `${n} ${n === 1 ? "computer is" : "computers are"} helping the pool.` : "No computer of yours is connected right now.";
+    if (p.listed === false) line += " You appear in the list once one connects.";
+    set("back-state", line);
     $("back-page").href = myPage();
-    $("back-title").tabIndex = -1;
+    $("back-title").focus({ preventScroll: true });
   }
 
   function showWizard(at, asMode) {
@@ -629,30 +641,16 @@
     show("back", false);
     show("wizard", true);
     flash("");
-    if (at === 1) {
-      const p = profile;
-      $("nick").value = mode === "edit" && p && typeof p.nickname === "string" ? p.nickname : $("nick").value;
-      if (mode === "edit" && p) choice = { kind: "keep" };
-      else if (choice && choice.kind === "keep" && !p) choice = null;
-      shuffleFaces(choice && choice.kind === "face" ? choice.seed : null);
-      show("import-line", !wallet);
-      show("have-wallet", !!wallet && mode === "new");
-      if (wallet && mode === "new") set("have-wallet", `This browser already holds a wallet (${walletId(wallet.pub_hex).slice(0, 16)}…). Your profile will use it.`);
-    }
-    if (at !== 1 && profile) {
-      if (typeof profile.nickname === "string") $("nick").value = profile.nickname;
-      choice = { kind: "keep" };
-      drawPreview();
-    }
+    const p = profile;
+    if (p && typeof p.nickname === "string" && (mode === "edit" || at > 1)) $("nick").value = p.nickname;
+    if (p && (mode === "edit" || at > 2)) choice = { kind: "keep" };
+    else if (choice && choice.kind === "keep" && !p) choice = null;
+    faceSeeds = [];
     connected = false;
-    show("done", false);
-    show("nav", true);
-    $("step-4").querySelector(".cw-h").textContent = "Connect your machine";
-    show("link-box", true);
-    show("check", true);
-    show("later-line", true);
-    pollStart = 0;
-    show("trouble", false);
+    $("check").classList.remove("ok");
+    set("done-sub", "Open the app you downloaded. Your computer joins the pool by itself.");
+    $("finish").href = "/#contributors";
+    $("finish").textContent = "See who is in";
     goto(at, false);
   }
 
@@ -665,14 +663,14 @@
       const pub = await crypto.subtle.importKey("raw", unhex(parsed.pub_hex), ED, true, ["verify"]);
       const probe = crypto.getRandomValues(new Uint8Array(32));
       const sig = await crypto.subtle.sign(ED, key, probe);
-      if (!(await crypto.subtle.verify(ED, pub, sig, probe))) throw new Error("That backup file is damaged: its key does not match its wallet.");
+      if (!(await crypto.subtle.verify(ED, pub, sig, probe))) throw new Error("That file is damaged: its key does not match.");
       await keyStore.put({ pub_hex: parsed.pub_hex, key });
       wallet = { pub_hex: parsed.pub_hex, key };
       secret = null;
       rememberMe(wallet.pub_hex);
-      await enter("Wallet loaded from your backup file.");
+      await enter("Welcome back. Your key file worked.");
     } catch (e) {
-      set("form-err", e && e.message && /backup|wallet|file/i.test(e.message) ? e.message : "That file could not be used as a wallet backup.");
+      set("form-err", e && e.message && /backup|wallet|file|key/i.test(e.message) ? e.message : "That file could not be used.");
     }
   }
 
@@ -698,10 +696,11 @@
       show("wizard", false);
       return;
     }
-    $("form").addEventListener("submit", (e) => {
+    $("wizard").addEventListener("submit", (e) => {
       e.preventDefault();
       if (busy) return;
-      if (step === 1) submitProfile();
+      if (step === 1) submitName();
+      else if (step === 2) submitProfile();
       else if (step < STEPS) goto(step + 1);
     });
     $("prev").addEventListener("click", () => {
@@ -712,7 +711,6 @@
     $("nick").addEventListener("input", () => {
       set("nick-err", "");
       $("nick").removeAttribute("aria-invalid");
-      drawPreview();
     });
     $("shuffle").addEventListener("click", () => {
       if (choice && choice.kind === "face") choice = null;
@@ -732,28 +730,22 @@
     });
     // Arrow keys move between the faces, as a radio group does.
     $("faces").addEventListener("keydown", (e) => {
-      const step1 = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-      if (!step1) return;
+      const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+      if (!d) return;
       const all = Array.from($("faces").children);
       const i = all.indexOf(document.activeElement);
       if (i < 0) return;
       e.preventDefault();
-      const next = all[(i + step1 + all.length) % all.length];
+      const next = all[(i + d + all.length) % all.length];
       next.focus();
       next.click();
     });
+    $("backup-download").addEventListener("click", downloadBackup);
     $("import").addEventListener("click", () => $("import-file").click());
     $("import-file").addEventListener("change", () => {
       const file = $("import-file").files && $("import-file").files[0];
       $("import-file").value = "";
       if (file) importBackup(file);
-    });
-    $("backup-download").addEventListener("click", downloadBackup);
-    $("backup-copy").addEventListener("click", async () => {
-      if (!secret) return;
-      const ok = await copyText(backupFile(wallet.pub_hex, secret.pkcs8_b64, secret.created).text);
-      if (ok) backedUp = true;
-      set("backup-state", ok ? "Copied. Paste it into a note or a password manager, and keep it private." : "Copying was blocked by the browser. Use the download button instead.");
     });
     document.addEventListener("click", async (e) => {
       const b = e.target.closest ? e.target.closest("[data-clip]") : null;
@@ -787,16 +779,8 @@
       $("nick").focus();
     });
     $("back-add").addEventListener("click", () => showWizard(3, "new"));
-    $("back-delete").addEventListener("click", () => {
-      show("delete-confirm", true);
-      $("delete-no").focus();
-    });
-    $("delete-no").addEventListener("click", () => {
-      show("delete-confirm", false);
-      $("back-delete").focus();
-    });
-    $("delete-yes").addEventListener("click", async () => {
-      $("delete-yes").disabled = true;
+    $("back-delete").addEventListener("click", async () => {
+      if (!window.confirm("Delete your profile? Your nickname and picture leave the list. Your computers keep helping, as \"Anonymous\".")) return;
       try {
         const r = await signedFetch("DELETE");
         if (!r.ok && r.status !== 404) throw new Error(await errorText(r));
@@ -804,26 +788,17 @@
         $("nick").value = "";
         choice = null;
         showWizard(1, "new");
-        flash("Your profile was deleted. Your wallet is still in this browser, so you can make a new profile any time.");
+        flash("Your profile was deleted.");
       } catch (e) {
         flash(e && e.name !== "TypeError" && e.message ? e.message : "Can't reach the pool right now. Nothing was deleted.");
-      } finally {
-        $("delete-yes").disabled = false;
       }
     });
-    $("forget").addEventListener("click", () => {
-      show("forget-confirm", true);
-      $("forget-no").focus();
-    });
-    $("forget-no").addEventListener("click", () => {
-      show("forget-confirm", false);
-      $("forget").focus();
-    });
-    $("forget-yes").addEventListener("click", async () => {
+    $("forget").addEventListener("click", async () => {
+      if (!window.confirm("Forget your profile on this browser? You will not be able to change it again from here.")) return;
       try {
         await keyStore.del();
       } catch {
-        flash("The browser refused to remove the key. Clear this site's data in the browser settings.");
+        flash("The browser refused. Clear this site's data in the browser settings.");
         return;
       }
       wallet = null;
@@ -833,14 +808,14 @@
       $("nick").value = "";
       choice = null;
       showWizard(1, "new");
-      flash("The key was removed from this browser.");
+      flash("Done. This browser no longer knows your profile.");
     });
 
     fetch("/pool/v1/downloads")
       .then((r) => (r.ok ? r.json() : null))
       .then((v) => {
         downloads = v && typeof v === "object" ? v : null;
-        if (step >= 3) drawInstall();
+        if (step >= 3) drawDownloads();
       })
       .catch(() => {});
 

@@ -5,242 +5,163 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>Join · MeshKore LLM</title>
-<meta name="description" content="Join the MeshKore shared AI pool in four short steps: pick a nickname, save your key, install the app, and your computer starts helping. No email, no account.">
+<meta name="description" content="Join the MeshKore shared AI pool: pick a nickname and a picture, download the app, done. No email, no account.">
 <link rel="stylesheet" href="/style.css?v=@ASSETS@">
 <link rel="stylesheet" href="/people.css?v=@ASSETS@">
 <link rel="stylesheet" href="/contribute.css?v=@ASSETS@">
 </head>
-<body>
-<div class="accent-line" aria-hidden="true"></div>
-<header class="top">
-  <div class="wrap top-in">
-    <a class="brand" href="/" title="MeshKore LLM">
-      <span class="logo" aria-hidden="true"></span>
-      <span class="brand-name">MeshKore LLM</span>
-      <span class="brand-sub">Join</span>
-    </a>
-    <nav class="actions" aria-label="Main">
-      <a href="/#contributors">Contributors</a>
-      <a href="/#network">Network</a>
-      <a href="/try">Try it</a>
-      <a href="https://meshkore.com/llm">About</a>
-      <a href="/docs/index.md">Docs</a>
-    </nav>
-  </div>
+<body class="cw-page">
+<header class="cw-top">
+  <a class="brand" href="/" title="MeshKore LLM">
+    <span class="logo" aria-hidden="true"></span>
+    <span class="brand-name">MeshKore LLM</span>
+  </a>
+  <a class="cw-close" href="/" aria-label="Close and go back to the home page">Close</a>
 </header>
 
-<main class="wrap cw">
-  <div class="cw-head">
-    <p class="eyebrow">Join the pool</p>
-    <h1 class="cw-title">Lend your computer. <span class="kw">Four short steps.</span></h1>
-    <p class="cw-lead">Your computer shares memory it is not using and helps run a big AI model. You earn credits to use the model yourself. It takes about three minutes.</p>
-  </div>
-
+<main class="cw-stage">
   <p class="cw-flash hidden" id="flash" role="status" aria-live="polite"></p>
 
   <!-- A browser without the key maths we need -->
-  <section class="card cw-block hidden" id="unsupported" role="alert">
-    <h2>This browser cannot make your key</h2>
-    <p>Joining creates a small secret key inside your browser. This browser does not support the kind we use (Ed25519). Please open this page in a current version of Chrome, Edge, Firefox or Safari.</p>
-    <p>You can still join without a profile: <a href="/get">download the app</a>. Your machine will show up as "Anonymous".</p>
+  <section class="cw-step hidden" id="unsupported">
+    <h1 class="cw-h">Please use another browser</h1>
+    <p class="cw-p">This one cannot make the small key your profile needs. A current Chrome, Edge, Firefox or Safari can.</p>
+    <a class="pp-btn pp-btn-primary cw-go" href="/get">Download the app anyway</a>
   </section>
 
   <!-- Someone who joined before, on this browser -->
-  <section class="card cw-block cw-back hidden" id="back" aria-labelledby="back-title">
-    <div class="cw-back-top">
-      <span class="cw-back-av" id="back-avatar"></span>
-      <div class="cw-back-who">
-        <p class="eyebrow">Welcome back</p>
-        <h2 id="back-title">Your profile</h2>
-        <p class="cw-back-state" id="back-state"></p>
+  <section class="cw-step cw-center hidden" id="back" aria-labelledby="back-title">
+    <span class="cw-big-av" id="back-avatar"></span>
+    <h1 class="cw-h" id="back-title" tabindex="-1">Welcome back</h1>
+    <p class="cw-p" id="back-state"></p>
+    <a class="pp-btn pp-btn-primary cw-go" id="back-page" href="/">See my page</a>
+    <p class="cw-links">
+      <button type="button" class="cw-link" id="back-edit">Change name or picture</button>
+      <button type="button" class="cw-link" id="back-add">Download the app again</button>
+    </p>
+    <details class="cw-info">
+      <summary>More info</summary>
+      <div class="cw-info-in">
+        <p>Your profile is kept by this browser. Removing it is permanent.</p>
+        <p class="cw-links left">
+          <button type="button" class="cw-link danger" id="back-delete">Delete my profile</button>
+          <button type="button" class="cw-link danger" id="forget">Forget me on this browser</button>
+        </p>
       </div>
-    </div>
-    <div class="cw-back-actions">
-      <a class="pp-btn pp-btn-primary small" id="back-page" href="/">See my page</a>
-      <button type="button" class="pp-btn pp-btn-second small" id="back-edit">Edit nickname or picture</button>
-      <button type="button" class="pp-btn pp-btn-second small" id="back-add">Add a machine</button>
-      <button type="button" class="pp-btn pp-btn-danger small" id="back-delete">Delete profile</button>
-    </div>
-    <div class="cw-confirm hidden" id="delete-confirm" role="group" aria-labelledby="delete-q">
-      <p id="delete-q"><b>Delete your profile?</b> Your nickname and picture are removed from the list. Your wallet and its credits stay, and your machines show up as "Anonymous".</p>
-      <div class="cw-row">
-        <button type="button" class="pp-btn pp-btn-danger small" id="delete-yes">Yes, delete it</button>
-        <button type="button" class="pp-btn pp-btn-quiet small" id="delete-no">Keep it</button>
-      </div>
-    </div>
-    <p class="cw-small">Not you, or done with this browser? <button type="button" class="cw-linkbtn" id="forget">Remove the key from this browser</button></p>
-    <div class="cw-confirm hidden" id="forget-confirm" role="group" aria-labelledby="forget-q">
-      <p id="forget-q"><b>Remove the key from this browser?</b> Without your backup file you can never edit this profile or use its credits again. Nobody can recover it for you.</p>
-      <div class="cw-row">
-        <button type="button" class="pp-btn pp-btn-danger small" id="forget-yes">I have my backup, remove it</button>
-        <button type="button" class="pp-btn pp-btn-quiet small" id="forget-no">Cancel</button>
-      </div>
-    </div>
+    </details>
   </section>
 
-  <div class="cw-cols" id="wizard">
-    <form class="card cw-card" id="form" novalidate aria-labelledby="step-title">
-      <ol class="cw-progress" id="progress" aria-label="Steps">
-        <li data-step="1" aria-current="step"><span class="cw-n">1</span><span class="cw-l">You</span></li>
-        <li data-step="2"><span class="cw-n">2</span><span class="cw-l">Your key</span></li>
-        <li data-step="3"><span class="cw-n">3</span><span class="cw-l">Install</span></li>
-        <li data-step="4"><span class="cw-n">4</span><span class="cw-l">Connect</span></li>
-      </ol>
-      <p class="cw-stepline" id="step-count" aria-live="polite">Step 1 of 4</p>
+  <form class="cw-form" id="wizard" novalidate>
+    <ol class="cw-dots" id="progress" aria-label="Steps">
+      <li data-step="1" aria-current="step"><span>1</span><i class="cw-dot-l">Name</i></li>
+      <li data-step="2"><span>2</span><i class="cw-dot-l">Picture</i></li>
+      <li data-step="3"><span>3</span><i class="cw-dot-l">Download</i></li>
+      <li data-step="4"><span>4</span><i class="cw-dot-l">Done</i></li>
+    </ol>
+    <p class="cw-sr" id="step-count" aria-live="polite">Step 1 of 4</p>
 
-      <!-- Step 1 -->
-      <section class="cw-step" id="step-1" data-title="Pick a nickname">
-        <h2 class="cw-h" tabindex="-1">Pick a nickname</h2>
-        <p class="cw-p">This is the name people see in the list. It does not have to be your real name.</p>
-        <label class="cw-label" for="nick">Nickname</label>
-        <input class="cw-input" id="nick" name="nickname" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="20" aria-describedby="nick-hint nick-err" required>
-        <p class="cw-hint" id="nick-hint">2 to 20 characters: letters, numbers, spaces, dots, dashes and underscores.</p>
+    <!-- 1. Name -->
+    <section class="cw-step" id="step-1" data-title="Name">
+      <h1 class="cw-h" tabindex="-1">What should we call you?</h1>
+      <p class="cw-p">A nickname people will see. It doesn't have to be your real name.</p>
+      <div class="cw-content">
+        <input class="cw-input" id="nick" name="nickname" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="20" placeholder="Your nickname" aria-label="Nickname" aria-describedby="nick-err" required>
         <p class="cw-err" id="nick-err" role="alert"></p>
+      </div>
+    </section>
 
-        <p class="cw-label" id="pic-label">Picture <span class="cw-opt">optional</span></p>
-        <div class="cw-faces" id="faces" role="radiogroup" aria-labelledby="pic-label"></div>
-        <div class="cw-row">
-          <button type="button" class="pp-btn pp-btn-quiet small" id="shuffle">Show other faces</button>
-          <button type="button" class="pp-btn pp-btn-quiet small" id="upload">Upload my own picture</button>
+    <!-- 2. Picture -->
+    <section class="cw-step hidden" id="step-2" data-title="Picture">
+      <h1 class="cw-h" tabindex="-1">Pick a picture</h1>
+      <p class="cw-p">Choose a face, or upload your own.</p>
+      <div class="cw-content">
+        <div class="cw-faces" id="faces" role="radiogroup" aria-label="Picture"></div>
+        <p class="cw-links">
+          <button type="button" class="cw-link" id="shuffle">Other faces</button>
+          <button type="button" class="cw-link" id="upload">Upload a picture</button>
           <input class="cw-file" id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" tabindex="-1" aria-hidden="true">
-        </div>
-        <p class="cw-hint" id="pic-hint">An uploaded picture is made small (160 × 160) here in your browser before it is sent.</p>
+        </p>
         <p class="cw-err" id="pic-err" role="alert"></p>
+      </div>
+    </section>
 
-        <div class="cw-anon">
-          <p><b>You stay anonymous.</b> No email, no account, no password. People see only your nickname and picture.</p>
-        </div>
-        <p class="cw-small" id="import-line">Joined before? <button type="button" class="cw-linkbtn" id="import">Use my wallet backup file</button>
-          <input class="cw-file" id="import-file" type="file" accept="application/json,.json" tabindex="-1" aria-hidden="true"></p>
-        <p class="cw-small hidden" id="have-wallet"></p>
-      </section>
-
-      <!-- Step 2 -->
-      <section class="cw-step hidden" id="step-2" data-title="Keep your key safe">
-        <h2 class="cw-h" tabindex="-1">Keep your key safe</h2>
-        <div id="key-new">
-          <p class="cw-p">Your browser just made a secret key. It is your <b>wallet</b>: the credits you earn go to it, and it is the only proof that this profile is yours.</p>
-          <p class="cw-p">There is no password and no "forgot my key" button. <b>Save a copy now</b>: this is the only time it can be shown.</p>
-          <div class="cw-row">
-            <button type="button" class="pp-btn pp-btn-primary" id="backup-download">Download my key file</button>
-            <button type="button" class="pp-btn pp-btn-second" id="backup-copy">Copy it instead</button>
+    <!-- 3. Download -->
+    <section class="cw-step hidden" id="step-3" data-title="Download">
+      <h1 class="cw-h" tabindex="-1">Download the app</h1>
+      <p class="cw-p" id="dl-sub">Open it once and your computer joins. That's all.</p>
+      <div class="cw-content">
+        <div class="cw-plats" id="plats">
+          <div class="cw-plat" data-plat="macos">
+            <svg class="cw-plat-ic" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.4 12.6c0-2.4 2-3.6 2.1-3.6-1.1-1.7-2.9-1.9-3.5-1.9-1.5-.2-2.9.9-3.7.9-.8 0-1.9-.9-3.2-.8-1.6 0-3.1 1-4 2.4-1.7 3-.4 7.3 1.2 9.7.8 1.2 1.8 2.5 3 2.4 1.2 0 1.7-.8 3.1-.8 1.5 0 1.9.8 3.2.8 1.3 0 2.1-1.2 2.9-2.4.9-1.4 1.3-2.7 1.3-2.8 0 0-2.5-1-2.4-3.9zM14 5.5c.7-.8 1.1-1.9 1-3-1 0-2.1.7-2.8 1.5-.6.7-1.2 1.8-1 2.9 1.1.1 2.1-.6 2.8-1.4z"/></svg>
+            <b>macOS</b>
+            <span class="cw-plat-m" id="meta-macos">Apple silicon</span>
+            <a class="pp-btn pp-btn-primary small" id="dl-macos" href="/download/macos">Download</a>
           </div>
-          <p class="cw-ok" id="backup-state" role="status" aria-live="polite"></p>
-          <p class="cw-hint">Keep the file private, like a house key. Anyone who has it can use your credits.</p>
+          <div class="cw-plat" data-plat="windows">
+            <svg class="cw-plat-ic" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5.5 10.4 4.5v7H3zM11.4 4.4 21 3v8.5h-9.6zM3 12.5h7.4v7L3 18.5zM11.4 12.5H21V21l-9.6-1.4z"/></svg>
+            <b>Windows</b>
+            <span class="cw-plat-m" id="meta-windows">Windows 10 and 11</span>
+            <a class="pp-btn pp-btn-primary small" id="dl-windows" href="/download/windows">Download</a>
+          </div>
+          <div class="cw-plat" data-plat="linux">
+            <svg class="cw-plat-ic" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"/></svg>
+            <b>Linux</b>
+            <span class="cw-plat-m" id="meta-linux">Background service</span>
+            <a class="pp-btn pp-btn-primary small" id="dl-linux" href="/download/linux">Download</a>
+          </div>
         </div>
-        <div class="hidden" id="key-old">
-          <p class="cw-p">Your key is already kept in this browser. Your backup file, if you saved one, still works.</p>
-        </div>
-        <p class="cw-label">Your wallet</p>
-        <div class="cw-code"><code id="wallet-id">–</code><button type="button" data-clip="wallet-id">Copy</button></div>
-        <p class="cw-hint">This part is public. It is safe to share.</p>
-        <p class="cw-notice hidden" id="pending-note">Your picture appears once your machine has connected. Until then people see a drawn face.</p>
-      </section>
 
-      <!-- Step 3 -->
-      <section class="cw-step hidden" id="step-3" data-title="Install on your computer">
-        <h2 class="cw-h" tabindex="-1">Install on your computer</h2>
-        <p class="cw-p">Pick your system. The command already carries your wallet, so this machine earns for you.</p>
+        <details class="cw-src" id="src">
+          <summary>Install from source code</summary>
+          <div class="cw-src-in">
+            <p class="cw-small">For people at home in a terminal. The command already carries your profile, so this machine earns for you.</p>
+            <div class="cw-os" role="tablist" aria-label="Your system" data-os-tabs></div>
+            <p class="cw-small" id="install-how">Paste this in Terminal</p>
+            <div class="cw-code"><code id="install-cmd"></code><button type="button" data-clip="install-cmd">Copy</button></div>
+            <label class="cw-check hidden" id="headless-row"><input type="checkbox" id="headless"> No app window: run it quietly in the background</label>
+            <p class="cw-small" id="install-note"></p>
+            <p class="cw-small"><a href="/docs/join.md">The full guide</a> · <a href="https://github.com/asimovia/meshkore-llm">Source code</a></p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 4. Thanks -->
+    <section class="cw-step cw-center hidden" id="step-4" data-title="Done">
+      <span class="cw-big-av" id="done-avatar"></span>
+      <h1 class="cw-h" id="done-title" tabindex="-1">Thank you!</h1>
+      <p class="cw-p" id="done-sub">Open the app you downloaded. Your computer joins the pool by itself.</p>
+      <div class="cw-content">
+        <p class="cw-live" id="check" role="status" aria-live="polite"><span class="cw-spin" id="check-spin" aria-hidden="true"></span><span id="check-title">Waiting for your computer…</span></p>
+      </div>
+    </section>
+
+    <p class="cw-err" id="form-err" role="alert"></p>
+    <div class="cw-nav" id="nav">
+      <button type="submit" class="pp-btn pp-btn-primary cw-go" id="next">Continue</button>
+      <a class="pp-btn pp-btn-primary cw-go hidden" id="finish" href="/#contributors">See who is in</a>
+      <button type="button" class="cw-link" id="prev">Back</button>
+    </div>
+
+    <details class="cw-info" id="info">
+      <summary>More info</summary>
+      <div class="cw-info-in" data-info="1">
+        <p>No email, no account, no password. People see only your nickname and picture. Letters, numbers, spaces, dots, dashes and underscores; 2 to 20 characters.</p>
+        <p class="cw-small">Joined before on another browser? <button type="button" class="cw-link" id="import">Use my saved key file</button><input class="cw-file" id="import-file" type="file" accept="application/json,.json" tabindex="-1" aria-hidden="true"></p>
+      </div>
+      <div class="cw-info-in hidden" data-info="2"><p>An uploaded picture is made small (160 × 160) here in your browser before it is sent. It appears in the list once your computer has connected.</p></div>
+      <div class="cw-info-in hidden" data-info="3"><p>The app shares memory your computer is not using, so together we can run a model none of us could alone. It never reads your files, and it stops when you quit it. <a href="/docs/security.md">What it can and cannot see</a>.</p></div>
+      <div class="cw-info-in hidden" data-info="4">
+        <p>While your computer helps, you earn credits to use the model yourself. Quit the app any time and it stops. People see your nickname, your picture, your computer's type and how much it helped; nothing else.</p>
+        <p class="cw-small"><b>Not showing up after a few minutes?</b> Apps downloaded before the next update need one line, once, to know it's you. Paste it in a terminal:</p>
         <div class="cw-os" role="tablist" aria-label="Your system" data-os-tabs></div>
-        <div class="cw-pane" id="install-pane">
-          <p class="cw-label" id="install-how">Paste this in Terminal</p>
-          <div class="cw-code block"><code id="install-cmd"></code><button type="button" data-clip="install-cmd">Copy</button></div>
-          <label class="cw-check hidden" id="headless-row"><input type="checkbox" id="headless"> No app window: run it quietly in the background</label>
-          <p class="cw-hint" id="install-note"></p>
-          <div class="cw-alt hidden" id="app-alt">
-            <p class="cw-label">Or download the app</p>
-            <div class="cw-row">
-              <a class="pp-btn pp-btn-second small" id="app-btn" href="/get">Download</a>
-              <span class="cw-hint" id="app-meta"></span>
-            </div>
-            <p class="cw-hint">A downloaded app does not know your wallet yet. You connect it in the next step.</p>
-          </div>
-        </div>
-        <p class="cw-hint">The app asks before it shares anything, and it stops when you quit it. <a href="/docs/security.md">What it can and cannot see</a>.</p>
-      </section>
-
-      <!-- Step 4 -->
-      <section class="cw-step hidden" id="step-4" data-title="Connect your machine">
-        <h2 class="cw-h" tabindex="-1">Connect your machine</h2>
-        <div id="link-box">
-          <p class="cw-p"><b>Used the command in step 3?</b> Nothing more to do. Just wait here.</p>
-          <p class="cw-p"><b>Downloaded the app instead?</b> Open it, then paste this once so it earns into your wallet:</p>
-          <div class="cw-os" role="tablist" aria-label="Your system" data-os-tabs></div>
-          <div class="cw-code block"><code id="link-cmd"></code><button type="button" data-clip="link-cmd">Copy</button></div>
-        </div>
-        <div class="cw-check-box" id="check" role="status" aria-live="polite">
-          <span class="cw-spin" id="check-spin" aria-hidden="true"></span>
-          <div>
-            <p class="cw-check-t" id="check-title">Waiting for your machine…</p>
-            <p class="cw-hint" id="check-sub">We look every 5 seconds. This page updates by itself.</p>
-          </div>
-        </div>
-        <div class="cw-trouble hidden" id="trouble">
-          <p><b>Nothing yet. A few things to check:</b></p>
-          <ul>
-            <li>Is the app running? Look for its icon in the menu bar (Windows: the tray).</li>
-            <li>Did the command finish without an error? You can paste it again.</li>
-            <li>Is a firewall or VPN blocking it? The app needs to reach llm.meshkore.com.</li>
-          </ul>
-          <p>We keep looking. More help: <a href="/docs/join.md">the long guide</a>.</p>
-        </div>
-        <div class="cw-done hidden" id="done">
-          <span class="cw-done-av" id="done-avatar"></span>
-          <h3 id="done-title">You're in!</h3>
-          <p class="cw-p" id="done-sub"></p>
-          <div class="cw-row center">
-            <a class="pp-btn pp-btn-primary" id="done-page" href="/">See my page</a>
-            <a class="pp-btn pp-btn-second" href="/">See everyone</a>
-            <a class="pp-btn pp-btn-second" href="/try">Try the model</a>
-          </div>
-          <p class="cw-hint">You are still anonymous: people see your nickname and picture, nothing else. No email was asked, and none is stored.</p>
-        </div>
-        <p class="cw-small" id="later-line">No time now? Your profile is saved. <a id="later-page" href="/">Open my page</a> and install later.</p>
-      </section>
-
-      <p class="cw-err" id="form-err" role="alert"></p>
-      <div class="cw-nav" id="nav">
-        <button type="button" class="pp-btn pp-btn-quiet" id="prev">Back</button>
-        <button type="submit" class="pp-btn pp-btn-primary" id="next">Next</button>
+        <div class="cw-code"><code id="link-cmd"></code><button type="button" data-clip="link-cmd">Copy</button></div>
+        <p class="cw-small hidden" id="backup-line">Your profile's key lives in this browser. <button type="button" class="cw-link" id="backup-download">Save a copy of it</button> <span id="backup-state" role="status"></span></p>
       </div>
-    </form>
-
-    <aside class="cw-side" aria-label="How you will appear">
-      <div class="card cw-preview">
-        <p class="cw-side-k">How you will appear</p>
-        <span class="cw-preview-av" id="preview-avatar"></span>
-        <p class="cw-preview-name" id="preview-name">your nickname</p>
-        <p class="cw-preview-st">online</p>
-      </div>
-      <div class="card cw-privacy">
-        <p class="cw-side-k">What people see</p>
-        <ul class="cw-yes">
-          <li>Your nickname</li>
-          <li>Your picture, if you add one</li>
-          <li>Your computer's type, and how much it helped</li>
-        </ul>
-        <p class="cw-side-k">What nobody sees</p>
-        <ul class="cw-no">
-          <li>Your name or email: we never ask</li>
-          <li>Your files: the app cannot read them</li>
-          <li>Your secret key: it stays in your browser</li>
-        </ul>
-        <p class="cw-hint"><a href="/docs/faq.md">More about anonymity</a></p>
-      </div>
-    </aside>
-  </div>
+    </details>
+  </form>
 </main>
 
-<footer>
-  <div class="wrap foot-in">
-    <span id="hub">MeshKore LLM</span>
-    <a href="/">Contributors</a>
-    <a href="/try">Try it</a>
-    <a href="/get">All downloads</a>
-    <a href="/docs/security.md">Security</a>
-    <a href="https://meshkore.com/llm">meshkore.com/llm</a>
-  </div>
-</footer>
 <script src="/avatars.js?v=@ASSETS@" defer></script>
 <script src="/contribute.js?v=@ASSETS@" defer></script>
 </body>
