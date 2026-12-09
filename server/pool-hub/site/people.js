@@ -190,6 +190,7 @@ function bootPeople() {
   let drawn = "";
 
   function drawPool(pool) {
+    if (!$("pp-pool")) return;
     const s = poolSummary(pool);
     $("pp-line").className = `pp-line ${s.cls}`;
     set("pp-line-text", s.line);
@@ -245,22 +246,27 @@ function bootPeople() {
     return li;
   }
 
+  // The home shows a short row (data-limit); the people page shows everyone.
+  const stripLimit = Number(strip.dataset.limit) || STRIP_LIMIT;
   function drawStrip(people) {
-    const shown = showAllPeople ? people : people.slice(0, STRIP_LIMIT);
+    const shown = showAllPeople ? people : people.slice(0, stripLimit);
     const nodes = shown.map(personTile);
     for (const c of standIns(people.length)) nodes.push(standInTile(c));
     nodes.push(seatTile()); // always one way in, last
     strip.replaceChildren(...nodes);
     const more = $("pp-strip-more");
-    more.classList.toggle("hidden", people.length <= STRIP_LIMIT);
-    more.textContent = showAllPeople ? "Show fewer" : `Show everyone (${people.length})`;
-    more.setAttribute("aria-expanded", String(showAllPeople));
+    if (more) {
+      more.classList.toggle("hidden", people.length <= stripLimit);
+      more.textContent = showAllPeople ? "Show fewer" : `Show everyone (${people.length})`;
+      more.setAttribute("aria-expanded", String(showAllPeople));
+    }
     const online = people.filter((c) => c.online).length;
     set("pp-count", people.length ? String(people.length) : "");
     set("pp-online-count", people.length ? `${online} online now` : "Be the first.");
   }
 
   function drawBoard(people) {
+    if (!$("pp-board-rows")) return;
     const all = ranking(people, metric);
     const rows = all.slice(0, longBoard ? BOARD_LONG : BOARD_SHORT);
     const list = $("pp-board-rows");
@@ -317,6 +323,7 @@ function bootPeople() {
   }
 
   function note() {
+    if (!$("pp-pool")) return;
     const stale = lastOk && Date.now() - lastOk > REFRESH_MS * 2.5;
     if (!lastOk) set("pp-note", "");
     else set("pp-note", stale ? `Can't reach the pool right now. Showing what it looked like ${agoText((Date.now() - lastOk) / 1000)}.` : "");
@@ -338,9 +345,11 @@ function bootPeople() {
       failures += 1;
       if (!data && failures >= 2) {
         // Nothing to keep: say so, and leave the way in.
-        $("pp-line").className = "pp-line bad";
-        set("pp-line-text", "Can't reach the pool right now. Trying again every few seconds.");
-        set("pp-state", "Unknown");
+        if ($("pp-line")) {
+          $("pp-line").className = "pp-line bad";
+          set("pp-line-text", "Can't reach the pool right now. Trying again every few seconds.");
+          set("pp-state", "Unknown");
+        }
         strip.replaceChildren(seatTile());
         set("pp-online-count", "");
       }
@@ -373,14 +382,16 @@ function bootPeople() {
       selectTab(tabs[next], true);
     });
   });
-  $("pp-strip-more").addEventListener("click", () => {
-    showAllPeople = !showAllPeople;
-    draw();
-  });
-  $("pp-board-more").addEventListener("click", () => {
-    longBoard = !longBoard;
-    draw();
-  });
+  if ($("pp-strip-more"))
+    $("pp-strip-more").addEventListener("click", () => {
+      showAllPeople = !showAllPeople;
+      draw();
+    });
+  if ($("pp-board-more"))
+    $("pp-board-more").addEventListener("click", () => {
+      longBoard = !longBoard;
+      draw();
+    });
 
   load();
   setInterval(() => {

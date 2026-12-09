@@ -31,6 +31,8 @@ const PEOPLE_JS: &str = include_str!("../site/people.js");
 const PEOPLE_CSS: &str = include_str!("../site/people.css");
 const AVATARS_JS: &str = include_str!("../site/avatars.js");
 const CONTRIBUTE_HTML: &str = include_str!("../site/contribute.html");
+const PEOPLE_HTML: &str = include_str!("../site/people.html");
+const DASHBOARD_HTML: &str = include_str!("../site/dashboard.html");
 const CONTRIBUTE_JS: &str = include_str!("../site/contribute.js");
 const CONTRIBUTE_CSS: &str = include_str!("../site/contribute.css");
 
@@ -46,6 +48,24 @@ static INDEX_VERSIONED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
     INDEX_HTML.replace("@ASSETS@", &format!("{:012x}", h & 0xffff_ffff_ffff))
+});
+
+/// The people page: everyone, and the rankings (llm-11).
+static PEOPLE_VERSIONED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in PEOPLE_JS.bytes().chain(PEOPLE_CSS.bytes()).chain(STYLE_CSS.bytes()).chain(AVATARS_JS.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    PEOPLE_HTML.replace("@ASSETS@", &format!("{:012x}", h & 0xffff_ffff_ffff))
+});
+
+/// The pool dashboard: the technical view, on a page of its own (llm-11).
+static DASHBOARD_VERSIONED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in APP_JS.bytes().chain(STYLE_CSS.bytes()).chain(PEOPLE_CSS.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    DASHBOARD_HTML.replace("@ASSETS@", &format!("{:012x}", h & 0xffff_ffff_ffff))
 });
 
 /// The join wizard (POOL77), its assets named by content like the dashboard's.
@@ -79,7 +99,9 @@ const DOCS: &[(&str, &str)] = &[
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(|| async { page(INDEX_VERSIONED.as_str()) }))
-        .route("/cluster", get(|| async { page(INDEX_VERSIONED.as_str()) }))
+        .route("/people", get(|| async { page(PEOPLE_VERSIONED.as_str()) }))
+        .route("/dashboard", get(|| async { page(DASHBOARD_VERSIONED.as_str()) }))
+        .route("/cluster", get(|| async { page(DASHBOARD_VERSIONED.as_str()) }))
         .route("/try", get(|| async { asset("text/html; charset=utf-8", TRY_HTML) }))
         .route("/contribute", get(|| async { page(CONTRIBUTE_VERSIONED.as_str()) }))
         .route("/contribute.js", get(|| async { asset("text/javascript; charset=utf-8", CONTRIBUTE_JS) }))
@@ -183,8 +205,14 @@ mod tests {
     /// under node when it is installed; skipped otherwise.
     #[test]
     fn the_page_names_its_assets_by_content() {
-        assert!(INDEX_HTML.contains("/app.js?v=@ASSETS@"), "placeholder in the source");
-        assert!(!INDEX_VERSIONED.contains("@ASSETS@") && INDEX_VERSIONED.contains("/app.js?v="));
+        assert!(DASHBOARD_HTML.contains("/app.js?v=@ASSETS@"), "placeholder in the source");
+        assert!(!DASHBOARD_VERSIONED.contains("@ASSETS@") && DASHBOARD_VERSIONED.contains("/app.js?v="));
+        for page in [INDEX_VERSIONED.as_str(), PEOPLE_VERSIONED.as_str(), CONTRIBUTE_VERSIONED.as_str()] {
+            assert!(!page.contains("@ASSETS@"), "every placeholder filled");
+        }
+        // One page, one job: the home carries no dashboard (negative control).
+        assert!(!INDEX_HTML.contains("/app.js"), "the home does not load the dashboard");
+        assert!(INDEX_HTML.contains("/dashboard"), "the home links the dashboard");
     }
 
     #[test]

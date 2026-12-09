@@ -649,7 +649,7 @@
     connected = false;
     $("check").classList.remove("ok");
     set("done-sub", "Open the app you downloaded. Your computer joins the pool by itself.");
-    $("finish").href = "/#contributors";
+    $("finish").href = "/people";
     $("finish").textContent = "See who is in";
     goto(at, false);
   }

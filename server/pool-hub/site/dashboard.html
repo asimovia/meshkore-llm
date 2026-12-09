@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Pool dashboard · MeshKore LLM</title>
+<meta name="description" content="Live dashboard of the MeshKore LLM pool: speed, memory, availability, history and every connected computer.">
+<link rel="stylesheet" href="/style.css?v=@ASSETS@">
+<link rel="stylesheet" href="/people.css?v=@ASSETS@">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
+</head>
+<body>
+<div class="accent-line" aria-hidden="true"></div>
+<svg class="defs" width="0" height="0" aria-hidden="true">
+  <defs>
+    <linearGradient id="g-out" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop-out"/><stop offset="1" class="stop-out" stop-opacity="0"/></linearGradient>
+    <linearGradient id="g-in" x1="0" y1="1" x2="0" y2="0"><stop offset="0" class="stop-in"/><stop offset="1" class="stop-in" stop-opacity="0"/></linearGradient>
+    <linearGradient id="g-mem" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop-mem"/><stop offset="1" class="stop-mem" stop-opacity="0"/></linearGradient>
+    <linearGradient id="g-ok" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop-ok"/><stop offset="1" class="stop-ok" stop-opacity="0"/></linearGradient>
+    <linearGradient id="g-grey" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop-grey"/><stop offset="1" class="stop-grey" stop-opacity="0"/></linearGradient>
+  </defs>
+</svg>
+<a class="pp-skip" href="#main">Skip to content</a>
+<header class="top pp-top">
+  <div class="wrap top-in">
+    <a class="brand" href="/" title="MeshKore LLM home">
+      <span class="logo" aria-hidden="true"></span>
+      <span class="brand-name">MeshKore LLM</span>
+      <span class="brand-sub">shared AI pool</span>
+    </a>
+    <nav class="actions" aria-label="Main">
+      <a href="/people">People</a>
+      <a href="/dashboard" aria-current="page">Pool dashboard</a>
+      <a href="/try">Try it</a>
+      <a class="pp-nav-join" href="/contribute">Join</a>
+      <details class="menu" id="docs-menu">
+        <summary>Docs</summary>
+        <div class="menu-body">
+          <p class="menu-title">For people</p>
+          <a href="https://meshkore.com/llm">Project page</a>
+          <a href="/docs/index.md">Technical docs</a>
+          <p class="menu-title">For coding agents</p>
+          <div class="copy-row">
+            <code id="agent-url">https://llm.meshkore.com/llms.txt</code>
+            <button type="button" data-copy="url">Copy URL</button>
+          </div>
+          <div class="copy-row">
+            <span>A prompt that joins and uses the network</span>
+            <button type="button" data-copy="prompt">Copy prompt</button>
+          </div>
+          <a href="/pool/v1/stats">Stats API</a>
+        </div>
+      </details>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <!-- ============ Network: the technical dashboard (app.js) ============ -->
+  <section id="network" class="pp-net hm-first" aria-labelledby="title">
+  <!-- Status line -->
+  <section class="hero" aria-labelledby="title">
+    <div class="hero-top">
+      <p class="eyebrow">MeshKore LLM · live</p>
+      <p id="status" class="status" role="status"><i class="mark" aria-hidden="true"></i><span id="status-text">Connecting</span></p>
+    </div>
+    <h1 id="title" class="title">Pool dashboard</h1>
+    <p id="sentence" class="sentence"><span class="skel w60"></span></p>
+    <p id="note" class="note" aria-live="polite"></p>
+  </section>
+
+  <!-- KPI strip -->
+  <section class="kpis" aria-label="Key figures">
+    <div class="kpi">
+      <p class="k"><span class="tip" id="k-speed-k" tabindex="0" data-tip="How fast one answer is written, token by token: the head engine's own average for its requests.">Speed per request</span></p>
+      <p class="v t-out glow-out"><span class="num" id="k-speed">–</span><span class="unit" id="k-speed-u">tok/s</span></p>
+      <p class="s" id="k-speed-s">&nbsp;</p>
+    </div>
+    <div class="kpi">
+      <p class="k"><span class="tip" tabindex="0" data-tip="The most tokens per second the whole network has written, all clusters together, averaged over a minute, since the hub began recording it.">Peak output</span></p>
+      <p class="v t-out"><span class="num" id="k-peak">–</span><span class="unit">tok/s</span></p>
+      <p class="s" id="k-peak-s">&nbsp;</p>
+    </div>
+    <div class="kpi">
+      <p class="k"><span class="tip" tabindex="0" data-tip="Memory the machines lend that the network can use, and how much of it holds models now.">Memory available</span></p>
+      <p class="v t-mem"><span class="num" id="k-mem">–</span><span class="unit" id="k-mem-u">GiB</span></p>
+      <p class="s" id="k-mem-s">&nbsp;</p>
+    </div>
+    <div class="kpi">
+      <p class="k"><span class="tip" tabindex="0" data-tip="Computers connected to the network right now, lending or not.">Machines</span></p>
+      <p class="v"><span class="num" id="k-nodes">–</span><span class="unit">connected</span></p>
+      <p class="s" id="k-nodes-s">&nbsp;</p>
+    </div>
+    <div class="kpi">
+      <p class="k"><span class="tip" tabindex="0" data-tip="Every token the network has read and written since its history began.">Tokens served</span></p>
+      <p class="v"><span class="num" id="k-tok">–</span><span class="unit">tokens</span></p>
+      <p class="s" id="k-tok-s">&nbsp;</p>
+    </div>
+  </section>
+
+  <!-- Group: the network over a day, and the model -->
+  <section class="group grid" aria-label="Network">
+    <article class="card c-avail" id="card-avail">
+      <header class="card-h"><h2><span class="tip" tabindex="0" data-tip="Share of the time at least one cluster was serving answers.">Availability</span></h2><span class="window">last 24 h</span></header>
+      <div class="avail-top">
+        <div class="gauge-box">
+          <svg class="gauge" id="g-day" viewBox="0 0 120 120" aria-hidden="true"></svg>
+          <div class="gauge-c"><span class="num t-ok" id="d-up">–</span><span class="gk">% serving</span></div>
+        </div>
+        <dl class="mini day-facts">
+          <div><dt>Requests served</dt><dd><span class="num" id="d-req">–</span></dd></div>
+          <div><dt>Tokens</dt><dd><span class="num t-out" id="d-out">–</span><span class="unit">out</span> <span class="num t-in" id="d-in">–</span><span class="unit">in</span></dd></div>
+          <div><dt><span class="tip" tabindex="0" data-tip="Tokens per second the whole network wrote while it was serving, averaged over the day.">Average output</span></dt><dd><span class="num t-out" id="d-rate">–</span><span class="unit">tok/s</span></dd></div>
+          <div><dt>Machines lending</dt><dd><span class="num" id="d-lend">–</span><span class="unit" id="d-lend-u"></span></dd></div>
+        </dl>
+      </div>
+      <div class="plot-box">
+        <svg id="day" class="chart day-chart" role="img" aria-label="Share of each quarter hour with a cluster serving, last 24 hours"></svg>
+        <div class="ctip" role="presentation"></div>
+      </div>
+      <div class="axis"><span id="day-from"></span><span>now</span></div>
+    </article>
+
+    <article class="card c-model" id="card-model">
+      <header class="card-h"><h2>The model</h2><span class="window">now</span></header>
+      <div id="model-body"><span class="skel w60"></span></div>
+    </article>
+
+    <article class="card c-load hidden" id="card-load">
+      <header class="card-h"><h2>Loading the model</h2><span class="window" id="load-window">now</span></header>
+      <div class="load-total">
+        <p class="load-v"><span class="num" id="load-done">–</span><span class="unit" id="load-of"></span></p>
+        <div class="meter big"><i id="load-bar"></i></div>
+      </div>
+      <ul id="load-rows" class="load-rows"></ul>
+    </article>
+  </section>
+
+  <!-- Right now: secondary, a compact strip -->
+  <section class="group" aria-label="Right now">
+    <article class="card c-now" id="card-now">
+      <header class="card-h"><h2>Right now</h2><span class="window">last 10 minutes · live</span></header>
+      <div class="now-strip">
+        <figure class="live">
+          <svg id="live" class="live-svg" role="img" aria-label="Tokens per second, output above the line and input below, last 10 minutes">
+            <g id="live-ref"></g>
+            <path id="live-out-a" class="area-out"/>
+            <path id="live-out" class="line-out"/>
+            <path id="live-in-a" class="area-in"/>
+            <path id="live-in" class="line-in"/>
+            <line id="live-zero" class="zero"/>
+            <text id="live-out-t" class="lab-out" text-anchor="end"></text>
+            <text id="live-in-t" class="lab-in" text-anchor="end"></text>
+            <text id="live-gap" class="gap"></text>
+          </svg>
+          <div class="axis"><span>−10 min</span><span>−5 min</span><span>now</span></div>
+        </figure>
+        <dl class="now-facts">
+          <div><dt><span class="tip" tabindex="0" data-tip="Tokens the network writes per second right now, all clusters together, averaged over the last minute.">Output now</span></dt><dd><span class="num t-out" id="n-out">–</span><span class="unit">tok/s</span></dd></div>
+          <div><dt>Input now</dt><dd><span class="num t-in" id="n-in">–</span><span class="unit">tok/s</span></dd></div>
+          <div><dt><span class="tip" tabindex="0" data-tip="Requests finished per minute, averaged over the last minute.">Requests</span></dt><dd><span class="num" id="n-rpm">–</span><span class="unit">/min</span></dd></div>
+          <div class="slots-fact"><dt><span class="tip" tabindex="0" data-tip="Requests being answered now, out of how many the engines can take at once.">Slots busy</span></dt>
+            <dd><span class="gauge-box tiny"><svg class="gauge" id="g-slots" viewBox="0 0 120 120" aria-hidden="true"></svg></span><span class="num" id="n-slots">–</span></dd></div>
+        </dl>
+      </div>
+    </article>
+  </section>
+
+  <!-- Group: history -->
+  <section class="group" aria-label="History">
+    <div class="group-h">
+      <h2 class="eyebrow">History</h2>
+      <div class="seg" role="group" aria-label="Time window" id="seg">
+        <span class="seg-bg" id="seg-bg" aria-hidden="true"></span>
+        <button type="button" data-window="1h" aria-pressed="false">1h</button>
+        <button type="button" data-window="6h" aria-pressed="true">6h</button>
+        <button type="button" data-window="24h" aria-pressed="false">24h</button>
+        <button type="button" data-window="7d" aria-pressed="false">7d</button>
+        <button type="button" data-window="30d" aria-pressed="false">30d</button>
+      </div>
+    </div>
+    <div class="grid">
+      <article class="card c-tokens" data-chart="tokens">
+        <header class="card-h"><h2>Tokens per minute</h2><span class="window" data-wlabel></span></header>
+        <p class="card-sum"><span class="t-out" id="h-out">–</span> out · <span class="t-in" id="h-in">–</span> in · <span id="h-req">–</span> requests</p>
+        <div class="plot-box">
+          <svg class="chart" role="img" aria-label="Output tokens per minute as bars above the zero line, input tokens below"></svg>
+          <div class="ctip" role="presentation"></div>
+        </div>
+        <div class="axis"><span class="from"></span><span>now</span></div>
+      </article>
+      <article class="card c-rate" data-chart="rate">
+        <header class="card-h"><h2><span class="tip" tabindex="0" data-tip="Tokens per second the whole network wrote, all clusters and requests together, sampled every 2 s while a copy was serving: mean of each bucket, the median dashed. Not the speed of one answer.">Network output rate</span></h2><span class="window" data-wlabel></span></header>
+        <p class="card-sum"><span class="t-out" id="h-rate">–</span> tok/s average while serving · <span class="key-mean">mean</span> <span class="key-med">median</span></p>
+        <div class="plot-box">
+          <svg class="chart" role="img" aria-label="Output rate over time, mean and median"></svg>
+          <div class="ctip" role="presentation"></div>
+        </div>
+        <div class="axis"><span class="from"></span><span>now</span></div>
+      </article>
+    </div>
+    <div class="grid smalls">
+      <article class="card spark" data-key="online">
+        <header class="card-h"><h2>Machines connected</h2><span class="window" data-wlabel></span></header>
+        <p class="sp-v"><span class="num" id="s-online">–</span><span class="delta" id="s-online-d"></span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </article>
+      <article class="card spark" data-key="clusters">
+        <header class="card-h"><h2>Clusters serving</h2><span class="window" data-wlabel></span></header>
+        <p class="sp-v"><span class="num" id="s-clusters">–</span><span class="delta" id="s-clusters-d"></span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </article>
+      <article class="card spark" data-key="mem">
+        <header class="card-h"><h2>Shared memory</h2><span class="window" data-wlabel></span></header>
+        <p class="sp-v"><span class="num t-mem" id="s-mem">–</span><span class="unit">GiB</span><span class="delta" id="s-mem-d"></span></p>
+        <svg class="sp" aria-hidden="true"></svg>
+      </article>
+    </div>
+    <article class="card c-errors" id="card-errors">
+      <header class="card-h"><h2>Errors</h2><span class="window" data-wlabel></span></header>
+      <div class="incidents" id="incidents" aria-live="polite"></div>
+      <div class="sess">
+        <h3>Machine connections ended <span class="window" id="sess-since"></span></h3>
+        <div class="incidents" id="session-ends"></div>
+      </div>
+    </article>
+    <p id="history-note" class="note"></p>
+  </section>
+
+  <!-- Group: machines -->
+  <section class="group" id="machines" aria-label="Machines">
+    <article class="card c-nodes">
+      <header class="card-h">
+        <h2>Machines <span id="node-count" class="count"></span></h2>
+        <span class="tools">
+          <input id="node-filter" class="filter hidden" type="search" placeholder="Filter machines" aria-label="Filter machines">
+          <span class="window">now · select a row for its details</span>
+        </span>
+      </header>
+      <div class="table-scroll" id="node-scroll">
+        <table class="board">
+          <colgroup><col class="c-id"><col class="c-hw"><col class="c-os"><col class="c-mem"><col class="c-role"><col class="c-cluster"><col class="c-up"><col class="c-contrib"><col class="c-state"></colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Machine</th>
+              <th scope="col">Hardware</th>
+              <th scope="col">System</th>
+              <th scope="col">Memory in use / lent</th>
+              <th scope="col">Role</th>
+              <th scope="col">Cluster</th>
+              <th scope="col" class="r"><span class="tip" tabindex="0" data-tip="Time connected since this machine last joined the hub.">Online</span></th>
+              <th scope="col" class="r"><span class="tip" tabindex="0" data-tip="Credits this machine earned serving, from the hub's ledger: tokens its clusters generated, weighted by its share of the model. 1 credit = 1 token.">Credits</span></th>
+              <th scope="col">Status</th>
+            </tr>
+          </thead>
+          <tbody id="node-rows"><tr class="skel-row"><td colspan="9"><span class="skel w100"></span></td></tr></tbody>
+        </table>
+      </div>
+      <p id="empty" class="note hidden">No machine is connected. <a href="/contribute">Join the network.</a></p>
+    </article>
+  </section>
+  </section>
+</main>
+
+
+<footer>
+  <div class="wrap foot-in">
+    <span id="hub">MeshKore LLM</span>
+    <a href="/people">People</a>
+    <a href="/dashboard">Pool dashboard</a>
+    <a href="/try">Try it</a>
+    <a href="/contribute">Join</a>
+    <a href="/pool/v1/stats">Stats API</a>
+    <a href="/llms.txt">llms.txt</a>
+    <a href="/docs/protocol.md">Protocol</a>
+    <a href="https://github.com/asimovia/meshkore-llm">Source</a>
+    <a href="https://meshkore.com/llm">meshkore.com/llm</a>
+  </div>
+</footer>
+<script src="/app.js?v=@ASSETS@" defer></script>
+</body>
+</html>

@@ -148,14 +148,14 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
 }
 
 /* --- home: one idea per section, each with room to breathe -------------------- */
-.hm-hero { min-height: calc(100svh - 62px); display: flex; flex-direction: column; justify-content: center; padding: 48px 0 72px; max-width: 980px; }
+.hm-hero { min-height: min(68svh, 640px); display: flex; flex-direction: column; justify-content: center; padding: 48px 0 72px; max-width: 980px; }
 .hm-hero .pp-title { max-width: 22ch; font-size: clamp(34px, 4.6vw, 64px); line-height: 1.06; }
 .hm-hero .pp-lead { margin-top: 22px; font-size: clamp(16px, 1.4vw, 20px); }
 .hm-hero .pp-cta { margin-top: 34px; }
 .hm-sec { padding: 72px 0 24px; border-top: 1px solid var(--rule); }
 .hm-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin-bottom: 28px; }
-.hm-h h2, .hm-try h2 { font-size: clamp(24px, 2.4vw, 34px); line-height: 1.15; letter-spacing: -0.02em; font-weight: 720; color: #fff; }
-.hm-h h2 .count { color: var(--dim); font-weight: 500; margin-left: 6px; }
+.hm-h h1, .hm-h h2, .hm-try h2 { font-size: clamp(24px, 2.4vw, 34px); line-height: 1.15; letter-spacing: -0.02em; font-weight: 720; color: #fff; }
+.hm-h .count { color: var(--dim); font-weight: 500; margin-left: 6px; }
 .hm-sub { color: var(--mut); font-size: 15px; }
 .hm-more { margin-top: 18px; font-size: 14px; }
 .hm-more a { color: var(--mut); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-2); }
@@ -183,3 +183,13 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
   .pp-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 0; }
   .pp-top .actions .menu { display: none; }
 }
+
+/* --- one page, one job: shared bits of /, /people and /dashboard ------------ */
+.hm-first { border-top: 0; margin-top: 0; padding-top: 48px; }
+.pp-net.hm-first .pp-net-h .eyebrow { font: 720 clamp(24px, 2.4vw, 34px)/1.15 var(--sans); letter-spacing: -0.02em; text-transform: none; color: #fff; }
+.hm-links { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 14px; }
+.hm-links a { color: var(--teal); }
+.hm-links a::after { content: " →"; }
+.actions a[aria-current="page"] { color: var(--ink); }
+#main { scroll-margin-top: 76px; }
+#machines { scroll-margin-top: 80px; }

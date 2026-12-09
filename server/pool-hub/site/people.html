@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>People · MeshKore LLM</title>
+<meta name="description" content="The people who lend their computers to the MeshKore shared AI pool, and who helped most.">
+<link rel="stylesheet" href="/style.css?v=@ASSETS@">
+<link rel="stylesheet" href="/people.css?v=@ASSETS@">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Docs for agents">
+</head>
+<body>
+<div class="accent-line" aria-hidden="true"></div>
+<a class="pp-skip" href="#main">Skip to content</a>
+<header class="top pp-top">
+  <div class="wrap top-in">
+    <a class="brand" href="/" title="MeshKore LLM home">
+      <span class="logo" aria-hidden="true"></span>
+      <span class="brand-name">MeshKore LLM</span>
+      <span class="brand-sub">shared AI pool</span>
+    </a>
+    <nav class="actions" aria-label="Main">
+      <a href="/people" aria-current="page">People</a>
+      <a href="/dashboard">Pool dashboard</a>
+      <a href="/try">Try it</a>
+      <a class="pp-nav-join" href="/contribute">Join</a>
+      <a href="/docs/index.md">Docs</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <!-- ============ 2. The people (people.js) ============ -->
+  <section id="contributors" class="hm-sec hm-first" aria-labelledby="pp-people-h">
+    <header class="hm-h">
+      <h1 id="pp-people-h">Who is in <span class="count" id="pp-count"></span></h1>
+      <p class="hm-sub" id="pp-online-count"></p>
+    </header>
+    <ul class="pp-strip" id="pp-strip" aria-label="Contributors, online first">
+      <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+      <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+      <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+      <li><a class="pp-person pp-seat" href="/contribute"><span class="pp-skel-av pp-seat-ph" aria-hidden="true"></span><span class="pp-name">You?</span><span class="pp-join-chip">Join</span></a></li>
+    </ul>
+    <button type="button" class="pp-more pp-btn pp-btn-quiet small hidden" id="pp-strip-more" aria-expanded="false">Show everyone</button>
+  </section>
+
+  <!-- ============ 5. Rankings ============ -->
+  <section id="rankings" class="hm-sec" aria-labelledby="pp-ranks-h">
+    <header class="hm-h"><h2 id="pp-ranks-h">Top contributors</h2></header>
+    <div class="card pp-ranks">
+      <div class="pp-tabs" role="tablist" aria-label="Ranking" id="pp-tabs">
+        <button type="button" role="tab" id="pp-tab-time" data-metric="time" aria-selected="true" aria-controls="pp-board">Time lent</button>
+        <button type="button" role="tab" id="pp-tab-earned" data-metric="earned" aria-selected="false" aria-controls="pp-board" tabindex="-1">Credits earned</button>
+        <button type="button" role="tab" id="pp-tab-tokens" data-metric="tokens" aria-selected="false" aria-controls="pp-board" tabindex="-1">Tokens served</button>
+        <button type="button" role="tab" id="pp-tab-spent" data-metric="spent" aria-selected="false" aria-controls="pp-board" tabindex="-1">Credits used</button>
+      </div>
+      <div role="tabpanel" id="pp-board" aria-labelledby="pp-tab-time">
+        <p class="pp-board-what" id="pp-board-what">How long each person kept a machine in the pool, last 30 days.</p>
+        <ol class="pp-board" id="pp-board-rows"></ol>
+        <p class="pp-empty hidden" id="pp-board-empty">Nobody here yet. <a href="/contribute">Take the first place.</a></p>
+        <button type="button" class="pp-more hidden" id="pp-board-more" aria-expanded="false">Show more</button>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+
+<footer>
+  <div class="wrap foot-in">
+    <span id="hub">MeshKore LLM</span>
+    <a href="/people">People</a>
+    <a href="/dashboard">Pool dashboard</a>
+    <a href="/try">Try it</a>
+    <a href="/contribute">Join</a>
+    <a href="/pool/v1/stats">Stats API</a>
+    <a href="/llms.txt">llms.txt</a>
+    <a href="/docs/protocol.md">Protocol</a>
+    <a href="https://github.com/asimovia/meshkore-llm">Source</a>
+    <a href="https://meshkore.com/llm">meshkore.com/llm</a>
+  </div>
+</footer>
+<script src="/avatars.js?v=@ASSETS@" defer></script>
+<script src="/people.js?v=@ASSETS@" defer></script>
+</body>
+</html>

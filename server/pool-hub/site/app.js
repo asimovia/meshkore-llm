@@ -749,7 +749,7 @@ function boot() {
   }
   document.addEventListener("click", (e) => {
     const m = $("docs-menu");
-    if (m.open && !m.contains(e.target)) m.open = false;
+    if (m && m.open && !m.contains(e.target)) m.open = false;
   });
 
   // --- status and KPIs ----------------------------------------------------------------------
