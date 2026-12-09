@@ -49,9 +49,9 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
 .pp-state.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); }
 .pp-state.idle { color: var(--mut); }
 .pp-model { display: flex; flex-direction: column; gap: 4px; }
-.pp-facts dt { color: var(--dim); font: 500 11px/16px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; }
-.pp-model-v { font-size: 26px; line-height: 1.25; font-weight: 650; color: #fff; overflow-wrap: anywhere; }
-.pp-facts { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); gap: 20px 32px; }
+.pp-model-k, .pp-facts dt { color: var(--dim); font: 500 11px/16px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; }
+.pp-model-v { font-size: 22px; line-height: 1.25; font-weight: 650; color: #fff; overflow-wrap: anywhere; }
+.pp-facts { margin-top: 18px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; border-top: 1px solid var(--rule); padding-top: 16px; }
 .pp-facts > div { display: flex; flex-direction: column; justify-content: flex-end; }
 .pp-facts dd { margin-top: 4px; font-size: 28px; line-height: 1.2; white-space: nowrap; }
 .pp-facts dd .unit { font-size: 12px; margin-left: 5px; }
@@ -171,10 +171,6 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
 .pp-standin:hover { background: transparent; transform: none; }
 .pp-standin:hover .pp-av { opacity: 0.62; filter: saturate(0.55); }
 .pp-seat .pp-name { color: var(--ink); font-weight: 600; }
-@media (max-width: 900px) {
-  .pp-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .pp-fact-model { grid-column: 1 / -1; }
-}
 @media (max-width: 700px) {
   .hm-hero { min-height: auto; padding: 40px 0 56px; }
   .hm-sec { padding: 52px 0 16px; }
@@ -193,3 +189,15 @@ header.pp-top { position: sticky; top: 0; z-index: 40; background: rgba(3, 7, 18
 .actions a[aria-current="page"] { color: var(--ink); }
 #main { scroll-margin-top: 76px; }
 #machines { scroll-margin-top: 80px; }
+
+/* --- home: everything that matters in the first screen ------------------------ */
+.pp { padding-top: 32px; }
+.pp-people { margin-top: 28px; }
+.pp-people .window a { color: var(--teal); text-transform: none; letter-spacing: 0; font-family: var(--sans); font-size: 13px; }
+.pp-pool-links { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; }
+.pp-pool-links .pp-btn { flex: 1 1 auto; }
+.pp-strip { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 4px; }
+.pp-person { padding: 10px 6px 8px; }
+@media (max-width: 700px) {
+  .pp-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 0; }
+}
