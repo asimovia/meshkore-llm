@@ -90,11 +90,19 @@ message when the disk is short.
 ### 1. Get llama.cpp
 
 All members of a split must run the same llama.cpp build: the RPC wire
-format changes between versions. The pool pins release **b12977**. Use the
-official build for the machine; do not build another version.
+format changes between versions, and the hub only puts machines of one
+build in a copy. Use the official build for the machine; do not build
+another version.
+
+- **To join the copy serving now** (node 0.1.38, the published release):
+  llama.cpp **b12606**, and the node source at commit `8925ada` (step 2).
+- **Today's source** (node 0.1.40, not yet published) pins **b12977**. A
+  machine on it joins only copies of b12977 machines, which exist once
+  0.1.40 ships.
 
 ```bash
-B=b12977
+B=b12606   # b12977 with today's source
+
 mkdir -p ~/.hyverk/engines && cd ~/.hyverk/engines
 # Apple silicon:
 curl -fL https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin-macos-arm64.tar.gz | tar -xz --strip-components 1
@@ -106,7 +114,7 @@ curl -fL https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin
 ./llama-server --list-devices
 ```
 
-`--version` must say `build 12977`. `--list-devices` must show a GPU
+`--version` must say the build you picked (`build 12606` or `build 12977`). `--list-devices` must show a GPU
 (`MTL0`, `CUDA0` or `Vulkan0`); the node lends the first one listed.
 
 ### 2. Build the node
@@ -114,6 +122,7 @@ curl -fL https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin
 ```bash
 git clone https://github.com/asimovia/meshkore-llm ~/.hyverk/src/hyverk
 cd ~/.hyverk/src/hyverk
+git checkout 8925ada   # node 0.1.38, the live copy's build; skip for today's source
 cargo build --release -p hyverk-node
 ```
 
