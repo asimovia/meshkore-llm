@@ -10,8 +10,10 @@ CUDA GPU, Windows).
 
 ## Deployed now
 
-- **Hub:** release v117 of the Fly app `meshkore-agents-host` (tenant
-  `hyverk`), built from llm `30319a8`.
+- **Hub:** release v123 of the Fly app `meshkore-agents-host` (tenant
+  `hyverk`), built from llm `6f59b7d` (2026-12-10). Includes `111486d`,
+  `8f428c4` (listed below as pending: now live) and `b33a828` (a copy
+  whose head fails 4 requests in a row is reformed). Health check: W2.
 - **Pinned model:** `HYVERK_POOL_MODEL=qwen3.6-35b-a3b-q8` in
   `agents/infra/agents-host/tenants.json` (agents `dc5fc2e`). Other hub
   env: min members 2, fill 85 % (Apple unified memory only), RAM off,
