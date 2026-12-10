@@ -1052,6 +1052,11 @@ impl Drop for Spend {
     fn drop(&mut self) {
         let (prompt, completion) = self.meter.lock().unwrap().tokens();
         self.hub.ledger.spend(&self.holder, prompt, completion, crate::hub::unix_now());
+        // A 5xx with nothing generated is the head's engine failing the
+        // request; anything else is an answer (a client error is the
+        // client's).
+        let failed = self.status >= 500 && completion == 0;
+        self.hub.record_answer(self.generation, !failed);
         let outcome = crate::history::outcome(self.status, "");
         self.hub.history.record_request(crate::hub::unix_now(), self.plan, outcome, Some(self.ttfb_ms));
         // One line per request with everything an operator needs (POOL38).

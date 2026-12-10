@@ -104,6 +104,11 @@ pub struct PoolConfig {
     /// on its RPC links for this long is hung and gets reformed (audit
     /// INT-3). Zero turns the check off.
     pub hung_after: Duration,
+    /// A serving copy whose head fails this many answers in a row (engine
+    /// error, nothing generated) with none answered in between is broken
+    /// while its node keeps pinging: it gets reformed. Zero turns the
+    /// check off.
+    pub failing_after: u32,
     /// Node ids the operator trusts (SEC-1, audit 2026-11-25). Only copies
     /// made entirely of them take front-door traffic, and placement never
     /// mixes them with other nodes. `None` trusts every node (tests, a
@@ -194,6 +199,7 @@ impl Default for PoolConfig {
             reconnect_grace: Duration::ZERO,
             silent_grace: Duration::ZERO,
             hung_after: Duration::from_secs(120),
+            failing_after: 4,
             trusted: None,
             adopt_window: Duration::from_secs(45),
             boot_grace: Duration::ZERO,
@@ -257,6 +263,7 @@ impl PoolConfig {
             reconnect_grace: secs("HYVERK_POOL_GRACE_SECS", Duration::from_secs(600)),
             silent_grace: secs("HYVERK_POOL_SILENT_GRACE_SECS", Duration::from_secs(600)),
             hung_after: secs("HYVERK_POOL_HUNG_SECS", base.hung_after),
+            failing_after: std::env::var("HYVERK_POOL_FAILING_ANSWERS").ok().and_then(|v| v.parse().ok()).unwrap_or(base.failing_after),
             trusted: Some(parse_trusted(include_str!(env!("HYVERK_TRUSTED_NODES_SRC")))),
             // A deploy must not tear down a serving copy: members get 150 s to report it back, and no new
             // copy starts for the first 90 s.
@@ -485,6 +492,8 @@ struct Generation {
     /// it has not moved while requests were in flight.
     activity: u64,
     idle_since: Option<Instant>,
+    /// Answers the head failed in a row (see [`PoolHub::record_answer`]).
+    failed_answers: u32,
     /// Said once per generation: a worker's RPC goes through the hub.
     hub_path_logged: bool,
     /// Chosen to be replaced (bigger model, repack) while it still holds
@@ -1877,6 +1886,30 @@ impl PoolHub {
 
     /// Whether any cluster takes front-door requests now: whole, serving,
     /// and made only of trusted nodes.
+    /// How the head of copy `generation` handled one request: `ok` when
+    /// it answered, false when its engine failed it (5xx, nothing
+    /// generated). After [`PoolConfig::failing_after`] failures in a row
+    /// the copy stops taking requests and the same machines form again,
+    /// as for a hung head: a head whose engine errors on every request
+    /// otherwise keeps "serving" for good while its node pings.
+    pub fn record_answer(&self, generation: u64, ok: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(i) = inner.clusters.iter().position(|g| g.id == generation) else { return };
+        let g = &mut inner.clusters[i];
+        if ok {
+            g.failed_answers = 0;
+            return;
+        }
+        g.failed_answers += 1;
+        if self.cfg.failing_after == 0 || !g.serving || g.failed_answers < self.cfg.failing_after {
+            return;
+        }
+        warn!(generation, failed = g.failed_answers, "Head failed every recent request; reforming the cluster");
+        let g = inner.clusters.remove(i);
+        release(&mut inner, g);
+        self.reconcile(&mut inner, Instant::now());
+    }
+
     pub fn is_serving(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.clusters.iter().any(|g| routable(g, &inner.nodes) && self.all_trusted(g))
@@ -2613,6 +2646,7 @@ impl PoolHub {
             stats: None,
             activity: 0,
             idle_since: None,
+            failed_answers: 0,
             hub_path_logged: false,
             draining: false,
         });
@@ -3231,6 +3265,7 @@ impl PoolHub {
             stats: None,
             activity: 0,
             idle_since: None,
+            failed_answers: 0,
             hub_path_logged: false,
             draining: false,
         });
@@ -6708,6 +6743,36 @@ mod tests {
             off.on_message(&head.id(), head_stats(gen, 1, 40, Some(&worker.id())));
         }
         assert!(off.is_serving());
+    }
+
+    /// A head whose engine fails every request (500 "Compute error") while
+    /// its node keeps pinging is reformed after `failing_after` failures in
+    /// a row. Negative controls: an answer in between resets the count; a
+    /// failure from an older generation is ignored; zero turns it off.
+    #[test]
+    fn a_head_that_fails_every_request_is_reformed() {
+        let cfg = || PoolConfig { upgrade_after: Duration::ZERO, failing_after: 3, ..PoolConfig::default() };
+        let hub = hub_with(cfg());
+        let (_head, _worker, gen) = serving_pair(&hub);
+        hub.record_answer(gen, false);
+        hub.record_answer(gen, false);
+        hub.record_answer(gen, true);
+        hub.record_answer(gen, false);
+        hub.record_answer(gen, false);
+        hub.record_answer(gen - 1, false);
+        hub.record_answer(gen + 7, false);
+        assert!(hub.is_serving(), "an answer in between resets the count");
+        assert_eq!(hub.status().generation, Some(gen));
+        hub.record_answer(gen, false);
+        assert!(!hub.is_serving(), "the failing copy takes no more requests");
+        assert_eq!(hub.status().generation, Some(gen + 1), "and the same machines form again");
+
+        let off = hub_with(PoolConfig { failing_after: 0, ..cfg() });
+        let (_h, _w, gen) = serving_pair(&off);
+        for _ in 0..10 {
+            off.record_answer(gen, false);
+        }
+        assert!(off.is_serving(), "the check can be turned off");
     }
 
     /// Audit ESC-1: download progress, once a second per node, must not

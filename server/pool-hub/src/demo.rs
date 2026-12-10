@@ -236,6 +236,7 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
         // the model and its machines while the answer is still being read.
         let _ = tx.send(event("started", serde_json::json!({ "cluster": cluster }))).await;
         // The slot and the link stay held until the answer is done.
+        let generation = slot.generation;
         let _slot = slot;
         let _guard = guard;
         let started = Instant::now();
@@ -245,6 +246,19 @@ pub async fn try_it(State(s): State<AppState>, ClientIp(ip): ClientIp, Json(req)
             async move { tx.send(event("delta", serde_json::json!({ "text": text }))).await.is_ok() }
         }, &mut fold)
         .await;
+        // A head that ends the stream with no text and no finish reason
+        // failed the request (its engine errors at once, e.g. "Compute
+        // error"): say so instead of an empty answer, and count it so a
+        // copy failing every request gets reformed. A page that left is
+        // not counted either way.
+        let empty = fold.completion_tokens == 0 && fold.finish_reason.is_none() && !fold.any_text;
+        if !tx.is_closed() {
+            hub.record_answer(generation, r.is_ok() && !empty);
+        }
+        let r = match r {
+            Ok(()) if empty => Err("the pool's engine failed this request; the copy restarts after repeated failures, try again in a minute".to_string()),
+            r => r,
+        };
         let last = match r {
             Ok(()) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -282,6 +296,8 @@ struct Fold {
     completion_tokens: u64,
     tokens_per_sec: Option<f64>,
     finish_reason: Option<String>,
+    /// Whether any piece of text came (a head may send no usage).
+    any_text: bool,
 }
 
 impl Fold {
@@ -299,7 +315,9 @@ impl Fold {
         if let Some(f) = choice["finish_reason"].as_str() {
             self.finish_reason = Some(f.to_string());
         }
-        choice["delta"]["content"].as_str().filter(|t| !t.is_empty()).map(str::to_string)
+        let text = choice["delta"]["content"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+        self.any_text |= text.is_some();
+        text
     }
 }
 
@@ -456,7 +474,7 @@ mod tests {
         );
         assert_eq!(
             f,
-            Fold { prompt_tokens: 12, completion_tokens: 34, tokens_per_sec: Some(1.25), finish_reason: Some("stop".into()) }
+            Fold { prompt_tokens: 12, completion_tokens: 34, tokens_per_sec: Some(1.25), finish_reason: Some("stop".into()), any_text: true }
         );
         assert_eq!(f.chunk("not json"), None, "garbage is skipped, not fatal");
     }
