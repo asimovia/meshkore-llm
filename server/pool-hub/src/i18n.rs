@@ -181,12 +181,23 @@ pub fn localize(html: &str, path: &str, i18n_js: &str) -> String {
         ));
     }
     head.push_str(&format!("<script src=\"{i18n_js}\"></script>\n</head>"));
-    let (other, label, title, href) = match lang {
-        Lang::En => ("es", "Español", "Ver en español", es.as_str()),
-        Lang::Es => ("en", "English", "View in English", en.as_str()),
+    // Both languages, "EN | ES": the current one marked, the other a link.
+    let (other, title, href) = match lang {
+        Lang::En => ("es", "Ver en español", es.as_str()),
+        Lang::Es => ("en", "View in English", en.as_str()),
     };
+    let link = format!(
+        "<a href=\"{href}\" hreflang=\"{other}\" lang=\"{other}\" data-setlang=\"{other}\" title=\"{title}\">{}</a>",
+        other.to_uppercase()
+    );
+    let current = format!(
+        "<strong aria-current=\"true\" style=\"color:inherit\">{}</strong>",
+        lang.code().to_uppercase()
+    );
+    let (first, second) = if lang == Lang::En { (current, link) } else { (link, current) };
     let switch = format!(
-        "<a href=\"{href}\" hreflang=\"{other}\" lang=\"{other}\" data-setlang=\"{other}\" title=\"{title}\">{label}</a>"
+        "<span class=\"langsw\" role=\"group\" aria-label=\"{}\">{first} <span aria-hidden=\"true\">|</span> {second}</span>",
+        if lang == Lang::Es { "Idioma" } else { "Language" }
     );
     let mut out = html
         .replacen("<html lang=\"en\">", &format!("<html lang=\"{}\">", lang.code()), 1)
