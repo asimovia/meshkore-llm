@@ -40,13 +40,13 @@ function fmtGB(bytes) {
 /** Seconds as a length of time a person reads: "45 min", "4 h 12 min", "2 d 15 h". */
 function fmtDuration(secs) {
   const s = Math.max(0, Math.round(Number(secs) || 0));
-  if (s < 60) return s ? "under a minute" : "0 min";
+  if (s < 60) return s ? T("under a minute") : T("{m} min", { m: 0 });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m} min`;
+  if (m < 60) return T("{m} min", { m: m });
   const h = Math.floor(m / 60);
-  if (h < 24) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+  if (h < 24) return m % 60 ? T("{h} h {m} min", { h: h, m: m % 60 }) : T("{h} h", { h: h });
   const d = Math.floor(h / 24);
-  return h % 24 ? `${d} d ${h % 24} h` : `${d} d`;
+  return h % 24 ? T("{d} d {h} h", { d: d, h: h % 24 }) : T("{d} d", { d: d });
 }
 
 function fmtSpeed(tps) {
@@ -61,8 +61,6 @@ function shortModel(name) {
   return name.replace(/\s*\([^)]*\)/g, "").replace(/-A\d+(\.\d+)?B\b/i, "").trim();
 }
 
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-
 /** The pool in one human sentence, with the colour of its state. */
 function poolSummary(pool) {
   const p = pool || {};
@@ -72,25 +70,28 @@ function poolSummary(pool) {
   const waiting = shortModel(p.waiting_model_name);
   if (p.state === "serving") {
     const n = Math.max(lending, 1);
-    return { cls: "ok", label: "Serving", line: `${plural(n, "machine is", "machines are")} running ${model || "the model"} right now.` };
+    const m = model || T("the model");
+    return { cls: "ok", label: T("Serving"), line: n === 1 ? T("1 machine is running {model} right now.", { model: m }) : T("{n} machines are running {model} right now.", { n: n, model: m }) };
   }
   if (p.state === "loading") {
     const n = Math.max(lending, 1);
-    return { cls: "warn", label: "Loading", line: `${plural(n, "machine is", "machines are")} loading ${model || waiting || "the model"}. Answers start in a moment.` };
+    const m = model || waiting || T("the model");
+    return { cls: "warn", label: T("Loading"), line: n === 1 ? T("1 machine is loading {model}. Answers start in a moment.", { model: m }) : T("{n} machines are loading {model}. Answers start in a moment.", { n: n, model: m }) };
   }
-  if (!online) return { cls: "idle", label: "Waiting", line: "No machine is online right now. The pool starts again as soon as people join." };
+  if (!online) return { cls: "idle", label: T("Waiting"), line: T("No machine is online right now. The pool starts again as soon as people join.") };
+  const w = waiting || T("a model");
   return {
     cls: "idle",
-    label: "Waiting",
-    line: `${plural(online, "machine is", "machines are")} online, waiting for more memory to run ${waiting || "a model"}.`,
+    label: T("Waiting"),
+    line: online === 1 ? T("1 machine is online, waiting for more memory to run {model}.", { model: w }) : T("{n} machines are online, waiting for more memory to run {model}.", { n: online, model: w }),
   };
 }
 
 const METRICS = {
-  time: { stat: "online_secs_30d", fmt: fmtDuration, what: "How long each person kept a machine in the pool, last 30 days." },
-  earned: { stat: "earned", fmt: (v) => `${fmtCompact(v)} credits`, what: "Credits earned by helping to answer other people's questions." },
-  tokens: { stat: "tokens_served", fmt: (v) => `${fmtCompact(v)} tokens`, what: "Text their machines helped to read and write. A token is about three quarters of a word." },
-  spent: { stat: "spent", fmt: (v) => `${fmtCompact(v)} credits`, what: "Credits used asking the model. One credit is one token." },
+  time: { stat: "online_secs_30d", fmt: fmtDuration, what: T("How long each person kept a machine in the pool, last 30 days.") },
+  earned: { stat: "earned", fmt: (v) => T("{n} credits", { n: fmtCompact(v) }), what: T("Credits earned by helping to answer other people's questions.") },
+  tokens: { stat: "tokens_served", fmt: (v) => T("{n} tokens", { n: fmtCompact(v) }), what: T("Text their machines helped to read and write. A token is about three quarters of a word.") },
+  spent: { stat: "spent", fmt: (v) => T("{n} credits", { n: fmtCompact(v) }), what: T("Credits used asking the model. One credit is one token.") },
 };
 
 const statOf = (c, key) => Number(c && c.stats && c.stats[key]) || 0;
@@ -123,16 +124,16 @@ const shortId = (id) => String(id || "").replace(/^mkw_/, "").slice(0, 6);
 /** The name shown for a contributor; a machine with no profile is "Anonymous". */
 function displayName(c) {
   const nick = typeof c.nickname === "string" ? c.nickname.trim() : "";
-  if (c.anonymous) return nick && nick.toLowerCase() !== "anonymous" ? nick : `Anonymous ${shortId(c.id)}`;
-  return nick || `Anonymous ${shortId(c.id)}`;
+  if (c.anonymous) return nick && nick.toLowerCase() !== "anonymous" ? nick : T("Anonymous {id}", { id: shortId(c.id) });
+  return nick || T("Anonymous {id}", { id: shortId(c.id) });
 }
 
 const profileHref = (id) => `/wallet/${encodeURIComponent(String(id))}`;
 
 function personState(c) {
-  if (c.serving) return "helping now";
-  if (c.online) return "online";
-  return "offline";
+  if (c.serving) return T("helping now");
+  if (c.online) return T("online");
+  return T("offline");
 }
 
 /** Offline stand-ins drawn after the real people while the pool is small:
@@ -149,9 +150,9 @@ function standIns(people, target, max) {
 
 function agoText(secs) {
   const s = Math.max(0, Math.round(secs));
-  if (s < 60) return "a moment ago";
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  return `${Math.round(s / 3600)} h ago`;
+  if (s < 60) return T("a moment ago");
+  if (s < 3600) return T("{n} min ago", { n: Math.round(s / 60) });
+  return T("{n} h ago", { n: Math.round(s / 3600) });
 }
 
 // --- the page ---------------------------------------------------------------
@@ -197,13 +198,13 @@ function bootPeople() {
     const state = $("pp-state");
     state.className = `pp-state ${s.cls}`;
     set("pp-state", s.label);
-    const model = shortModel(pool.model_name) || (pool.waiting_model_name ? `${shortModel(pool.waiting_model_name)} (waiting)` : "None loaded");
+    const model = shortModel(pool.model_name) || (pool.waiting_model_name ? T("{model} (waiting)", { model: shortModel(pool.waiting_model_name) }) : T("None loaded"));
     set("pp-model", model);
     set("pp-machines", String(Number(pool.nodes_online) || 0));
     set("pp-memory", fmtGB(pool.lent_bytes));
     set("pp-speed", fmtSpeed(pool.out_tps));
     const total = Number(pool.tokens_served_total) || 0;
-    set("pp-pool-foot", (total ? `${fmtCompact(total)} tokens served so far. ` : "") + "A token is a piece of text, about three quarters of a word.");
+    set("pp-pool-foot", (total ? T("{n} tokens served so far.", { n: fmtCompact(total) }) + " " : "") + T("A token is a piece of text, about three quarters of a word."));
   }
 
   function personTile(c) {
@@ -212,13 +213,13 @@ function bootPeople() {
     a.href = profileHref(c.id);
     const name = displayName(c);
     const state = personState(c);
-    a.setAttribute("aria-label", `${name}, ${state}. Open profile.`);
+    a.setAttribute("aria-label", T("{name}, {state}. Open profile.", { name: name, state: state }));
     const box = el("span", "pp-av");
     box.append(avatar(c, 64));
     a.append(box, el("span", "pp-name", name));
     const st = el("span", "pp-st", state);
     a.append(st);
-    if (me && String(c.id).toLowerCase() === me) a.append(el("span", "pp-you", "you"));
+    if (me && String(c.id).toLowerCase() === me) a.append(el("span", "pp-you", T("you")));
     li.append(a);
     return li;
   }
@@ -226,10 +227,10 @@ function bootPeople() {
   function standInTile(c) {
     const li = el("li");
     const d = el("div", "pp-person off pp-standin");
-    d.setAttribute("aria-label", `${c.nickname}, offline.`);
+    d.setAttribute("aria-label", T("{name}, offline.", { name: c.nickname }));
     const box = el("span", "pp-av");
     if (window.MKAvatar) box.append(window.MKAvatar.ring(window.MKAvatar.render(c.avatar, c.nickname, 64), false));
-    d.append(box, el("span", "pp-name", c.nickname), el("span", "pp-st", "offline"));
+    d.append(box, el("span", "pp-name", c.nickname), el("span", "pp-st", T("offline")));
     li.append(d);
     return li;
   }
@@ -238,10 +239,10 @@ function bootPeople() {
     const li = el("li");
     const a = el("a", "pp-person pp-seat");
     a.href = "/contribute";
-    a.setAttribute("aria-label", "Your place. Join.");
+    a.setAttribute("aria-label", T("Your place. Join."));
     const box = el("span", "pp-av");
     if (window.MKAvatar) box.append(window.MKAvatar.placeholder(64));
-    a.append(box, el("span", "pp-name", "You?"), el("span", "pp-join-chip", "Join"));
+    a.append(box, el("span", "pp-name", T("You?")), el("span", "pp-join-chip", T("Join")));
     li.append(a);
     return li;
   }
@@ -257,12 +258,12 @@ function bootPeople() {
     const more = $("pp-strip-more");
     if (more) {
       more.classList.toggle("hidden", people.length <= stripLimit);
-      more.textContent = showAllPeople ? "Show fewer" : `Show everyone (${people.length})`;
+      more.textContent = showAllPeople ? T("Show fewer") : T("Show everyone ({n})", { n: people.length });
       more.setAttribute("aria-expanded", String(showAllPeople));
     }
     const online = people.filter((c) => c.online).length;
     set("pp-count", people.length ? String(people.length) : "");
-    set("pp-online-count", people.length ? `${online} online now` : "Be the first.");
+    set("pp-online-count", people.length ? T("{n} online now", { n: online }) : T("Be the first."));
   }
 
   function drawBoard(people) {
@@ -278,7 +279,7 @@ function bootPeople() {
         const a = el("a", "pp-row" + (r.rank <= 3 ? ` top${r.rank}` : ""));
         a.href = profileHref(c.id);
         const name = displayName(c);
-        a.setAttribute("aria-label", `Number ${r.rank}: ${name}, ${r.text}. Open profile.`);
+        a.setAttribute("aria-label", T("Number {rank}: {name}, {value}. Open profile.", { rank: r.rank, name: name, value: r.text }));
         const bar = el("span", "pp-bar");
         const fill = el("i");
         fill.style.width = `${Math.max(2, Math.round(r.share * 100))}%`;
@@ -298,7 +299,7 @@ function bootPeople() {
     $("pp-board-empty").classList.toggle("hidden", rows.length > 0);
     const more = $("pp-board-more");
     more.classList.toggle("hidden", all.length <= BOARD_SHORT);
-    more.textContent = longBoard ? "Show top 5" : `Show top ${Math.min(all.length, BOARD_LONG)}`;
+    more.textContent = longBoard ? T("Show top {n}", { n: BOARD_SHORT }) : T("Show top {n}", { n: Math.min(all.length, BOARD_LONG) });
     more.setAttribute("aria-expanded", String(longBoard));
   }
 
@@ -317,7 +318,7 @@ function bootPeople() {
     const mine = me && people.find((c) => String(c.id).toLowerCase() === me);
     const join = $("pp-join");
     if (mine && join) {
-      join.textContent = "Your profile";
+      join.textContent = T("Your profile");
       join.href = "/contribute";
     }
   }
@@ -326,7 +327,7 @@ function bootPeople() {
     if (!$("pp-pool")) return;
     const stale = lastOk && Date.now() - lastOk > REFRESH_MS * 2.5;
     if (!lastOk) set("pp-note", "");
-    else set("pp-note", stale ? `Can't reach the pool right now. Showing what it looked like ${agoText((Date.now() - lastOk) / 1000)}.` : "");
+    else set("pp-note", stale ? T("Can't reach the pool right now. Showing what it looked like {ago}.", { ago: agoText((Date.now() - lastOk) / 1000) }) : "");
     $("pp-pool").classList.toggle("stale", !!stale);
   }
 
@@ -347,8 +348,8 @@ function bootPeople() {
         // Nothing to keep: say so, and leave the way in.
         if ($("pp-line")) {
           $("pp-line").className = "pp-line bad";
-          set("pp-line-text", "Can't reach the pool right now. Trying again every few seconds.");
-          set("pp-state", "Unknown");
+          set("pp-line-text", T("Can't reach the pool right now. Trying again every few seconds."));
+          set("pp-state", T("Unknown"));
         }
         strip.replaceChildren(seatTile());
         set("pp-online-count", "");

@@ -21,6 +21,7 @@ pub mod linkbook;
 pub mod metrics;
 pub mod profiles;
 pub mod relay;
+pub mod i18n;
 pub mod site;
 
 use axum::Router;

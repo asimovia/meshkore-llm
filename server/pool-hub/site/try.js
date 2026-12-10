@@ -16,12 +16,12 @@
   const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
 
   const PHASES = {
-    idle: ["Ready", "Ask a question to start."],
-    queued: ["In line", "Waiting for a free copy of the model."],
-    reading: ["Reading", "The copy is reading your question, layer by layer on every machine."],
-    writing: ["Writing", "Each word goes through every machine of the copy, one after another."],
-    done: ["Done", "Figures below are the engine's own."],
-    error: ["Stopped", ""],
+    idle: [T("Ready"), T("Ask a question to start.")],
+    queued: [T("In line"), T("Waiting for a free copy of the model.")],
+    reading: [T("Reading"), T("The copy is reading your question, layer by layer on every machine.")],
+    writing: [T("Writing"), T("Each word goes through every machine of the copy, one after another.")],
+    done: [T("Done"), T("Figures below are the engine's own.")],
+    error: [T("Stopped"), ""],
   };
   function phase(p, note) {
     const [label, text] = PHASES[p];
@@ -42,22 +42,22 @@
       if (i) box.append(Object.assign(document.createElement("span"), { className: "tl-link" }));
       const node = document.createElement("span");
       node.className = "tl-node" + (i === 0 ? " head" : "");
-      node.textContent = i === 0 ? "head" : `M${i + 1}`;
-      node.title = i === 0 ? "Head: runs the engine and the first layers" : "Worker: holds a share of the layers";
+      node.textContent = i === 0 ? T("head") : `M${i + 1}`;
+      node.title = i === 0 ? T("Head: runs the engine and the first layers") : T("Worker: holds a share of the layers");
       box.append(node);
     }
-    set("path-n", count ? String(count) : "the");
+    set("path-n", count ? String(count) : T("the"));
   }
 
   function facts(c) {
     set("f-model", bare(c.model_name));
     set("f-quant", quant(c.model_name) || "–");
-    if (c.params_total_b) set("f-params", c.params_active_b < c.params_total_b ? `${c.params_total_b}B (${c.params_active_b}B active)` : `${c.params_total_b}B`);
+    if (c.params_total_b) set("f-params", c.params_active_b < c.params_total_b ? T("{total}B ({active}B active)", { total: c.params_total_b, active: c.params_active_b }) : `${c.params_total_b}B`);
     set("f-machines", String(c.machines));
     if (c.accelerators) set("f-hw", c.accelerators.join(" + "));
-    if (c.lent_bytes) set("f-lent", c.ram_bytes ? `${gib(c.lent_bytes)} of ${gib(c.ram_bytes)}` : gib(c.lent_bytes));
+    if (c.lent_bytes) set("f-lent", c.ram_bytes ? T("{lent} of {ram}", { lent: gib(c.lent_bytes), ram: gib(c.ram_bytes) }) : gib(c.lent_bytes));
     if (c.footprint_bytes) set("f-foot", gib(c.footprint_bytes));
-    if (c.generation) set("f-copy", `generation ${c.generation}${c.head ? `, head ${c.head}` : ""}`);
+    if (c.generation) set("f-copy", T("generation {g}", { g: c.generation }) + (c.head ? T(", head {h}", { h: c.head }) : ""));
     chain(c.machines);
   }
 
@@ -66,7 +66,7 @@
     if (s.state === "serving" && s.model_name) {
       facts({ model_name: s.model_name, machines: s.members, lent_bytes: s.lent_bytes, generation: s.generation });
     } else {
-      set("phase-note", "The pool is not serving right now: fewer than two machines lend. Try again later.");
+      set("phase-note", T("The pool is not serving right now: fewer than two machines lend. Try again later."));
     }
   }).catch(() => {});
 
@@ -88,7 +88,7 @@
     e.preventDefault();
     const text = prompt.value.trim();
     if (!text || send.disabled) return;
-    send.disabled = true; send.textContent = "Asking…";
+    send.disabled = true; send.textContent = T("Asking…");
     $("try-error").classList.add("hidden");
     $("cut").classList.add("hidden");
     $("strip").classList.remove("hidden");
@@ -131,7 +131,7 @@
       if (!r.ok || !(r.headers.get("content-type") || "").includes("text/event-stream")) {
         const v = await r.json().catch(() => ({}));
         const wait = r.headers.get("retry-after");
-        throw new Error((v.error || `HTTP ${r.status}`) + (wait ? ` (retry in ${wait} s)` : ""));
+        throw new Error((v.error || `HTTP ${r.status}`) + (wait ? T(" (retry in {s} s)", { s: wait }) : ""));
       }
       const reader = r.body.getReader();
       const dec = new TextDecoder();
@@ -148,7 +148,7 @@
           if (!data) continue;
           const v = JSON.parse(data);
           if (ev === "queued") {
-            phase("queued", v.position > 1 ? `Position ${v.position} in line. Questions go one at a time.` : "Next in line: waiting for the copy to finish the current answer.");
+            phase("queued", v.position > 1 ? T("Position {n} in line. Questions go one at a time.", { n: v.position }) : T("Next in line: waiting for the copy to finish the current answer."));
           } else if (ev === "started") {
             if (v.cluster) facts(v.cluster);
             phase("reading");
@@ -157,7 +157,7 @@
               firstAt = performance.now();
               set("m-ttft", ((firstAt - t0) / 1000).toFixed(1));
               phase("writing");
-              send.textContent = "Writing…";
+              send.textContent = T("Writing…");
             }
             pieces += 1; lastPieces.push(performance.now());
             set("m-out", String(pieces));
@@ -167,11 +167,11 @@
           } else if (ev === "done") {
             summary = v.summary;
           } else if (ev === "error") {
-            throw new Error(v.error + (v.retry_after ? ` (retry in ${v.retry_after} s)` : ""));
+            throw new Error(v.error + (v.retry_after ? T(" (retry in {s} s)", { s: v.retry_after }) : ""));
           }
         }
       }
-      if (!summary) throw new Error("the answer stopped before the end");
+      if (!summary) throw new Error(T("the answer stopped before the end"));
       ended = true;
       const s = summary;
       if (s.cluster) facts(s.cluster);
@@ -182,20 +182,20 @@
         strip.querySelector(".s-speed").textContent = `${s.tokens_per_sec.toFixed(1)} tok/s`;
       }
       const secs = s.elapsed_ms / 1000;
-      phase("done", `${s.completion_tokens} tokens in ${secs.toFixed(1)} s on ${s.cluster ? s.cluster.machines : "the"} machines.`);
+      phase("done", T("{n} tokens in {s} s on {m} machines.", { n: s.completion_tokens, s: secs.toFixed(1), m: s.cluster ? s.cluster.machines : T("the") }));
       if (s.finish_reason === "length") $("cut").classList.remove("hidden");
     } catch (err) {
       ended = true;
       // fetch reports a dropped connection as a bare TypeError.
       const msg = err instanceof TypeError && /network|fetch|load failed/i.test(err.message)
-        ? "The connection to the pool dropped before the answer finished. Try again."
+        ? T("The connection to the pool dropped before the answer finished. Try again.")
         : err.message;
       set("try-error", msg);
       $("try-error").classList.remove("hidden");
       phase("error", msg);
     } finally {
       clearInterval(tick); clearInterval(sampler);
-      send.disabled = false; send.textContent = "Ask";
+      send.disabled = false; send.textContent = T("Ask");
     }
   });
 })();

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>MeshKore LLM · Personas que ejecutan juntas un gran modelo de IA</title>
+<meta name="description" content="Personas que prestan la memoria libre de sus equipos y ejecutan juntas un gran modelo de IA abierto que cualquiera puede usar. Únete en unos minutos o prueba el modelo ya.">
+<link rel="stylesheet" href="/style.css?v=@ASSETS@">
+<link rel="stylesheet" href="/people.css?v=@ASSETS@">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="Documentación para agentes">
+</head>
+<body>
+<div class="accent-line" aria-hidden="true"></div>
+<a class="pp-skip" href="#contributors">Saltar al contenido</a>
+<header class="top pp-top">
+  <div class="wrap top-in">
+    <a class="brand" href="/" title="Inicio de MeshKore LLM">
+      <span class="logo" aria-hidden="true"></span>
+      <span class="brand-name">MeshKore LLM</span>
+      <span class="brand-sub">pool de IA compartido</span>
+    </a>
+    <nav class="actions" aria-label="Principal">
+      <a href="/people">Personas</a>
+      <a href="/dashboard">Panel del pool</a>
+      <a href="/try">Pruébalo</a>
+      <a class="pp-nav-join" href="/contribute">Únete</a>
+      <a href="/docs/index.md">Documentación</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <!-- ============ First screen: pitch, the pool now, who is in (people.js) ============ -->
+  <section id="contributors" class="pp" aria-labelledby="pp-title">
+    <div class="pp-hero">
+      <div class="pp-intro">
+        <p class="eyebrow">Una IA compartida, en manos de las personas</p>
+        <h1 id="pp-title" class="pp-title">Presta la memoria libre de tu equipo y entre todos ejecutamos <span class="kw">un gran modelo de IA que cualquiera puede usar.</span></h1>
+        <p class="pp-lead">Sin servidores de empresa. Cada persona comparte la memoria que su equipo no está usando. Mantienes el anonimato: basta con un apodo.</p>
+        <div class="pp-cta">
+          <a class="pp-btn pp-btn-primary" href="/contribute" id="pp-join">Únete · prestar mi equipo</a>
+          <a class="pp-btn pp-btn-second" href="/try">Pruébalo ahora</a>
+        </div>
+        <p id="pp-line" class="pp-line" role="status" aria-live="polite"><i class="pp-dot" aria-hidden="true"></i><span id="pp-line-text">Comprobando quién está en línea…</span></p>
+      </div>
+
+      <aside class="card pp-pool" id="pp-pool" aria-labelledby="pp-pool-h">
+        <header class="card-h"><h2 id="pp-pool-h">El pool ahora mismo</h2><span class="pp-state" id="pp-state">Comprobando</span></header>
+        <p class="pp-model"><span class="pp-model-k">Modelo</span><span class="pp-model-v" id="pp-model">–</span></p>
+        <dl class="pp-facts">
+          <div><dt>Máquinas en línea</dt><dd><span class="num" id="pp-machines">–</span></dd></div>
+          <div><dt>Memoria compartida</dt><dd><span class="num t-mem" id="pp-memory">–</span><span class="unit">GB</span></dd></div>
+          <div><dt>Velocidad de escritura</dt><dd><span class="num t-out" id="pp-speed">–</span><span class="unit">tokens/s</span></dd></div>
+        </dl>
+        <p class="pp-pool-foot" id="pp-pool-foot">Un token es un fragmento de texto, unas tres cuartas partes de una palabra.</p>
+        <p class="pp-note" id="pp-note" aria-live="polite"></p>
+        <p class="pp-pool-links">
+          <a class="pp-btn pp-btn-second small" href="/dashboard#machines">Equipos conectados</a>
+          <a class="pp-btn pp-btn-second small" href="/dashboard">Panel del pool</a>
+        </p>
+      </aside>
+    </div>
+
+    <article class="card pp-people" aria-labelledby="pp-people-h">
+      <header class="card-h">
+        <h2 id="pp-people-h">Quién participa <span class="count" id="pp-count"></span></h2>
+        <span class="window"><span id="pp-online-count"></span> · <a href="/people">Ver a todos</a></span>
+      </header>
+      <ul class="pp-strip" id="pp-strip" data-limit="7" aria-label="Participantes, primero los que están en línea">
+        <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+        <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+        <li class="pp-skel"><span class="pp-skel-av"></span><span class="skel w100"></span></li>
+        <li><a class="pp-person pp-seat" href="/contribute"><span class="pp-skel-av pp-seat-ph" aria-hidden="true"></span><span class="pp-name">¿Tú?</span><span class="pp-join-chip">Únete</span></a></li>
+      </ul>
+    </article>
+  </section>
+
+</main>
+
+
+<footer>
+  <div class="wrap foot-in">
+    <span id="hub">MeshKore LLM</span>
+    <a href="/people">Personas</a>
+    <a href="/dashboard">Panel del pool</a>
+    <a href="/try">Pruébalo</a>
+    <a href="/contribute">Únete</a>
+    <a href="/pool/v1/stats">API de estadísticas</a>
+    <a href="/llms.txt">llms.txt</a>
+    <a href="/docs/protocol.md">Protocolo</a>
+    <a href="https://github.com/asimovia/meshkore-llm">Código fuente</a>
+    <a href="https://meshkore.com/llm">meshkore.com/llm</a>
+    <!--LANGSWITCH-->
+  </div>
+</footer>
+<script>if (location.hash === "#network") location.replace("/dashboard");</script>
+<script src="/avatars.js?v=@ASSETS@" defer></script>
+<script src="/people.js?v=@ASSETS@" defer></script>
+</body>
+</html>

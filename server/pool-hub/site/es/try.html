@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Pruébalo · MeshKore LLM</title>
+<meta name="description" content="Hazle una pregunta al LLM colaborativo de MeshKore y míralo responder en directo: qué modelo, en cuántas máquinas y a qué velocidad.">
+<link rel="stylesheet" href="/style.css?v=3">
+<link rel="stylesheet" href="/try.css?v=1">
+</head>
+<body class="try-page">
+<header class="top">
+  <div class="wrap top-in">
+  <a class="brand" href="https://meshkore.com/llm" title="Página del proyecto MeshKore LLM">
+    <span class="logo" aria-hidden="true"></span>
+    <span class="brand-name">MeshKore LLM</span>
+    <span class="brand-sub">Pruébalo</span>
+  </a>
+  <nav class="actions">
+    <a href="/">Monitor de la red</a>
+    <a href="/get">Únete a la red</a>
+    <a href="/docs/index.md">Documentación</a>
+  </nav>
+  </div>
+</header>
+
+<main class="tl">
+  <!-- Left: the question and the answer as it is written. -->
+  <section class="tl-main">
+    <form id="try-form" class="tl-card tl-ask">
+      <div class="tl-ask-head">
+        <h1>Pregúntale al pool</h1>
+        <p class="muted">Una prueba en directo de las máquinas que prestan ahora mismo: 10 preguntas por hora, respuestas cortas y no se guarda nada. <a href="/get">Ejecuta un nodo</a> para usarlo de verdad.</p>
+      </div>
+      <textarea id="prompt" maxlength="2000" rows="3" placeholder="Resume en dos líneas por qué tiene sentido compartir la memoria de GPU que no se usa." required></textarea>
+      <div class="tl-ask-foot">
+        <span id="count" class="muted num">0 / 2000</span>
+        <button id="send" type="submit">Preguntar</button>
+      </div>
+      <p id="try-error" class="error hidden" role="alert"></p>
+    </form>
+
+    <!-- Phones: the live status stays in view while the answer scrolls. -->
+    <div class="tl-strip hidden" id="strip" aria-hidden="true">
+      <span class="tl-pill" data-phase="idle"><i></i><span class="s-phase">Listo</span></span>
+      <span class="num s-clock">0.0 s</span>
+      <span class="num t-out s-speed">– tok/s</span>
+    </div>
+
+    <article class="tl-card tl-answer">
+      <p class="label">Respuesta</p>
+      <div id="answer" aria-live="polite"></div>
+      <p id="cut" class="muted hidden">La respuesta se cortó al llegar al límite de la demo.</p>
+    </article>
+  </section>
+
+  <!-- Right: what is happening, live on top and fixed below. -->
+  <aside class="tl-side" aria-label="Qué está pasando">
+    <section class="tl-card tl-live">
+      <div class="tl-live-head">
+        <span class="tl-pill" id="pill" data-phase="idle"><i></i><span id="phase">Listo</span></span>
+        <span class="num tl-clock" id="clock">0.0 s</span>
+      </div>
+      <p class="tl-phase-note muted" id="phase-note">Haz una pregunta para empezar.</p>
+      <div class="tl-metrics">
+        <div><span class="tl-k">Velocidad</span><span class="tl-v num t-out" id="m-speed">–</span><span class="tl-u">tok/s</span></div>
+        <div><span class="tl-k">Palabras generadas</span><span class="tl-v num t-out" id="m-out">0</span><span class="tl-u">tokens</span></div>
+        <div><span class="tl-k">Primera palabra tras</span><span class="tl-v num" id="m-ttft">–</span><span class="tl-u">s</span></div>
+        <div><span class="tl-k">Pregunta</span><span class="tl-v num t-in" id="m-in">–</span><span class="tl-u">tokens</span></div>
+      </div>
+      <svg class="tl-spark" id="spark" viewBox="0 0 300 48" preserveAspectRatio="none" aria-hidden="true">
+        <polyline id="spark-line" points="" />
+      </svg>
+    </section>
+
+    <section class="tl-card tl-path">
+      <p class="label">Cada palabra cruza <span id="path-n">las</span> máquinas</p>
+      <div class="tl-chain" id="chain" data-on="0"></div>
+      <p class="muted tl-path-note">El modelo se reparte por capas: ninguna de estas máquinas podría cargarlo sola.</p>
+    </section>
+
+    <section class="tl-card tl-facts">
+      <p class="label">La copia que responde</p>
+      <dl id="facts">
+        <div><dt>Modelo</dt><dd id="f-model">–</dd></div>
+        <div><dt>Cuantización</dt><dd id="f-quant">–</dd></div>
+        <div><dt>Parámetros</dt><dd id="f-params">–</dd></div>
+        <div><dt>Máquinas</dt><dd id="f-machines">–</dd></div>
+        <div><dt>Hardware</dt><dd id="f-hw">–</dd></div>
+        <div><dt>Memoria prestada</dt><dd id="f-lent">–</dd></div>
+        <div><dt>Modelo en memoria</dt><dd id="f-foot">–</dd></div>
+        <div><dt>Copia</dt><dd id="f-copy">–</dd></div>
+      </dl>
+    </section>
+  </aside>
+</main>
+
+<footer>
+  <div class="wrap foot-in">
+  <span class="muted">Las respuestas vienen de un modelo de pesos abiertos servido por las máquinas de voluntarios. No envíes datos privados.</span>
+  <a href="https://meshkore.com/llm">meshkore.com/llm</a>
+  <a href="https://github.com/asimovia/meshkore-llm">Código fuente</a>
+  <!--LANGSWITCH-->
+  </div>
+</footer>
+<script src="/try.js?v=4" defer></script>
+</body>
+</html>

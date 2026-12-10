@@ -1,0 +1,132 @@
+{
+ "_doc": "SEO79/SEO80 · language policy shared by every MeshKore surface (meshkore.com, llm., architect.). Any implementation (TS, Rust…) must pass these cases. ua: 'human' | 'bot' | null. Only the root page redirects (operator, 2026-12-10): a deep link keeps the language it was shared in.",
+ "preferred": [
+  [
+   "es",
+   "es"
+  ],
+  [
+   "es-ES,es;q=0.9",
+   "es"
+  ],
+  [
+   "es-419,es;q=0.9,en;q=0.8",
+   "es"
+  ],
+  [
+   "es-MX",
+   "es"
+  ],
+  [
+   "en;q=0.4,es;q=0.9",
+   "es"
+  ],
+  [
+   null,
+   "en"
+  ],
+  [
+   "",
+   "en"
+  ],
+  [
+   "en-US,en;q=0.9,es;q=0.8",
+   "en"
+  ],
+  [
+   "fr-FR,fr;q=0.9",
+   "en"
+  ],
+  [
+   "zh-CN",
+   "en"
+  ],
+  [
+   "*",
+   "en"
+  ],
+  [
+   "en;q=0.5,es;q=0.4",
+   "en"
+  ]
+ ],
+ "redirect": [
+  {
+   "path": "/",
+   "al": "es-ES",
+   "cookie": null,
+   "ua": "human",
+   "to": "/es"
+  },
+  {
+   "path": "/faq",
+   "al": "es-419",
+   "cookie": null,
+   "ua": "human",
+   "to": null
+  },
+  {
+   "path": "/",
+   "al": "fr-FR",
+   "cookie": null,
+   "ua": "human",
+   "to": null
+  },
+  {
+   "path": "/",
+   "al": "es",
+   "cookie": null,
+   "ua": "bot",
+   "to": null
+  },
+  {
+   "path": "/",
+   "al": null,
+   "cookie": null,
+   "ua": "bot",
+   "to": null
+  },
+  {
+   "path": "/",
+   "al": "es",
+   "cookie": null,
+   "ua": null,
+   "to": null
+  },
+  {
+   "path": "/",
+   "al": "es-ES",
+   "cookie": "a=1; mk_lang=en",
+   "ua": "human",
+   "to": null
+  },
+  {
+   "path": "/llm",
+   "al": "en-US",
+   "cookie": "mk_lang=es",
+   "ua": "human",
+   "to": null
+  },
+  {
+   "path": "/es",
+   "al": "en",
+   "cookie": "mk_lang=en",
+   "ua": "human",
+   "to": null
+  },
+  {
+   "path": "/directory",
+   "al": "es",
+   "cookie": null,
+   "ua": "human",
+   "to": null
+  },
+  {
+   "path": "/",
+   "al": "en-US",
+   "cookie": "mk_lang=es",
+   "ua": "human",
+   "to": "/es"
+  }
+ ]
+}

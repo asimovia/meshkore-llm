@@ -4,6 +4,8 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert");
+// The page loads i18n.js first; here T is the English identity with placeholders.
+globalThis.T ??= (s, v) => { let o = s; if (v) for (const k in v) o = o.split("{" + k + "}").join(String(v[k])); return o; };
 const {
   mergeFrame, createFeed, linePath, requestTypes, shortVersion, compareVersions, newestVersion, updatePending,
   publicAlias, clusterLabel, splitModel, nodeStatus, sortNodes, filterNodes, availableWindows, niceMax, timePath,

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
+<title>Saldo · MeshKore LLM</title>
+<meta name="description" content="Lo que una máquina o un monedero ha ganado y gastado en el LLM colaborativo de MeshKore: saldo, los últimos 30 días y la actividad reciente.">
+<link rel="stylesheet" href="/style.css?v=3">
+<link rel="stylesheet" href="/account.css?v=2">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+  <a class="brand" href="https://meshkore.com/llm" title="Página del proyecto MeshKore LLM">
+    <span class="logo" aria-hidden="true"></span>
+    <span class="brand-name">MeshKore LLM</span>
+    <span class="brand-sub">Saldo</span>
+  </a>
+  <nav class="actions">
+    <a href="/people">Personas</a>
+    <a href="/dashboard">Panel del pool</a>
+    <a href="/try">Pruébalo</a>
+    <a href="/contribute">Únete</a>
+    <a href="/docs/credits.md">Cómo funcionan los créditos</a>
+    <!--LANGSWITCH-->
+  </nav>
+  </div>
+</header>
+
+<main class="wrap ac">
+  <section class="ac-head">
+    <div class="ac-profile hidden" id="profile">
+      <span class="ac-avatar" id="profile-avatar"></span>
+      <div class="ac-who">
+        <p class="ac-nick" id="profile-nick"></p>
+        <p class="ac-pstate" id="profile-state" role="status"></p>
+      </div>
+    </div>
+    <p class="label" id="kind">Máquina</p>
+    <h1 id="title">Cargando…</h1>
+    <p class="muted mono ac-id" id="full-id"></p>
+    <p class="muted" id="state"></p>
+    <p class="error hidden" id="err" role="alert"></p>
+  </section>
+
+  <section class="ac-tiles" id="tiles" aria-label="Créditos">
+    <div class="tl-card"><span class="ac-k">Saldo</span><span class="ac-v num" id="t-balance">–</span><span class="ac-u">créditos</span></div>
+    <div class="tl-card"><span class="ac-k">Ganado</span><span class="ac-v num t-earn" id="t-earned">–</span><span class="ac-u" id="t-earned-today">sirviendo a otros</span></div>
+    <div class="tl-card"><span class="ac-k">Gastado</span><span class="ac-v num t-spend" id="t-spent">–</span><span class="ac-u">preguntando al pool</span></div>
+    <div class="tl-card"><span class="ac-k">Prestando, 30 días</span><span class="ac-v num" id="t-online">–</span><span class="ac-u" id="t-served">–</span></div>
+  </section>
+
+  <section class="tl-card ac-chart">
+    <div class="ac-chart-head">
+      <p class="label">Últimos 30 días</p>
+      <span class="ac-legend"><i class="earn"></i>Ganado <i class="spend"></i>Gastado</span>
+    </div>
+    <svg id="chart" viewBox="0 0 600 160" preserveAspectRatio="none" role="img" aria-label="Créditos ganados y gastados por día, últimos 30 días"></svg>
+    <div class="ac-axis"><span id="ax-from"></span><span id="ax-to"></span></div>
+  </section>
+
+  <div class="ac-cols">
+    <section class="tl-card">
+      <p class="label">Actividad reciente</p>
+      <p class="muted ac-note">Solo recuentos y tokens. El pool nunca guarda lo que se preguntó ni lo que se respondió.</p>
+      <table class="ac-table"><thead><tr><th>Cuándo</th><th>Qué</th><th class="num">Peticiones</th><th class="num">Tokens</th><th class="num">Créditos</th></tr></thead><tbody id="recent"></tbody></table>
+    </section>
+    <section class="tl-card" id="machines-card">
+      <p class="label" id="machines-label">Esta máquina</p>
+      <div id="machines"></div>
+    </section>
+  </div>
+
+  <p class="muted ac-foot">1 crédito = 1 token, pregunta más respuesta. Los créditos no son dinero. Datos: <a id="api-link" href="#">el JSON detrás de esta página</a>.</p>
+</main>
+
+<script src="/avatars.js?v=1" defer></script>
+<script src="/account.js?v=5" defer></script>
+</body>
+</html>

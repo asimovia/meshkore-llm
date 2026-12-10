@@ -5,6 +5,8 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const { webcrypto } = require("node:crypto");
+// The page loads T() from /i18n.js; outside a browser it returns the English text.
+globalThis.T ??= (s, v) => { let o = s; if (v) for (const k in v) o = o.split("{" + k + "}").join(String(v[k])); return o; };
 const {
   fmtCompact, fmtGB, fmtDuration, fmtSpeed, shortModel, poolSummary, sortContributors, ranking, displayName, profileHref, standIns,
 } = require("../people.js");

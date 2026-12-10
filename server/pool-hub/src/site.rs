@@ -4,9 +4,10 @@
 //! GET; `/llms.txt` lists them. The dashboard is static HTML plus one script
 //! that reads `/pool/v1/events`.
 
+use crate::i18n::{self, Lang};
 use crate::AppState;
 use axum::extract::Path;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -35,6 +36,43 @@ const PEOPLE_HTML: &str = include_str!("../site/people.html");
 const DASHBOARD_HTML: &str = include_str!("../site/dashboard.html");
 const CONTRIBUTE_JS: &str = include_str!("../site/contribute.js");
 const CONTRIBUTE_CSS: &str = include_str!("../site/contribute.css");
+
+// SEO80 · the Spanish twins (W15). Same markup, translated text; the server
+// sets the language, the links and the switcher (src/i18n.rs).
+const INDEX_ES: &str = include_str!("../site/es/index.html");
+const PEOPLE_ES: &str = include_str!("../site/es/people.html");
+const DASHBOARD_ES: &str = include_str!("../site/es/dashboard.html");
+const CONTRIBUTE_ES: &str = include_str!("../site/es/contribute.html");
+const TRY_ES: &str = include_str!("../site/es/try.html");
+const GET_ES: &str = include_str!("../site/es/get.html");
+const ACCOUNT_ES: &str = include_str!("../site/es/account.html");
+const I18N_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/i18n.js"));
+/// `/i18n.js` named by content, like the page assets.
+static I18N_URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("/i18n.js?v={}", fnv(&[I18N_JS])));
+
+fn fnv(parts: &[&str]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in parts.iter().flat_map(|p| p.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{:012x}", h & 0xffff_ffff_ffff)
+}
+
+/// Spanish twins with their asset names filled exactly like the English ones.
+static INDEX_ES_V: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| INDEX_ES.replace("@ASSETS@", &fnv(&[APP_JS, STYLE_CSS, PEOPLE_JS, PEOPLE_CSS, AVATARS_JS])));
+static PEOPLE_ES_V: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| PEOPLE_ES.replace("@ASSETS@", &fnv(&[PEOPLE_JS, PEOPLE_CSS, STYLE_CSS, AVATARS_JS])));
+static DASHBOARD_ES_V: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| DASHBOARD_ES.replace("@ASSETS@", &fnv(&[APP_JS, STYLE_CSS, PEOPLE_CSS])));
+static CONTRIBUTE_ES_V: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| CONTRIBUTE_ES.replace("@ASSETS@", &fnv(&[CONTRIBUTE_JS, CONTRIBUTE_CSS, STYLE_CSS, PEOPLE_CSS, AVATARS_JS])));
+
+/// One human page in the language its URL names.
+fn bilingual(uri: &Uri, en: &str, es: &str) -> Response {
+    let body = if i18n::lang_of(uri.path()) == Lang::Es { es } else { en };
+    page(&i18n::localize(body, uri.path(), &I18N_URL))
+}
 
 /// The install scripts with the release key's public half put in: one
 /// source of truth, `shared/pool/release-key.pub`, for the node, the
@@ -98,12 +136,24 @@ const DOCS: &[(&str, &str)] = &[
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/", get(|| async { page(INDEX_VERSIONED.as_str()) }))
-        .route("/people", get(|| async { page(PEOPLE_VERSIONED.as_str()) }))
-        .route("/dashboard", get(|| async { page(DASHBOARD_VERSIONED.as_str()) }))
-        .route("/cluster", get(|| async { page(DASHBOARD_VERSIONED.as_str()) }))
-        .route("/try", get(|| async { asset("text/html; charset=utf-8", TRY_HTML) }))
-        .route("/contribute", get(|| async { page(CONTRIBUTE_VERSIONED.as_str()) }))
+        .route("/", get(|u: Uri| async move { bilingual(&u, &INDEX_VERSIONED, &INDEX_ES_V) }))
+        .route("/people", get(|u: Uri| async move { bilingual(&u, &PEOPLE_VERSIONED, &PEOPLE_ES_V) }))
+        .route("/dashboard", get(|u: Uri| async move { bilingual(&u, &DASHBOARD_VERSIONED, &DASHBOARD_ES_V) }))
+        .route("/cluster", get(|u: Uri| async move { bilingual(&u, &DASHBOARD_VERSIONED, &DASHBOARD_ES_V) }))
+        .route("/try", get(|u: Uri| async move { bilingual(&u, TRY_HTML, TRY_ES) }))
+        .route("/contribute", get(|u: Uri| async move { bilingual(&u, &CONTRIBUTE_VERSIONED, &CONTRIBUTE_ES_V) }))
+        .route("/get", get(|u: Uri| async move { bilingual(&u, GET_HTML, GET_ES) }))
+        .route("/es", get(|u: Uri| async move { bilingual(&u, &INDEX_VERSIONED, &INDEX_ES_V) }))
+        .route("/es/people", get(|u: Uri| async move { bilingual(&u, &PEOPLE_VERSIONED, &PEOPLE_ES_V) }))
+        .route("/es/dashboard", get(|u: Uri| async move { bilingual(&u, &DASHBOARD_VERSIONED, &DASHBOARD_ES_V) }))
+        .route("/es/cluster", get(|u: Uri| async move { bilingual(&u, &DASHBOARD_VERSIONED, &DASHBOARD_ES_V) }))
+        .route("/es/try", get(|u: Uri| async move { bilingual(&u, TRY_HTML, TRY_ES) }))
+        .route("/es/contribute", get(|u: Uri| async move { bilingual(&u, &CONTRIBUTE_VERSIONED, &CONTRIBUTE_ES_V) }))
+        .route("/es/get", get(|u: Uri| async move { bilingual(&u, GET_HTML, GET_ES) }))
+        .route("/es/node/{id}", get(|u: Uri| async move { bilingual(&u, ACCOUNT_HTML, ACCOUNT_ES) }))
+        .route("/es/wallet/{id}", get(|u: Uri| async move { bilingual(&u, ACCOUNT_HTML, ACCOUNT_ES) }))
+        .route("/i18n.js", get(|| async { asset("text/javascript; charset=utf-8", I18N_JS) }))
+        .route("/sitemap.xml", get(|| async { owned("application/xml; charset=utf-8", &i18n::sitemap()) }))
         .route("/contribute.js", get(|| async { asset("text/javascript; charset=utf-8", CONTRIBUTE_JS) }))
         .route("/contribute.css", get(|| async { asset("text/css; charset=utf-8", CONTRIBUTE_CSS) }))
         .route("/people.js", get(|| async { asset("text/javascript; charset=utf-8", PEOPLE_JS) }))
@@ -111,11 +161,10 @@ pub fn router() -> Router<AppState> {
         .route("/avatars.js", get(|| async { asset("text/javascript; charset=utf-8", AVATARS_JS) }))
         .route("/try.js", get(|| async { asset("text/javascript; charset=utf-8", TRY_JS) }))
         // One machine's or one wallet's balance (pool-trust-and-balance A2).
-        .route("/node/{id}", get(|| async { asset("text/html; charset=utf-8", ACCOUNT_HTML) }))
-        .route("/wallet/{id}", get(|| async { asset("text/html; charset=utf-8", ACCOUNT_HTML) }))
+        .route("/node/{id}", get(|u: Uri| async move { bilingual(&u, ACCOUNT_HTML, ACCOUNT_ES) }))
+        .route("/wallet/{id}", get(|u: Uri| async move { bilingual(&u, ACCOUNT_HTML, ACCOUNT_ES) }))
         .route("/account.js", get(|| async { asset("text/javascript; charset=utf-8", ACCOUNT_JS) }))
         .route("/account.css", get(|| async { asset("text/css; charset=utf-8", ACCOUNT_CSS) }))
-        .route("/get", get(|| async { asset("text/html; charset=utf-8", GET_HTML) }))
         .route("/get.js", get(|| async { asset("text/javascript; charset=utf-8", GET_JS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
@@ -129,6 +178,7 @@ pub fn router() -> Router<AppState> {
         .route("/docs/", get(|| async { doc("index.md") }))
         .route("/docs/{file}", get(|Path(file): Path<String>| async move { doc(&file) }))
         .route("/health", get(|| async { "ok" }))
+        .layer(middleware::from_fn(i18n::lang_routing))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -226,6 +276,48 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             ),
             Err(_) => eprintln!("node not found; dashboard logic not tested here"),
+        }
+    }
+
+    /// SEO80 · W15: an English page that changed after its Spanish twin was
+    /// translated fails here. Translate the change in site/es/<page>.html,
+    /// then `python3 scripts/i18n-accept.py <page>.html`.
+    #[test]
+    fn spanish_twins_in_step() {
+        let sources: serde_json::Value = serde_json::from_str(include_str!("../site/es/_sources.json")).unwrap();
+        let fnv64 = |s: &str| {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in s.bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+            format!("{h:016x}")
+        };
+        for (name, en) in [
+            ("index.html", INDEX_HTML), ("people.html", PEOPLE_HTML), ("dashboard.html", DASHBOARD_HTML),
+            ("contribute.html", CONTRIBUTE_HTML), ("try.html", TRY_HTML), ("get.html", GET_HTML), ("account.html", ACCOUNT_HTML),
+        ] {
+            assert_eq!(
+                sources[name].as_str(), Some(fnv64(en).as_str()),
+                "site/{name} changed since site/es/{name} was translated: translate the change, then python3 scripts/i18n-accept.py {name}"
+            );
+        }
+        // A new page is born bilingual: every English page has a twin.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/site");
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let n = e.file_name().into_string().unwrap();
+            if n.ends_with(".html") {
+                assert!(std::path::Path::new(dir).join("es").join(&n).exists(), "site/{n} has no Spanish twin site/es/{n}");
+                assert!(sources.get(&n).is_some(), "site/{n} is not recorded in site/es/_sources.json");
+            }
+        }
+    }
+
+    #[test]
+    fn every_t_key_has_spanish_under_node() {
+        let test = concat!(env!("CARGO_MANIFEST_DIR"), "/site/test/i18n.test.js");
+        match std::process::Command::new("node").arg("--test").arg(test).output() {
+            Ok(out) => assert!(out.status.success(), "i18n keys:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)),
+            Err(_) => eprintln!("node not found; i18n keys not checked here"),
         }
     }
 
