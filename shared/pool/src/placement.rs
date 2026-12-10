@@ -24,6 +24,12 @@
 //!    would form otherwise, or when demand needs one more copy. A copy
 //!    that holds one is moved to a layout without it once the pool is
 //!    stable. A node never measured is not slow: it gets its chance.
+//! 8. Local networks first (POOL78). Machines behind the same router (the
+//!    hub sees one public address) talk over the LAN, milliseconds apart,
+//!    while every machine outside adds an internet round trip per token. A
+//!    copy forms from one network when that network can hold it; machines
+//!    of different networks share a copy only with what is left. No site
+//!    known (tests, older hubs): no grouping.
 //! 7. Demand (POOL35): while requests queue at the front door, the ladder
 //!    prefers the strongest model that gives one more copy than the pool
 //!    runs; when it does not, the strongest model that fits once.
@@ -101,6 +107,9 @@ pub struct Candidate {
     pub share_only_head: Option<bool>,
     /// The operator prefers it as head when it can be one: after a member holding the model, before free RAM.
     pub preferred_head: bool,
+    /// Its local network as the hub sees it: an opaque label, equal for
+    /// machines behind the same public address (rule 8). `None`: unknown.
+    pub site: Option<String>,
 }
 
 impl Candidate {
@@ -456,8 +465,13 @@ pub fn decide_clusters_with(
     // The floor before spread raises it: a copy from disk may leave out a
     // machine that would download.
     let base_floor = policy.floor();
-    // Spread: one copy on every lending machine, as many as the cap allows.
-    let spread_floor = sorted.len().min(policy.max_members);
+    // Spread: one copy on every lending machine, as many as the cap allows;
+    // on every machine of the largest local network that holds the model
+    // alone, when one does (rule 8): machines outside it would only add an
+    // internet trip per token.
+    let spread_floor = largest_site_that_fits(policy.fixed_model.as_deref().and_then(|id| catalog.get(id)), &sorted, policy)
+        .unwrap_or(sorted.len())
+        .min(policy.max_members);
     let spread_policy;
     let policy = if policy.spread && spread_floor > policy.floor() {
         spread_policy = Policy { min_members: spread_floor, ..policy.clone() };
@@ -533,18 +547,18 @@ pub fn decide_clusters_with(
         if !demand.pressure() && !policy.plan_all {
             let holders: Vec<&Candidate> = pool.iter().copied().filter(|c| holds(c) && !slow.contains(c.node_id.as_str())).collect();
             let floor = if holders.len() < policy.floor() { base_floor } else { policy.floor() };
-            let from_disk = pack(target, holders.into(), policy.max_members, floor);
+            let from_disk = pack_local_first(target, holders.into(), policy.max_members, floor);
             if !from_disk.is_empty() {
                 return from_disk;
             }
         }
         let fast: Vec<&Candidate> = pool.iter().copied().filter(|c| !slow.contains(c.node_id.as_str())).collect();
-        let mut plans = pack(target, fast.into(), policy.max_members, policy.floor());
+        let mut plans = pack_local_first(target, fast.into(), policy.max_members, policy.floor());
         if (!serving && plans.is_empty()) || demand.pressure() {
             let taken: std::collections::HashSet<&str> =
                 plans.iter().flat_map(|p| p.members.iter().map(|m| m.node_id.as_str())).collect();
             let rest: Vec<&Candidate> = pool.iter().copied().filter(|c| !taken.contains(c.node_id.as_str())).collect();
-            plans.extend(pack(target, rest.into(), policy.max_members, policy.floor()));
+            plans.extend(pack_local_first(target, rest.into(), policy.max_members, policy.floor()));
         }
         plans
     };
@@ -603,6 +617,49 @@ pub fn decide_clusters_with(
         }
     }
     ClusterDecision { keep, start }
+}
+
+/// Candidates grouped by local network, each group sorted largest budget
+/// first, groups with most lent first; machines with no site are left out.
+fn by_site<'a>(free: &[&'a Candidate]) -> Vec<Vec<&'a Candidate>> {
+    let mut groups: HashMap<&str, Vec<&Candidate>> = HashMap::new();
+    for c in free {
+        if let Some(site) = c.site.as_deref() {
+            groups.entry(site).or_default().push(c);
+        }
+    }
+    let mut out: Vec<Vec<&Candidate>> = groups.into_values().filter(|g| g.len() >= 2).map(by_budget).collect();
+    let total = |g: &Vec<&Candidate>| g.iter().map(|c| c.budget_bytes as u128).sum::<u128>();
+    out.sort_by(|a, b| total(b).cmp(&total(a)).then_with(|| a[0].node_id.cmp(&b[0].node_id)));
+    out
+}
+
+/// Members of the largest local network that holds `model` on its own
+/// (rule 8); `None` when no network does or the model is not known.
+fn largest_site_that_fits(model: Option<&ModelSpec>, sorted: &[&Candidate], policy: &Policy) -> Option<usize> {
+    let model = model?;
+    by_site(sorted)
+        .into_iter()
+        .filter(|g| fit_model(model, g, policy.max_members, policy.floor()).is_some())
+        .map(|g| g.len())
+        .max()
+}
+
+/// [`pack`], one local network at a time first (rule 8): every network
+/// packs its own copies, then what is left of all of them packs together.
+fn pack_local_first(model: &ModelSpec, free: VecDeque<&Candidate>, max_members: usize, min_members: usize) -> Vec<Plan> {
+    let all: Vec<&Candidate> = free.into_iter().collect();
+    let mut plans = Vec::new();
+    let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for group in by_site(&all) {
+        for p in pack(model, group.into(), max_members, min_members) {
+            used.extend(all.iter().filter(|c| p.contains(&c.node_id)).map(|c| c.node_id.as_str()));
+            plans.push(p);
+        }
+    }
+    let rest: VecDeque<&Candidate> = all.into_iter().filter(|c| !used.contains(c.node_id.as_str())).collect();
+    plans.extend(pack(model, rest, max_members, min_members));
+    plans
 }
 
 /// As many full copies of `model` as fit in `free` (sorted largest budget
@@ -1021,6 +1078,40 @@ mod tests {
         let plan = best_fit(&c, &[node("a", 20), node("b", 30)], &policy).unwrap();
         assert_eq!(plan.head(), "b");
         assert_eq!(plan.members[0].share_bytes, 25 * GIB + 3 * GIB, "the table plus 5/25 of the 15 GiB of layers");
+    }
+
+    /// POOL78, rule 8: machines behind one router form their copy together
+    /// and the machines outside wait in reserve instead of each adding an
+    /// internet trip per token. Negative control: with no site known the
+    /// same budgets give two copies that each mix the networks.
+    #[test]
+    fn a_local_network_forms_its_copy_before_mixing() {
+        let at = |id: &str, gib: u64, site: &str| Candidate { site: Some(site.into()), ..node(id, gib) };
+        let lan = [at("a1", 22, "home"), at("a2", 21, "home"), at("x", 20, "far-1"), at("y", 19, "far-2")];
+        let policy = fixed("mid").with_min_members(2);
+        let d = decide_clusters(&catalog(), &lan, &[], true, &policy);
+        assert_eq!(d.start.len(), 1, "{:?}", d.start);
+        assert!(d.start[0].contains("a1") && d.start[0].contains("a2"), "the home pair serves: {:?}", d.start[0]);
+
+        let blind: Vec<Candidate> = lan.iter().map(|c| Candidate { site: None, ..c.clone() }).collect();
+        let d = decide_clusters(&catalog(), &blind, &[], true, &policy);
+        assert_eq!(d.start.len(), 2);
+        assert!(d.start.iter().all(|p| p.contains("a1") != p.contains("a2")), "without sites each copy mixes: {:?}", d.start);
+
+        // Spread keeps to the network that holds the model; without sites
+        // it takes every machine.
+        let spread = policy.clone().with_spread(true);
+        let d = decide_clusters(&catalog(), &lan, &[], true, &spread);
+        assert_eq!(d.start.len(), 1);
+        assert_eq!(d.start[0].members.len(), 2, "{:?}", d.start[0]);
+        assert!(d.start[0].contains("a1") && d.start[0].contains("a2"));
+        let d = decide_clusters(&catalog(), &blind, &[], true, &spread);
+        assert_eq!(d.start[0].members.len(), 4);
+
+        // A network too small for the model alone: everyone packs together.
+        let small = [at("a1", 15, "home"), at("a2", 14, "home"), at("x", 20, "far-1"), at("y", 19, "far-2")];
+        let d = decide_clusters(&catalog(), &small, &[], true, &policy);
+        assert_eq!(d.start.len(), 1, "{:?}", d.start);
     }
 
     fn catalog() -> Catalog {

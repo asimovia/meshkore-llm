@@ -208,6 +208,7 @@ button:focus-visible, a:focus-visible, .tip:focus-visible, summary:focus-visible
 .replica-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--mut); margin-bottom: 10px; }
 .replica-head .rid { color: var(--ink); font-family: var(--mono); margin-right: 8px; }
 .replica-head .ok { color: var(--emerald); }
+.replica-head .lan { margin-left: 8px; padding: 1px 7px; border: 1px solid var(--line-2); border-radius: 999px; font-size: 11.5px; color: var(--ink); }
 .replica-head b { font-weight: 400; color: var(--ink); font-family: var(--mono); }
 .split-bar { display: flex; gap: 3px; height: 30px; border-radius: 9px; overflow: hidden; background: #0b0f14; }
 .split-bar i { display: block; min-width: 6px; }

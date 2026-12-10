@@ -467,6 +467,11 @@ pub enum Departure {
 }
 
 impl NodeEntry {
+    /// Its local network for placement (POOL78); see [`site_label`].
+    fn site(&self) -> Option<String> {
+        self.ip.map(site_label)
+    }
+
     /// Everything the node lends, GPU and RAM.
     fn lent_bytes(&self) -> u64 {
         self.budget_bytes + self.ram_budget_bytes.unwrap_or(0)
@@ -836,6 +841,11 @@ pub struct NodeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<DownloadInfo>,
     pub online_secs: u64,
+    /// Local network it shares with other machines online (POOL78): "1",
+    /// "2"... by the order of their ids. Absent when no other machine is
+    /// behind its router. Never the address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     pub version: String,
     /// Its disk cannot hold its model: free space its owner must make.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -951,6 +961,10 @@ pub struct ClusterInfo {
     /// Workers whose RPC stream runs through the hub relay instead of a
     /// direct link, as the head reports it (audit PERF-1). 0 is the goal.
     pub rpc_through_hub: usize,
+    /// The local network all its machines share (POOL78), as
+    /// [`NodeInfo::network`] names it; absent when they span networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_network: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2259,6 +2273,7 @@ impl PoolHub {
                 budget_bytes: n.lent_bytes(),
                 accel_bytes: n.budget_bytes,
                 link: inner.links.get(&n.hello.node_id).map(|(_, q)| q.clone()),
+                site: n.site(),
                 ..Candidate::default()
             })
             .collect()
@@ -2349,6 +2364,7 @@ impl PoolHub {
             .iter()
             .flat_map(|g| g.plan.members.iter().enumerate().map(move |(i, m)| (m.node_id.as_str(), (g, i))))
             .collect();
+        let nets = network_labels(inner.nodes.values().map(|n| (n.hello.node_id.as_str(), n.site())));
         let mut nodes: Vec<NodeInfo> = inner
             .nodes
             .values()
@@ -2417,6 +2433,7 @@ impl PoolHub {
                         _ => None,
                     }),
                     online_secs: now.duration_since(n.joined).as_secs(),
+                    network: nets.get(n.hello.node_id.as_str()).cloned(),
                     version: n.hello.version.clone(),
                     disk_short: n.disk_short.clone(),
                     disk: n.disk.clone(),
@@ -2484,6 +2501,11 @@ impl PoolHub {
                     capacity_tps: single * g.model.parallel as f64,
                     tokens_per_sec: inner.traffic.cluster_tps.get(&g.id).copied().unwrap_or(0.0),
                     rpc_through_hub: g.stats.as_ref().map_or(0, |s| s.links.iter().filter(|l| l.path == "hub").count()),
+                    local_network: {
+                        let mut it = g.plan.members.iter().map(|m| nets.get(m.node_id.as_str()));
+                        let first = it.next().flatten().cloned();
+                        first.filter(|f| it.all(|x| x == Some(f)))
+                    },
                 }
             })
             .collect();
@@ -2678,6 +2700,7 @@ impl PoolHub {
                 // An adopted copy already runs: no head is being chosen.
                 share_only_head: None,
                 preferred_head: false,
+                site: n.site(),
             })
             .collect()
     }
@@ -2750,6 +2773,7 @@ impl PoolHub {
                 // they update, so a release never strands a forming copy.
                 share_only_head: n.hello.caps.as_ref().and_then(|c| c.share_only_head),
                 preferred_head: PREFERRED_HEADS.contains(&n.hello.node_id),
+                site: n.site(),
                 // What it staged and finished counts as on its disk.
                 cached_models: {
                     let mut c = n.hello.cached_models.clone();
@@ -3889,6 +3913,38 @@ pub fn ip_group(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// A node's local network as placement compares it (POOL78): an opaque
+/// label of its public address group, equal for machines behind one
+/// router. Never the address itself: it shows in no page or log.
+pub fn site_label(ip: IpAddr) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ip_group(ip).hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Public names of the local networks with two machines or more (POOL78):
+/// node id -> "1", "2"..., networks numbered by their smallest node id so
+/// the numbers hold while the same machines stay.
+pub fn network_labels<'a>(nodes: impl Iterator<Item = (&'a str, Option<String>)>) -> HashMap<&'a str, String> {
+    let mut by_site: std::collections::BTreeMap<String, Vec<&'a str>> = std::collections::BTreeMap::new();
+    for (id, site) in nodes {
+        if let Some(site) = site {
+            by_site.entry(site).or_default().push(id);
+        }
+    }
+    let mut groups: Vec<Vec<&'a str>> = by_site.into_values().filter(|g| g.len() >= 2).collect();
+    for g in &mut groups {
+        g.sort_unstable();
+    }
+    groups.sort_by(|a, b| a[0].cmp(b[0]));
+    groups
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, g)| g.into_iter().map(move |id| (id, (i + 1).to_string())))
+        .collect()
+}
+
 /// The name a node shows in public: `node-` and the first six characters
 /// of its key, never the name it sent.
 pub fn public_alias(node_id: &str) -> String {
@@ -4104,6 +4160,37 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         let session = hub.admit("nonce-1", hello(&key, "nonce-1", name, budget_gib), ip, tx)?;
         Ok(FakeNode { key, rx, session })
+    }
+
+    /// POOL78: machines behind one public address show as one local
+    /// network on the dashboard (a number, never the address), and a copy
+    /// made only of them says so. Negative controls: a machine alone on
+    /// its address and one with no address get no network; a copy that
+    /// spans addresses has no `local_network`.
+    #[test]
+    fn machines_behind_one_router_show_as_one_local_network() {
+        let hub = hub_with(pair_cfg());
+        let home: IpAddr = "192.0.2.10".parse().unwrap();
+        let a = join_from(&hub, "a", 23, Some(home)).unwrap();
+        let b = join_from(&hub, "b", 23, Some(home)).unwrap();
+        let far = join_from(&hub, "far", 23, Some("198.51.100.7".parse().unwrap())).unwrap();
+        let none = join(&hub, "none", 23);
+        let st = hub.stats();
+        let net = |n: &FakeNode| st.nodes.iter().find(|x| n.id().starts_with(&x.id)).and_then(|x| x.network.clone());
+        assert_eq!(net(&a), Some("1".into()));
+        assert_eq!(net(&b), Some("1".into()));
+        assert_eq!(net(&far), None);
+        assert_eq!(net(&none), None);
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("192.0.2.10"), "the address never shows");
+        let c = &st.clusters[0];
+        assert_eq!(c.machines, 2);
+        assert_eq!(c.local_network.as_deref(), Some("1"), "the first copy is the home pair");
+
+        let mixed = hub_with(pair_cfg());
+        join_from(&mixed, "p", 23, Some(home)).unwrap();
+        join_from(&mixed, "q", 23, Some("198.51.100.7".parse().unwrap())).unwrap();
+        assert_eq!(mixed.stats().clusters[0].local_network, None, "a copy across networks is not local");
     }
 
     fn join(hub: &PoolHub, name: &str, budget_gib: u64) -> FakeNode {

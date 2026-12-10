@@ -1082,6 +1082,7 @@ function boot() {
     const left = el("span");
     left.append(el("span", "rid", clusterLabel(c.generation)), el("span", c.state === "serving" ? "ok" : "", `${c.state === "serving" ? "● " : "○ "}${STATE_TEXT[c.state] ? T(STATE_TEXT[c.state]) : c.state}`));
     const right = el("span");
+    if (c.local_network) left.append(el("span", "lan", T("one local network")));
     right.append(el("b", "", `${c.requests_active || 0}/${c.slots || 0}`), document.createTextNode(T(" busy · ")), el("b", "t-out", c.single_stream_tps ? fmt.rate(c.single_stream_tps) : "–"), document.createTextNode(T(" tok/s per request")));
     head.append(left, right);
     const bar = el("div", "split-bar");
@@ -1136,6 +1137,8 @@ function boot() {
     add(T("Memory"), `${fmt.gib(n.ram_bytes)} GiB RAM${n.vram_bytes ? ` · ${fmt.gib(n.vram_bytes)} GiB VRAM` : n.accelerator === "apple" ? T(" (unified)") : ""}`);
     add(T("Lent"), n.lending ? `${fmt.gib(n.budget_bytes)} GiB ${n.accelerator === "apple" ? T("unified") : "GPU"}${n.ram_budget_bytes ? ` + ${fmt.gib(n.ram_budget_bytes)} GiB RAM` : ""}` : T("not lending"));
     add(T("In the copy"), n.share_bytes ? `${fmt.gib(n.share_bytes)} GiB${n.share_ram_bytes ? " " + T("({gib} in RAM)", { gib: fmt.gib(n.share_ram_bytes) }) : ""} ${T("as {role}", { role: T(String(n.role)) })}` : "–");
+    // POOL78: machines behind one router talk over the LAN, not the internet.
+    add(T("Local network"), n.network ? T("network {n}, with the other machines marked {n}", { n: n.network }) : T("no other machine on it"), "txt");
     add(T("Free disk when it joined"), Number.isFinite(caps.disk_free_bytes) ? `${fmt.gib(caps.disk_free_bytes)} GiB` : T("not reported"));
     add(T("Link"), n.link ? `${n.link.net || n.link.path}${n.link.rtt_ms ? ` · RTT ${n.link.rtt_ms} ms` : ""}${n.link.ms_per_wait ? " · " + T("{ms} ms waited per round trip (network and its compute)", { ms: fmt.num(n.link.ms_per_wait, 0) }) : ""}` : n.role === "head" ? T("runs the engine") : "–");
     add(T("Version"), shortVersion(n.version) || T("unknown"));
@@ -1202,6 +1205,11 @@ function boot() {
       const hwSub = [n.vram_bytes ? `${fmt.gib(n.vram_bytes)} GiB VRAM` : `${fmt.gib(n.ram_bytes)} GiB ${n.accelerator === "apple" ? T("unified") : "RAM"}`, caps.cpu_cores ? T("{n} cores", { n: caps.cpu_cores }) : ""].filter(Boolean).join(" · ");
       hw.append(el("small", "", hwSub));
       const os = td("os", systemText(n));
+      if (n.network) {
+        const tag = el("small", "", T("local network {n}", { n: n.network }));
+        tag.title = T("On local network {n} with other machines in the pool", { n: n.network });
+        os.append(tag);
+      }
       const shared = n.lending ? sharedBytes(n) : 0;
       const memc = td("memc");
       const mc = el("div", "memcell");
