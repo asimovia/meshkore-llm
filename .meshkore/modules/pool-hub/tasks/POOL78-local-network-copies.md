@@ -1,13 +1,14 @@
 ---
 id: POOL78
 title: "Local networks first: machines behind one router form their copy together"
-status: in_progress
+status: done
 priority: high
 owner: code-agent
 category: pool-hub
 initiative: open-llm-pool
 created: 2026-12-10
-updated: 2026-12-10
+updated: 2026-12-11
+completed_at: 2026-12-11T00:00:00Z
 tags: [placement, lan, speed, dashboard]
 depends_on: [POOL20, POOL21]
 ---
@@ -32,6 +33,11 @@ network until a copy had formed.
 - Tests: placement `a_local_network_forms_its_copy_before_mixing` (negative
   control: no sites → two mixed copies); hub
   `machines_behind_one_router_show_as_one_local_network`.
+
+- A head's `direct`/`lan` link joins the two address groups (IPv4 and
+  IPv6 from one home): `a_measured_lan_link_joins_two_addresses_into_one_network`.
+- Live (hub v127): the two 48 GB Macs and the RTX PC show as local network
+  1 and their copy as one local network.
 
 ## Next
 
