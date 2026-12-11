@@ -41,16 +41,16 @@
       <article class="get-os">
         <h3>Windows <span class="muted">x64, NVIDIA / AMD / Intel</span></h3>
         <a id="win-btn" class="get-btn hidden" href="/download/windows">Descargar para Windows</a>
-        <p id="win-none" class="get-meta muted">La app para Windows aún no está publicada. Los agentes ya pueden instalarla desde el código fuente (más abajo).</p>
+        <p id="win-none" class="get-meta muted">La app para Windows todavía no está publicada. Los agentes ya pueden instalarla desde el código fuente (más abajo).</p>
         <p id="win-meta" class="get-meta muted hidden"></p>
         <p class="get-store muted">Microsoft Store: próximamente.</p>
       </article>
     </div>
 
     <ol class="get-steps">
-      <li>Abre la descarga y arrastra <b>MeshKore LLM</b> a Aplicaciones (en Windows: ejecuta el instalador).</li>
-      <li>Ábrela: aparece un icono en la barra de menús (en Windows: en la bandeja del sistema).</li>
-      <li>Eso es todo: empieza a prestar por sí sola. El icono está azul mientras presta, gris cuando está apagada o en pausa, y rojo cuando algo requiere tu atención (la primera línea del menú te dice qué). <b>Turn Off</b> en el menú la detiene.</li>
+      <li>Abre la descarga y arrastra <b>MeshKore LLM</b> a Aplicaciones (en Windows, ejecuta el instalador).</li>
+      <li>Ábrela y aparece un icono en la barra de menús (en Windows, en la bandeja del sistema).</li>
+      <li>Eso es todo, empieza a prestar por sí sola. El icono está azul mientras presta, gris cuando está apagada o en pausa, y rojo cuando algo necesita tu atención (la primera línea del menú te dice qué). Para detenerla, pulsa <b>Turn Off</b> en el menú.</li>
     </ol>
     <p class="muted">Comprueba el archivo: <code>shasum -a 256 &lt;file&gt;</code> (en Windows: <code>certutil -hashfile &lt;file&gt; SHA256</code>) debe mostrar el sha256 indicado arriba.</p>
   </section>
@@ -66,11 +66,11 @@
     <p class="label">Preguntas frecuentes</p>
     <h2>¿Por qué no sirven todas las máquinas?</h2>
     <details><summary>Mi máquina dice «reserve». ¿Está haciendo algo?</summary>
-      <p class="muted">El pool ejecuta un modelo en el menor número de máquinas capaces de cargarlo. Cuando esas máquinas ya cargan el modelo entero, las demás esperan como reserva: siguen conectadas y toman el relevo cuando un miembro se va. El panel indica por qué espera cada máquina: reserva, esperando máquinas, necesita disco o colaboración desactivada.</p></details>
+      <p class="muted">El pool ejecuta un modelo en el menor número de máquinas capaces de cargarlo. Cuando esas máquinas ya cargan el modelo entero, las demás esperan como reserva: siguen conectadas y toman el relevo cuando un miembro se va. El panel dice por qué espera cada máquina: reserva, esperando máquinas, necesita disco o colaboración desactivada.</p></details>
     <details><summary>¿No iría más rápido con más máquinas?</summary>
-      <p class="muted">No para una sola respuesta. El modelo se reparte por capas y cada palabra pasa por todas las máquinas, una tras otra. Cada máquina extra añade un salto de red, y la copia va al ritmo de su máquina más lenta. Más máquinas ayudan de otras dos formas: pueden cargar un modelo más grande y más capaz y, cuando se acumulan peticiones, pueden ejecutar más copias en paralelo para atender a más gente a la vez.</p></details>
+      <p class="muted">No para una sola respuesta. El modelo se reparte por capas y cada palabra pasa por todas las máquinas, una tras otra. Cada máquina extra añade un salto de red, y la copia va al ritmo de su máquina más lenta. Más máquinas ayudan de otras dos formas: pueden cargar un modelo más grande y más capaz, y cuando se acumulan peticiones pueden ejecutar más copias en paralelo para atender a más gente a la vez.</p></details>
     <details><summary>¿Qué pasa cuando una máquina se va?</summary>
-      <p class="muted">Si las demás todavía pueden cargar el modelo, una reserva ocupa su lugar. Si no, el pool baja a un modelo más pequeño que quepa y vuelve a subir cuando hay memoria suficiente otra vez. Mientras al menos dos máquinas presten, el pool sirve algo.</p></details>
+      <p class="muted">Si las demás todavía pueden cargar el modelo, una reserva ocupa su lugar. Si no, el pool baja a un modelo más pequeño que quepa, y vuelve a subir cuando hay memoria suficiente otra vez. Mientras al menos dos máquinas presten, el pool sirve algo.</p></details>
     <details><summary>¿Por qué un equipo pequeño rara vez entra en el modelo grande?</summary>
       <p class="muted">Una copia solo es tan rápida como su máquina más lenta. Una máquina con poca memoria, o conectada por wifi, ralentizaría toda la copia, así que se reserva para un modelo más pequeño o se queda como reserva hasta que pueda ayudar.</p></details>
     <p class="muted">Más respuestas: <a href="/docs/faq.md">docs/faq.md</a>.</p>
