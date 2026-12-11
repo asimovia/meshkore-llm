@@ -623,6 +623,10 @@ struct Inner {
     session_ends: std::collections::BTreeMap<&'static str, u64>,
     /// Each node's RPC link as its last head measured it (ESC-2).
     links: HashMap<String, (Instant, placement::LinkQuality)>,
+    /// Worker -> head, for links a head measured as `lan` (POOL78): the
+    /// two share a local network even when they reach the hub by
+    /// different public addresses (IPv4 and IPv6 from one home).
+    lan_with: HashMap<String, String>,
     /// When each node was last tried in place of a slow worker.
     tried: HashMap<String, Instant>,
     /// The trial running now, if any.
@@ -995,6 +999,7 @@ impl PoolHub {
             catalog,
             cfg,
             inner: Mutex::new(Inner {
+                lan_with: HashMap::new(),
                 nodes: HashMap::new(),
                 next_generation: first_generation(unix_now()),
                 first_generation: first_generation(unix_now()),
@@ -1442,7 +1447,7 @@ impl PoolHub {
             }
             ToCoordinator::Stats(s) => {
                 let first_gen = inner.first_generation;
-                let Inner { clusters, traffic, links, links_dirty, .. } = &mut *inner;
+                let Inner { clusters, traffic, links, links_dirty, lan_with, .. } = &mut *inner;
                 let Some(g) = clusters.iter_mut().find(|g| g.id == s.generation) else { return };
                 if node_id != g.plan.head() {
                     return;
@@ -1487,6 +1492,11 @@ impl PoolHub {
                     };
                     links.insert(l.node_id.clone(), (now, q));
                     *links_dirty = true;
+                    if l.path == "direct" && l.net == "lan" {
+                        lan_with.insert(l.node_id.clone(), node_id.to_string());
+                    } else {
+                        lan_with.remove(&l.node_id);
+                    }
                 }
                 let activity = head_activity(&s);
                 let working = s.requests_active > 0 && !s.links.is_empty();
@@ -2265,6 +2275,7 @@ impl PoolHub {
 
     /// Every node as placement reads it, links included (metrics).
     fn adoption_candidates_all(&self, inner: &Inner) -> Vec<Candidate> {
+        let sites = effective_sites(inner);
         inner
             .nodes
             .values()
@@ -2273,7 +2284,7 @@ impl PoolHub {
                 budget_bytes: n.lent_bytes(),
                 accel_bytes: n.budget_bytes,
                 link: inner.links.get(&n.hello.node_id).map(|(_, q)| q.clone()),
-                site: n.site(),
+                site: sites.get(n.hello.node_id.as_str()).cloned(),
                 ..Candidate::default()
             })
             .collect()
@@ -2364,7 +2375,8 @@ impl PoolHub {
             .iter()
             .flat_map(|g| g.plan.members.iter().enumerate().map(move |(i, m)| (m.node_id.as_str(), (g, i))))
             .collect();
-        let nets = network_labels(inner.nodes.values().map(|n| (n.hello.node_id.as_str(), n.site())));
+        let sites = effective_sites(&inner);
+        let nets = network_labels(inner.nodes.values().map(|n| (n.hello.node_id.as_str(), sites.get(n.hello.node_id.as_str()).cloned())));
         let mut nodes: Vec<NodeInfo> = inner
             .nodes
             .values()
@@ -2677,6 +2689,7 @@ impl PoolHub {
 
     /// What the members of `plan` lend now, as placement reads it.
     fn adoption_candidates(&self, inner: &Inner, plan: &Plan) -> Vec<Candidate> {
+        let sites = effective_sites(inner);
         plan.members
             .iter()
             .filter_map(|m| inner.nodes.get(&m.node_id))
@@ -2700,7 +2713,7 @@ impl PoolHub {
                 // An adopted copy already runs: no head is being chosen.
                 share_only_head: None,
                 preferred_head: false,
-                site: n.site(),
+                site: sites.get(n.hello.node_id.as_str()).cloned(),
             })
             .collect()
     }
@@ -2760,6 +2773,7 @@ impl PoolHub {
                 b
             }
         };
+        let sites = effective_sites(inner);
         let candidates: Vec<Candidate> = eligible
             .iter()
             .map(|n| Candidate {
@@ -2773,7 +2787,7 @@ impl PoolHub {
                 // they update, so a release never strands a forming copy.
                 share_only_head: n.hello.caps.as_ref().and_then(|c| c.share_only_head),
                 preferred_head: PREFERRED_HEADS.contains(&n.hello.node_id),
-                site: n.site(),
+                site: sites.get(n.hello.node_id.as_str()).cloned(),
                 // What it staged and finished counts as on its disk.
                 cached_models: {
                     let mut c = n.hello.cached_models.clone();
@@ -3921,6 +3935,31 @@ pub fn site_label(ip: IpAddr) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ip_group(ip).hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+/// Each online node's local network (POOL78): its address group's label,
+/// with networks joined wherever a head measured a `lan` link between
+/// them (one home on IPv4 and IPv6 is still one network).
+fn effective_sites(inner: &Inner) -> HashMap<&str, String> {
+    let mut parent: HashMap<String, String> = HashMap::new();
+    fn root(parent: &HashMap<String, String>, mut s: String) -> String {
+        while let Some(p) = parent.get(&s) {
+            if *p == s {
+                break;
+            }
+            s = p.clone();
+        }
+        s
+    }
+    for (worker, head) in &inner.lan_with {
+        let (Some(w), Some(h)) = (inner.nodes.get(worker).and_then(|n| n.site()), inner.nodes.get(head).and_then(|n| n.site())) else { continue };
+        let (a, b) = (root(&parent, w), root(&parent, h));
+        if a != b {
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            parent.insert(hi, lo);
+        }
+    }
+    inner.nodes.iter().filter_map(|(id, n)| n.site().map(|s| (id.as_str(), root(&parent, s)))).collect()
 }
 
 /// Public names of the local networks with two machines or more (POOL78):
@@ -7601,6 +7640,31 @@ mod tests {
         hub2.ledger.credit(&[(a.id(), 2 * GIB), (b.id(), GIB)], 1000);
         let earned = hub2.stats().nodes.iter().find(|n| n.id == short(&a.id())).unwrap().credits.unwrap().earned;
         assert_eq!(earned, 666);
+    }
+
+    /// POOL78: a home whose machines reach the hub by IPv4 and IPv6 is
+    /// still one local network once a head measures a `lan` link between
+    /// them. Negative controls: before the report, and with a link over
+    /// the internet, they are two networks of one machine each (none).
+    #[test]
+    fn a_measured_lan_link_joins_two_addresses_into_one_network() {
+        let hub = hub_with(pair_cfg());
+        let x = join_from(&hub, "x", 23, Some("192.0.2.10".parse().unwrap())).unwrap();
+        let y = join_from(&hub, "y", 23, Some("2001:db8:1:2::5".parse().unwrap())).unwrap();
+        let gen = hub.status().generation.unwrap();
+        let head_id = hub.stats().clusters[0].head.clone();
+        let (head, worker) = if x.id().starts_with(&head_id) { (x, y) } else { (y, x) };
+        let nets = |hub: &PoolHub| hub.stats().nodes.iter().map(|n| n.network.clone()).collect::<Vec<_>>();
+        assert!(nets(&hub).iter().all(Option::is_none), "two addresses, no report yet");
+        let report = |net: &str| {
+            let link = hyverk_pool::protocol::LinkStats { node_id: worker.id(), path: "direct".into(), net: net.into(), rtt_ms: 2, waits: 100, wait_ms: 300 };
+            ToCoordinator::Stats(HeadStats { generation: gen, links: vec![link], ..Default::default() })
+        };
+        hub.on_message(&head.id(), report("internet"));
+        assert!(nets(&hub).iter().all(Option::is_none), "a link over the internet joins nothing");
+        hub.on_message(&head.id(), report("lan"));
+        assert_eq!(nets(&hub), vec![Some("1".to_string()), Some("1".to_string())]);
+        assert_eq!(hub.stats().clusters[0].local_network.as_deref(), Some("1"));
     }
 
     /// The head's view of where a direct link runs reaches the feed.
