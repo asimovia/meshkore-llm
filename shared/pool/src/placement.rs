@@ -338,9 +338,15 @@ fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
     // Then the most free memory first (the head carries the engine's CPU
     // part and compute buffers on top of its share); unknown last; then
     // plan order (stable sort).
+    // A node with our share-only engine (POOL71) heads from its share as
+    // well as a holder heads from the file: holding the file is no reason
+    // to put a weaker machine at the head. Measured live: the 125B with
+    // the RTX PC (file on disk) at the head waited 1.6-3.2 s per round
+    // trip to each Mac, against 64 ms with the preferred Mac at the head.
     heads.sort_by_key(|&i| {
         let cached = chosen[i].cached_models.iter().any(|m| m == &model.id);
-        (!cached, !chosen[i].preferred_head, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
+        let can_head = cached || chosen[i].share_only_head == Some(true);
+        (!can_head, !chosen[i].preferred_head, !cached, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
     });
 
     let (head, shares, ram) = heads.iter().find_map(|&head| {
@@ -1474,6 +1480,16 @@ mod tests {
         // The operator's preferred head wins over free memory.
         let pref = [Candidate { free_ram_bytes: Some(1), preferred_head: true, ..patched("q") }, Candidate { free_ram_bytes: Some(99), ..patched("r") }];
         assert_eq!(fit_model(&m, &pref.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "q");
+        // ...and over a stock node that holds the file, when it can head
+        // from its share. Negative control: a preferred node that cannot
+        // (stock, no file) leaves the head to the holder.
+        let held = [stock("pc", true), Candidate { preferred_head: true, ..patched("mac") }];
+        assert_eq!(fit_model(&m, &held.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "mac");
+        let unable = [stock("pc", true), Candidate { preferred_head: true, ..stock("mac", false) }];
+        assert_eq!(fit_model(&m, &unable.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "pc");
+        // With no preference, a holder still goes first among capable heads.
+        let plain = [patched("p"), Candidate { cached_models: vec!["small".into()], ..patched("h") }];
+        assert_eq!(fit_model(&m, &plain.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "h");
     }
 
     /// A machine that would first download its share
