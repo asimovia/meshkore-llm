@@ -51,6 +51,10 @@ pub struct LinkQuality {
     pub ms_per_wait: f64,
 }
 
+/// A running copy moves to another of its machines as head when that one
+/// measured at most this fraction of the current head's ms per token.
+pub const HEAD_MOVE_RATIO: f64 = 0.7;
+
 /// Wait assumed for a link never measured.
 pub const UNKNOWN_WAIT_MS: f64 = 15.0;
 /// The head's own work per generated token, on top of the waits.
@@ -107,12 +111,21 @@ pub struct Candidate {
     pub share_only_head: Option<bool>,
     /// The operator prefers it as head when it can be one: after a member holding the model, before free RAM.
     pub preferred_head: bool,
+    /// Average milliseconds per generated token of the copies it headed,
+    /// by model id (POOL79): the head is the machine that runs a copy
+    /// fastest, measured, not guessed.
+    pub head_ms: Vec<(String, f64)>,
     /// Its local network as the hub sees it: an opaque label, equal for
     /// machines behind the same public address (rule 8). `None`: unknown.
     pub site: Option<String>,
 }
 
 impl Candidate {
+    /// Its measured average ms per token as head of `model`, if any.
+    pub fn head_ms_for(&self, model: &str) -> Option<f64> {
+        self.head_ms.iter().find(|(m, _)| m == model).map(|(_, ms)| *ms).filter(|ms| ms.is_finite() && *ms > 0.0)
+    }
+
     fn measured_wait(&self) -> Option<f64> {
         self.link.as_ref().map(|l| l.ms_per_wait).filter(|w| *w > 0.0)
     }
@@ -343,10 +356,19 @@ fn plan_for(model: &ModelSpec, chosen: &[&Candidate]) -> Option<Plan> {
     // to put a weaker machine at the head. Measured live: the 125B with
     // the RTX PC (file on disk) at the head waited 1.6-3.2 s per round
     // trip to each Mac, against 64 ms with the preferred Mac at the head.
+    //
+    // Among those able to head, the measured average wins (POOL79): the
+    // fewest ms per token in the copies each one headed of this model. One
+    // never measured ties with the best, so the operator's preference, the
+    // file and free memory decide whether it gets its first turn; after
+    // that its own average ranks it. With nothing measured those decide
+    // as before.
+    let best = chosen.iter().filter_map(|c| c.head_ms_for(&model.id)).fold(None, |b: Option<f64>, ms| Some(b.map_or(ms, |b| b.min(ms))));
     heads.sort_by_key(|&i| {
         let cached = chosen[i].cached_models.iter().any(|m| m == &model.id);
         let can_head = cached || chosen[i].share_only_head == Some(true);
-        (!can_head, !chosen[i].preferred_head, !cached, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
+        let ms = chosen[i].head_ms_for(&model.id).or(best).map_or(0, |ms| (ms * 10.0) as u64);
+        (!can_head, ms, !chosen[i].preferred_head, !cached, std::cmp::Reverse(chosen[i].free_ram_bytes.unwrap_or(0)))
     });
 
     let (head, shares, ram) = heads.iter().find_map(|&head| {
@@ -607,6 +629,29 @@ pub fn decide_clusters_with(
             && ram_of(&mut fresh.iter()) == 0
         {
             return ClusterDecision { keep: vec![], start: fresh };
+        }
+        // Same machines, but measurements say another of them heads this
+        // model much faster (POOL79): move the head once the pool is
+        // stable. A reload costs minutes, so only for a clear gain.
+        for (k, &i) in keep.iter().enumerate() {
+            let plan = current[i];
+            if plan.model_id != target.id {
+                continue;
+            }
+            let Some(members) = plan.members.iter().map(|m| by_id.get(m.node_id.as_str()).copied()).collect::<Option<Vec<&Candidate>>>() else { continue };
+            let Some(alt) = plan_for(target, &by_budget(members.clone())) else { continue };
+            let ms_of = |id: &str| members.iter().find(|c| c.node_id == id).and_then(|c| c.head_ms_for(&target.id));
+            if alt.head() != plan.head() {
+                if let (Some(now_ms), Some(alt_ms)) = (ms_of(plan.head()), ms_of(alt.head())) {
+                    if alt_ms < now_ms * HEAD_MOVE_RATIO {
+                        let mut keep = keep.clone();
+                        keep.remove(k);
+                        let mut start = start;
+                        start.insert(0, alt);
+                        return ClusterDecision { keep, start };
+                    }
+                }
+            }
         }
         // Same number of copies, but a copy carries a node whose link slows
         // it and a fresh layout leaves every slow node out (rule 6).
@@ -1490,6 +1535,64 @@ mod tests {
         // With no preference, a holder still goes first among capable heads.
         let plain = [patched("p"), Candidate { cached_models: vec!["small".into()], ..patched("h") }];
         assert_eq!(fit_model(&m, &plain.iter().collect::<Vec<_>>(), 8, 2).unwrap().head(), "h");
+    }
+
+    /// POOL79: the head is the capable machine with the best measured
+    /// average; one never measured ties with the best and the operator's
+    /// preference, the file and free memory decide its first turn.
+    /// Negative controls: nothing measured falls back to the preference;
+    /// a fast measurement never makes an incapable node head.
+    #[test]
+    fn the_fastest_measured_head_wins() {
+        let m = catalog().get("small").unwrap().clone();
+        let patched = |id: &str, ms: Option<f64>| Candidate {
+            share_only_head: Some(true),
+            head_ms: ms.map(|ms| vec![("small".to_string(), ms)]).unwrap_or_default(),
+            ..node(id, 12)
+        };
+        // Every candidate in the copy (the floor is their number).
+        let head = |c: &[Candidate]| fit_model(&m, &c.iter().collect::<Vec<_>>(), 8, c.len()).unwrap().head().to_string();
+        let pref = |c: Candidate| Candidate { preferred_head: true, ..c };
+        assert_eq!(head(&[pref(patched("slow", Some(900.0))), patched("fast", Some(400.0))]), "fast", "measured beats preferred");
+        assert_eq!(head(&[patched("fast", Some(400.0)), pref(patched("new", None)), patched("slow", Some(900.0))]), "new", "a preferred newcomer gets its first turn");
+        assert_eq!(head(&[patched("fast", Some(400.0)), patched("new", None), patched("slow", Some(900.0))]), "fast", "a plain newcomer waits behind the best");
+        assert_eq!(head(&[patched("a", None), pref(patched("b", None))]), "b", "nothing measured: the preference");
+        let stock = Candidate { share_only_head: Some(false), head_ms: vec![("small".into(), 10.0)], ..node("stock", 30) };
+        assert_eq!(head(&[stock, patched("p", Some(800.0))]), "p", "a stock node with no file cannot head however fast");
+        // Another model's measurement does not count.
+        let other = Candidate { head_ms: vec![("mid".into(), 50.0)], ..patched("other", None) };
+        assert_eq!(head(&[patched("p", Some(800.0)), other]), "p");
+    }
+
+    /// POOL79: a stable copy moves to the machine among its own that heads
+    /// it much faster. Negative controls: a small gain, an unstable pool,
+    /// or no measurement of the alternative keep the copy.
+    #[test]
+    fn a_stable_copy_moves_to_a_much_faster_head() {
+        let c = catalog();
+        let pol = fixed("mid").with_min_members(2);
+        let m = |id: &str, ms: Option<f64>| Candidate {
+            share_only_head: Some(true),
+            head_ms: ms.map(|ms| vec![("mid".to_string(), ms)]).unwrap_or_default(),
+            ..node(id, 23)
+        };
+        let current = Plan {
+            model_id: "mid".into(),
+            members: vec![
+                Member { node_id: "pc".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+                Member { node_id: "mac".into(), share_bytes: 20 * GIB, ram_bytes: 0 },
+            ],
+        };
+        let moved = decide_clusters(&c, &[m("pc", Some(2000.0)), m("mac", Some(300.0))], &[&current], true, &pol);
+        assert!(moved.keep.is_empty(), "{moved:?}");
+        assert_eq!(moved.start[0].head(), "mac");
+        assert_eq!(moved.start[0].members.len(), 2);
+        let small_gain = decide_clusters(&c, &[m("pc", Some(400.0)), m("mac", Some(300.0))], &[&current], true, &pol);
+        assert_eq!(small_gain.keep, vec![0]);
+        let unstable = decide_clusters(&c, &[m("pc", Some(2000.0)), m("mac", Some(300.0))], &[&current], false, &pol);
+        assert_eq!(unstable.keep, vec![0]);
+        let unmeasured = decide_clusters(&c, &[m("pc", Some(2000.0)), m("mac", None)], &[&current], true, &pol);
+        assert_eq!(unmeasured.keep, vec![0], "an unmeasured alternative is no proven gain");
     }
 
     /// A machine that would first download its share

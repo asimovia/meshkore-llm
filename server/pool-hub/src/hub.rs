@@ -627,6 +627,8 @@ struct Inner {
     /// two share a local network even when they reach the hub by
     /// different public addresses (IPv4 and IPv6 from one home).
     lan_with: HashMap<String, String>,
+    /// Each machine's measured speed as head, by model (POOL79).
+    heads: crate::linkbook::Heads,
     /// When each node was last tried in place of a slow worker.
     tried: HashMap<String, Instant>,
     /// The trial running now, if any.
@@ -850,6 +852,10 @@ pub struct NodeInfo {
     /// behind its router. Never the address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// Its measured average ms per token as head, by model (POOL79): what
+    /// placement compares to pick a copy's head.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub head_ms: std::collections::BTreeMap<String, u64>,
     pub version: String,
     /// Its disk cannot hold its model: free space its owner must make.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -984,7 +990,7 @@ impl PoolHub {
         let ledger = crate::credits::Ledger::open(cfg.credits_file.clone());
         let cfg_history = cfg.history_file.clone();
         let boot_until = now + cfg.boot_grace;
-        let (links, tried, relay_known) =
+        let (links, tried, relay_known, heads) =
             cfg.links_file.as_deref().map(|p| crate::linkbook::load(p, now, LINK_MEMORY)).unwrap_or_default();
         // A restarted host starts the relay with the hub, and the relay asks
         // the hub who may use it. Until each node has said hello again it
@@ -1000,6 +1006,7 @@ impl PoolHub {
             cfg,
             inner: Mutex::new(Inner {
                 lan_with: HashMap::new(),
+                heads,
                 nodes: HashMap::new(),
                 next_generation: first_generation(unix_now()),
                 first_generation: first_generation(unix_now()),
@@ -1447,12 +1454,20 @@ impl PoolHub {
             }
             ToCoordinator::Stats(s) => {
                 let first_gen = inner.first_generation;
-                let Inner { clusters, traffic, links, links_dirty, lan_with, .. } = &mut *inner;
+                let Inner { clusters, traffic, links, links_dirty, lan_with, heads, .. } = &mut *inner;
                 let Some(g) = clusters.iter_mut().find(|g| g.id == s.generation) else { return };
                 if node_id != g.plan.head() {
                     return;
                 }
                 let (served, first, (d_req, d_in, d_out)) = traffic.record(now, &s);
+                // The head's speed for this model, from the copy's own
+                // decode rate while it generates (POOL79).
+                if d_out > 0 && s.predicted_tps.is_finite() && s.predicted_tps > 0.0 {
+                    let key = (node_id.to_string(), g.model.id.clone());
+                    let next = crate::linkbook::HeadSpeed::add(heads.get(&key).copied(), 1000.0 / s.predicted_tps);
+                    heads.insert(key, next);
+                    *links_dirty = true;
+                }
                 // Same rule as the credits: an adopted cluster's first report
                 // carries what it did under the earlier hub.
                 if !(first && g.id < first_gen) {
@@ -1572,7 +1587,7 @@ impl PoolHub {
                 return;
             }
             inner.links_dirty = false;
-            crate::linkbook::encode(&inner.links, &inner.tried, &inner.relay_known, Instant::now())
+            crate::linkbook::encode(&inner.links, &inner.tried, &inner.relay_known, &inner.heads, Instant::now())
         };
         if !crate::linkbook::write(path, &json) {
             self.inner.lock().unwrap().links_dirty = true;
@@ -2285,6 +2300,7 @@ impl PoolHub {
                 accel_bytes: n.budget_bytes,
                 link: inner.links.get(&n.hello.node_id).map(|(_, q)| q.clone()),
                 site: sites.get(n.hello.node_id.as_str()).cloned(),
+                head_ms: head_ms_of(&inner.heads, &n.hello.node_id),
                 ..Candidate::default()
             })
             .collect()
@@ -2446,6 +2462,7 @@ impl PoolHub {
                     }),
                     online_secs: now.duration_since(n.joined).as_secs(),
                     network: nets.get(n.hello.node_id.as_str()).cloned(),
+                    head_ms: head_ms_of(&inner.heads, &n.hello.node_id).into_iter().map(|(m, ms)| (m, ms.round() as u64)).collect(),
                     version: n.hello.version.clone(),
                     disk_short: n.disk_short.clone(),
                     disk: n.disk.clone(),
@@ -2714,6 +2731,7 @@ impl PoolHub {
                 share_only_head: None,
                 preferred_head: false,
                 site: sites.get(n.hello.node_id.as_str()).cloned(),
+                head_ms: head_ms_of(&inner.heads, &n.hello.node_id),
             })
             .collect()
     }
@@ -2788,6 +2806,7 @@ impl PoolHub {
                 share_only_head: n.hello.caps.as_ref().and_then(|c| c.share_only_head),
                 preferred_head: PREFERRED_HEADS.contains(&n.hello.node_id),
                 site: sites.get(n.hello.node_id.as_str()).cloned(),
+                head_ms: head_ms_of(&inner.heads, &n.hello.node_id),
                 // What it staged and finished counts as on its disk.
                 cached_models: {
                     let mut c = n.hello.cached_models.clone();
@@ -3935,6 +3954,11 @@ pub fn site_label(ip: IpAddr) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ip_group(ip).hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+/// A node's measured ms per token as head, per model (POOL79).
+fn head_ms_of(heads: &crate::linkbook::Heads, node_id: &str) -> Vec<(String, f64)> {
+    heads.iter().filter(|((n, _), _)| n == node_id).map(|((_, m), h)| (m.clone(), h.ms_per_token)).collect()
 }
 
 /// Each online node's local network (POOL78): its address group's label,
@@ -7667,6 +7691,27 @@ mod tests {
         assert_eq!(hub.stats().clusters[0].local_network.as_deref(), Some("1"));
     }
 
+    /// POOL79: a head's decode rate while it generates becomes its
+    /// measured ms per token for that model, a moving average the planner
+    /// and the stats read. Negative control: reports with no new tokens
+    /// (an idle copy repeating its last rate) add nothing.
+    #[test]
+    fn a_head_speed_is_measured_while_it_generates() {
+        let hub = hub(Duration::ZERO);
+        let (head, _worker, gen) = serving_pair(&hub);
+        let s = |tok, tps| ToCoordinator::Stats(HeadStats { generation: gen, requests_total: 1, requests_active: 1, predicted_tokens_total: tok, predicted_tps: tps, ..Default::default() });
+        let ms = |hub: &PoolHub| hub.stats().nodes.iter().find(|n| head.id().starts_with(&n.id)).unwrap().head_ms.clone();
+        hub.on_message(&head.id(), s(0, 4.0));
+        assert!(ms(&hub).is_empty(), "no tokens yet");
+        hub.on_message(&head.id(), s(100, 4.0));
+        let model = hub.status().model_id.unwrap();
+        assert_eq!(ms(&hub).get(&model), Some(&250));
+        hub.on_message(&head.id(), s(100, 1.0));
+        assert_eq!(ms(&hub).get(&model), Some(&250), "no new tokens, no sample");
+        hub.on_message(&head.id(), s(200, 2.0));
+        assert_eq!(ms(&hub).get(&model), Some(&300), "250 + 0.2 x (500 - 250)");
+    }
+
     /// The head's view of where a direct link runs reaches the feed.
     #[test]
     fn a_links_network_reaches_the_feed() {
@@ -7984,7 +8029,7 @@ mod tests {
         let q = placement::LinkQuality { path: "direct".into(), rtt_ms: 8, ms_per_wait: 90.0 };
         let saved: crate::linkbook::Links =
             [(kx.node_id(), (now, q.clone())), (ky.node_id(), (now, q))].into_iter().collect();
-        assert!(crate::linkbook::write(&file, &crate::linkbook::encode(&saved, &Default::default(), &Default::default(), now)));
+        assert!(crate::linkbook::write(&file, &crate::linkbook::encode(&saved, &Default::default(), &Default::default(), &Default::default(), now)));
 
         for with_history in [true, false] {
             let cfg = PoolConfig { links_file: with_history.then(|| file.clone()), ..pair_cfg() };

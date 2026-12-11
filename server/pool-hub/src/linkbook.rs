@@ -28,7 +28,37 @@ struct Data {
     /// pool (POOL54): the relay admits them as soon as a restarted hub is up.
     #[serde(default)]
     relay: BTreeMap<String, u64>,
+    /// Each machine's average ms per token as head, by `<node>|<model>`
+    /// (POOL79). Kept with no age limit: a head's speed does not go stale
+    /// the way a network path does; new measurements move the average.
+    #[serde(default)]
+    heads: BTreeMap<String, HeadSpeed>,
 }
+
+/// A machine's measured speed as head of one model (POOL79).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HeadSpeed {
+    /// Moving average of ms per generated token, whole copy.
+    pub ms_per_token: f64,
+    pub samples: u64,
+}
+
+impl HeadSpeed {
+    /// Weight of a new measurement in the average.
+    const ALPHA: f64 = 0.2;
+
+    pub fn add(prev: Option<HeadSpeed>, ms: f64) -> HeadSpeed {
+        match prev {
+            Some(p) if p.ms_per_token.is_finite() => {
+                HeadSpeed { ms_per_token: p.ms_per_token + Self::ALPHA * (ms - p.ms_per_token), samples: p.samples + 1 }
+            }
+            _ => HeadSpeed { ms_per_token: ms, samples: 1 },
+        }
+    }
+}
+
+/// Head speeds by `(node id, model id)`.
+pub type Heads = HashMap<(String, String), HeadSpeed>;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Saved {
@@ -67,7 +97,7 @@ fn instant_of(at: u64, wall: u64, now: Instant, max_age: Duration) -> Option<Ins
 }
 
 /// Load what an earlier hub measured, dropping entries older than `max_age`.
-pub fn load(path: &Path, now: Instant, max_age: Duration) -> (Links, Tried, RelayIds) {
+pub fn load(path: &Path, now: Instant, max_age: Duration) -> (Links, Tried, RelayIds, Heads) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return Default::default(),
@@ -94,12 +124,18 @@ pub fn load(path: &Path, now: Instant, max_age: Duration) -> (Links, Tried, Rela
         data.tried.into_iter().filter_map(|(id, at)| Some((id, instant_of(at, wall, now, max_age)?))).collect();
     let relay: RelayIds =
         data.relay.into_iter().filter_map(|(id, at)| Some((id, instant_of(at, wall, now, max_age)?))).collect();
-    info!(path = %path.display(), links = links.len(), tried = tried.len(), relay = relay.len(), "Link history loaded");
-    (links, tried, relay)
+    let heads: Heads = data
+        .heads
+        .into_iter()
+        .filter(|(_, h)| h.ms_per_token.is_finite() && h.ms_per_token > 0.0)
+        .filter_map(|(k, h)| k.split_once('|').map(|(n, m)| ((n.to_string(), m.to_string()), h)))
+        .collect();
+    info!(path = %path.display(), links = links.len(), tried = tried.len(), relay = relay.len(), heads = heads.len(), "Link history loaded");
+    (links, tried, relay, heads)
 }
 
 /// The history as JSON, for [`write`] outside the hub's lock.
-pub fn encode(links: &Links, tried: &Tried, relay: &RelayIds, now: Instant) -> Vec<u8> {
+pub fn encode(links: &Links, tried: &Tried, relay: &RelayIds, heads: &Heads, now: Instant) -> Vec<u8> {
     let wall = unix_now();
     let at = |t: &Instant| wall.saturating_sub(now.saturating_duration_since(*t).as_secs());
     let data = Data {
@@ -111,6 +147,7 @@ pub fn encode(links: &Links, tried: &Tried, relay: &RelayIds, now: Instant) -> V
             .collect(),
         tried: tried.iter().map(|(id, t)| (id.clone(), at(t))).collect(),
         relay: relay.iter().map(|(id, t)| (id.clone(), at(t))).collect(),
+        heads: heads.iter().map(|((n, m), h)| (format!("{n}|{m}"), *h)).collect(),
     };
     serde_json::to_vec(&data).unwrap_or_default()
 }
@@ -130,6 +167,16 @@ pub fn write(path: &Path, json: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The average follows new measurements without jumping on one.
+    #[test]
+    fn a_head_speed_is_a_moving_average() {
+        let a = HeadSpeed::add(None, 400.0);
+        assert_eq!(a, HeadSpeed { ms_per_token: 400.0, samples: 1 });
+        let b = HeadSpeed::add(Some(a), 200.0);
+        assert_eq!(b.samples, 2);
+        assert!((b.ms_per_token - 360.0).abs() < 1e-9, "one sample moves it a fifth of the way: {}", b.ms_per_token);
+    }
 
     #[test]
     fn where_the_file_goes() {
@@ -157,10 +204,13 @@ mod tests {
         let mut relay = RelayIds::new();
         relay.insert("ab".repeat(32), now - Duration::from_secs(60));
         relay.insert("cd".repeat(32), now - Duration::from_secs(7200));
-        assert!(write(&path, &encode(&links, &tried, &relay, now)));
+        let mut heads = Heads::new();
+        heads.insert(("mac".into(), "big".into()), HeadSpeed { ms_per_token: 370.0, samples: 9 });
+        assert!(write(&path, &encode(&links, &tried, &relay, &heads, now)));
 
         let later = Instant::now();
-        let (l, t, r) = load(&path, later, Duration::from_secs(3600));
+        let (l, t, r, h) = load(&path, later, Duration::from_secs(3600));
+        assert_eq!(h, heads, "head speeds survive a restart");
         assert_eq!(r.keys().collect::<Vec<_>>(), vec![&"ab".repeat(32)], "relay ids age out like the rest");
         assert_eq!(l.len(), 1, "the 2 h old entry is past a 1 h memory");
         let (at, got) = &l["pc"];
@@ -170,8 +220,8 @@ mod tests {
         assert!(t.contains_key("mac"));
 
         std::fs::write(&path, b"{not json").unwrap();
-        let (l, t, r) = load(&path, later, Duration::from_secs(3600));
-        assert!(l.is_empty() && t.is_empty() && r.is_empty());
+        let (l, t, r, h) = load(&path, later, Duration::from_secs(3600));
+        assert!(l.is_empty() && t.is_empty() && r.is_empty() && h.is_empty());
         assert!(path.with_extension("corrupt").is_file());
     }
 }
