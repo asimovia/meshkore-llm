@@ -1,13 +1,14 @@
 ---
 id: POOL79
 title: "The head is the machine measured fastest at heading, chosen by the planner"
-status: in_progress
+status: done
 priority: high
 owner: code-agent
 category: pool-hub
 initiative: open-llm-pool
 created: 2026-12-11
 updated: 2026-12-11
+completed_at: 2026-12-11T00:00:00Z
 tags: [placement, speed, head]
 depends_on: [POOL71, POOL78]
 ---
@@ -38,7 +39,15 @@ choose, dynamically, among capable candidates.
   `a_head_speed_is_measured_while_it_generates`; linkbook moving average
   and restart. Negative controls fail with the logic removed.
 
+## Live (hub v129)
+
+- The pool stepped down to the 35B Q6 on the two Macs with the M5 Pro at
+  the head; the hub measured it (1219-1523 ms per token). That copy was
+  slow because its RPC link ran through the relay (196 ms RTT), not the
+  direct LAN link of the day before (10 ms): a network condition, not
+  the head choice.
+
 ## Next
 
-- Deploy, then confirm on the live pool that the head moves off a slow
-  machine and the new head's average is lower.
+- Confirm a head move on a stable copy once two capable heads are
+  measured for the same model.
