@@ -1,20 +1,13 @@
 [workspace]
 members = [
-    # Server
-    "server/coordinator",
-    "server/pool-hub",
-    "server/rag",
-    "server/sandbox",
-    # Client
+    # Client (the pool hub and the operator's tooling are private)
     "client/node",
     "client/candle-server",
-    "client/cli",
     # Shared
     "shared/proto",
     "shared/core",
     "shared/comms",
     "shared/training",
-    "shared/synthesis",
     "shared/pool",
 ]
 resolver = "2"

@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const BUILTIN: &str = include_str!("../catalog.toml");
-#[cfg(test)]
 const PENDING: &str = include_str!("../catalog-pending.toml");
 
 #[derive(Debug, thiserror::Error)]
@@ -179,8 +178,8 @@ impl Catalog {
     }
 
     /// The built-in catalog plus the entries waiting for the mirror
-    /// (`catalog-pending.toml`), for tests.
-    #[cfg(test)]
+    /// (`catalog-pending.toml`), for tests here and in the hub's.
+    #[doc(hidden)]
     pub fn with_pending() -> Self {
         Self::parse(&format!("{BUILTIN}\n{PENDING}")).expect("catalog plus pending is valid")
     }

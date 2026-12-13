@@ -1,11 +1,10 @@
-//! Pool logic shared by the coordinator and `hyverk-node`.
+//! Pool logic shared by the hub and `hyverk-node`.
 //!
 //! Everything here is pure (no I/O beyond what the caller hands in) so the
 //! scheduling and security rules can be tested without a network or a GPU.
 //!
 //! - [`catalog`]: which models the pool can serve and how big they are.
 //! - [`budget`]: how much memory a host lends, from its hardware and setting.
-//! - [`placement`]: which nodes hold which share of the active model.
 //! - [`identity`]: node key pairs and signed requests.
 //! - [`protocol`]: messages on the coordinator to node WebSocket.
 
@@ -14,7 +13,6 @@ pub mod catalog;
 pub mod e2e;
 pub mod identity;
 pub mod order;
-pub mod placement;
 pub mod protocol;
 pub mod release;
 
