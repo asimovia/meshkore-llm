@@ -983,6 +983,7 @@ mod tests {
             head_bytes: 0,
             head_mapped_bytes: 0,
             min_engine_build: 0,
+            discontinued: false,
             files: vec![ModelFile {
                 name: "tiny.gguf".into(),
                 bytes: bytes.len() as u64,

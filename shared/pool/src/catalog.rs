@@ -65,6 +65,12 @@ pub struct ModelSpec {
     /// this build.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub min_engine_build: u32,
+    /// Off the catalog (operator, 2026-12-14): an older generation once a
+    /// newer open model of its class is served. Never planned, offered or
+    /// downloaded; [`Catalog::get`] still names it, so a copy that runs it
+    /// is recognised and replaced instead of read as unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discontinued: bool,
     pub files: Vec<ModelFile>,
 }
 
@@ -141,6 +147,8 @@ struct CatalogFile {
 pub struct Catalog {
     /// Sorted by rank, highest first.
     models: Vec<ModelSpec>,
+    /// Marked `discontinued`: known by id, never ranked.
+    discontinued: Vec<ModelSpec>,
 }
 
 /// Our mirror: every catalog file is served from here first.
@@ -227,22 +235,29 @@ impl Catalog {
             }
         }
         models.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.id.cmp(&b.id)));
-        Ok(Self { models })
+        let (discontinued, models) = models.into_iter().partition(|m| m.discontinued);
+        Ok(Self { models, discontinued })
     }
 
-    /// Models from most to least capable.
+    /// Models from most to least capable, discontinued ones left out.
     pub fn ranked(&self) -> &[ModelSpec] {
         &self.models
     }
 
     pub fn get(&self, id: &str) -> Option<&ModelSpec> {
-        self.models.iter().find(|m| m.id == id)
+        self.models.iter().chain(&self.discontinued).find(|m| m.id == id)
+    }
+
+    /// Whether `id` names a discontinued model.
+    pub fn is_discontinued(&self, id: &str) -> bool {
+        self.discontinued.iter().any(|m| m.id == id)
     }
 
     /// The models an engine of `build` loads (POOL15): what placement may
     /// plan on a group of nodes on that build.
     pub fn for_engine(&self, build: u32) -> Self {
-        Self { models: self.models.iter().filter(|m| m.min_engine_build <= build).cloned().collect() }
+        let fits = |v: &[ModelSpec]| v.iter().filter(|m| m.min_engine_build <= build).cloned().collect();
+        Self { models: fits(&self.models), discontinued: fits(&self.discontinued) }
     }
 }
 
@@ -257,8 +272,12 @@ mod tests {
         let mut sorted = ranks.clone();
         sorted.sort_by(|a, b| b.cmp(a));
         assert_eq!(ranks, sorted);
-        // The floor since 2026-11-24: the 35B-A3B at Q6_K, above it the Q8.
-        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen3.6-35b-a3b-q6"));
+        // Only the newest generation (2026-12-14): Qwen4 35B-A3B is the floor.
+        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen4-35b-a3b-q8"));
+        for old in ["qwen3.6-35b-a3b-q8", "qwen3.6-35b-a3b-q6"] {
+            assert!(c.ranked().iter().all(|m| m.id != old) && c.is_discontinued(old) && c.get(old).is_some(), "{old}");
+            assert!(c.for_engine(12977).get(old).is_some(), "{old}");
+        }
         assert_eq!(c.ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-iq3xxs"));
         assert_eq!(Catalog::with_pending().ranked().first().map(|m| m.id.as_str()), Some("qwen3.8-flash-next-q3kxl"));
     }
@@ -348,6 +367,7 @@ mod tests {
         assert_eq!(m.footprint_bytes(), m.weights_bytes() * 115 / 100);
         // More than one 48 GB Mac lends at 90% (35 GiB), less than two do.
         assert!(m.footprint_bytes() > 35 * crate::GIB && m.footprint_bytes() < 58 * crate::GIB);
+        assert!(m.discontinued);
     }
 
     #[test]
