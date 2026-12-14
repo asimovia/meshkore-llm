@@ -273,7 +273,11 @@ mod tests {
         sorted.sort_by(|a, b| b.cmp(a));
         assert_eq!(ranks, sorted);
         // Only the newest generation (2026-12-14): Qwen4 35B-A3B is the floor.
-        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen4-35b-a3b-q8"));
+        assert_eq!(c.ranked().last().map(|m| m.id.as_str()), Some("qwen4-35b-a3b-q4kxl"));
+        let q4 = c.get("qwen4-35b-a3b-q4kxl").unwrap();
+        // Fits two 48 GB Macs lending half (2 x 24 GiB) with room to spare.
+        assert!(q4.footprint_bytes() < 34 * crate::GIB, "{}", q4.footprint_bytes());
+        assert_eq!(q4.head_mapped_bytes, 11_520_258_048);
         for old in ["qwen3.6-35b-a3b-q8", "qwen3.6-35b-a3b-q6"] {
             assert!(c.ranked().iter().all(|m| m.id != old) && c.is_discontinued(old) && c.get(old).is_some(), "{old}");
             assert!(c.for_engine(12977).get(old).is_some(), "{old}");
