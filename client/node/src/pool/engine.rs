@@ -312,11 +312,26 @@ pub fn mtp_draft_for(model_path: &Path, model_id: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Devices on the head's route: the local one, then `RPC0..` numbered in
-/// a row over every device of every peer, as llama.cpp registers them.
+/// Devices on the head's route: `RPC0..` numbered in a row over every
+/// device of every peer, as llama.cpp registers them, then the head's own
+/// device LAST. llama.cpp puts the output layer on the last device of
+/// `-dev`: with the head last, the logits (vocab x 4 bytes, ~1 MB per token
+/// for a 248K vocabulary) stay on the head instead of crossing the link on
+/// every token; only the hidden state (a few KB) does (speed audit
+/// 2026-12-14: 300-540 ms per token with the head first).
 pub fn head_devices(local: &str, peer_devices: &[u8]) -> Vec<String> {
     let remote: usize = peer_devices.iter().map(|&d| d as usize).sum();
-    std::iter::once(local.to_string()).chain((0..remote).map(|i| format!("RPC{i}"))).collect()
+    (0..remote).map(|i| format!("RPC{i}")).chain(std::iter::once(local.to_string())).collect()
+}
+
+/// `split_bytes` comes in plan order (head first, then each remote device);
+/// `-ts` must follow `-dev`, so the head's share moves to the end too.
+fn split_in_device_order(split_bytes: &[u64]) -> Vec<u64> {
+    let mut v = split_bytes.to_vec();
+    if !v.is_empty() {
+        v.rotate_left(1);
+    }
+    v
 }
 
 pub fn head_args(h: &HeadSpec) -> Vec<String> {
@@ -374,7 +389,7 @@ pub fn head_args(h: &HeadSpec) -> Vec<String> {
         args.push("layer".into());
         args.push("-ts".into());
         args.push(
-            h.split_bytes
+            split_in_device_order(&h.split_bytes)
                 .iter()
                 .map(|b| (b / MIB).max(1).to_string())
                 .collect::<Vec<_>>()
@@ -796,9 +811,9 @@ mod tests {
     #[test]
     fn multi_node_head_names_rpc_devices_in_plan_order() {
         let args = head_args(&head(2));
-        assert_eq!(value_after(&args, "-dev"), Some("MTL0,RPC0,RPC1"));
+        assert_eq!(value_after(&args, "-dev"), Some("RPC0,RPC1,MTL0"), "head last: it holds the output layer");
         assert_eq!(value_after(&args, "--rpc"), Some("10.0.0.10:50052,10.0.0.11:50052"));
-        assert_eq!(value_after(&args, "-ts"), Some("1024,2048,3072"));
+        assert_eq!(value_after(&args, "-ts"), Some("2048,3072,1024"), "each share follows its device");
         assert_eq!(value_after(&args, "--fit"), Some("off"));
         assert_eq!(value_after(&args, "--load-mode"), Some("none"), "head weights must not be a file mapping");
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
@@ -827,11 +842,11 @@ mod tests {
         h.peer_devices = vec![2, 1];
         h.split_bytes = vec![30 * 1024 * MIB, 7 * 1024 * MIB, 3 * 1024 * MIB, 5 * 1024 * MIB];
         let args = head_args(&h);
-        assert_eq!(value_after(&args, "-dev"), Some("MTL0,RPC0,RPC1,RPC2"));
-        assert_eq!(value_after(&args, "-ts"), Some("30720,7168,3072,5120"));
+        assert_eq!(value_after(&args, "-dev"), Some("RPC0,RPC1,RPC2,MTL0"));
+        assert_eq!(value_after(&args, "-ts"), Some("7168,3072,5120,30720"));
         assert_eq!(value_after(&args, "--rpc"), Some("10.0.0.10:50052,10.0.0.11:50052"));
         // Negative control: one device per peer gives the old numbering.
-        assert_eq!(head_devices("MTL0", &[1, 1]), ["MTL0", "RPC0", "RPC1"]);
+        assert_eq!(head_devices("MTL0", &[1, 1]), ["RPC0", "RPC1", "MTL0"]);
     }
 
     #[cfg(unix)]

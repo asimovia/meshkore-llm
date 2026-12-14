@@ -510,9 +510,19 @@ pub async fn lay_out_head(
 /// whose cumulative share exceeds `il / (n_layer + 1)`. `split_bytes` are
 /// the head's, turned into `-ts` values the way the head does (MiB, at
 /// least 1).
+///
+/// `first..first + devices` are plan positions (head 0, then each remote
+/// device); the head passes `-dev` with its own device LAST (it then holds
+/// the output layer, see `engine::head_devices`), so the split is walked in
+/// that device order and each device mapped back to its plan position.
 pub fn layers_for(split_bytes: &[u64], n_layer: u32, first: usize, devices: usize) -> Vec<u32> {
     const MIB: u64 = 1 << 20;
-    let ts: Vec<f64> = split_bytes.iter().map(|b| (b / MIB).max(1) as f64).collect();
+    let n = split_bytes.len();
+    let mut in_device_order = split_bytes.to_vec();
+    if n > 0 {
+        in_device_order.rotate_left(1);
+    }
+    let ts: Vec<f64> = in_device_order.iter().map(|b| (b / MIB).max(1) as f64).collect();
     let total: f64 = ts.iter().sum();
     let mut acc = 0.0;
     let cum: Vec<f64> = ts
@@ -527,7 +537,7 @@ pub fn layers_for(split_bytes: &[u64], n_layer: u32, first: usize, devices: usiz
         .filter(|&il| {
             let x = (f64::from(il) / act) as f32 as f64;
             let dev = cum.iter().position(|&c| (c as f32 as f64) > x).unwrap_or(cum.len() - 1);
-            (first..first + devices).contains(&dev)
+            (first..first + devices).contains(&((dev + 1) % n))
         })
         .collect()
 }
@@ -1056,10 +1066,10 @@ mod tests {
 
 
     /// POOL71: a worker computes its layers the way llama.cpp splits them.
-    /// Three devices at 50/25/25 of a 48-layer model (49 with the output):
-    /// the head gets layers 0..24, the first worker 25..36, the last the
-    /// rest and the output. Negative control: other devices get none of
-    /// a worker's layers.
+    /// Three devices at 50/25/25 of a 48-layer model (49 with the output),
+    /// passed to llama.cpp with the head LAST: the first worker gets layers
+    /// 0..11, the second 12..24, the head the rest and the output.
+    /// Negative control: other devices get none of a worker's layers.
     #[test]
     fn a_worker_knows_its_layers_from_the_split() {
         let g = 1u64 << 30;
@@ -1067,10 +1077,10 @@ mod tests {
         let head = layers_for(&split, 48, 0, 1);
         let w1 = layers_for(&split, 48, 1, 1);
         let w2 = layers_for(&split, 48, 2, 1);
-        assert_eq!(head.first(), Some(&0));
-        assert_eq!(*head.last().unwrap() + 1, *w1.first().unwrap(), "contiguous");
+        assert_eq!(w1.first(), Some(&0));
         assert_eq!(*w1.last().unwrap() + 1, *w2.first().unwrap(), "contiguous");
-        assert_eq!(w2.last(), Some(&48), "the last device holds the output");
+        assert_eq!(*w2.last().unwrap() + 1, *head.first().unwrap(), "contiguous");
+        assert_eq!(head.last(), Some(&48), "the head holds the output");
         assert_eq!(head.len() + w1.len() + w2.len(), 49, "every layer once");
         assert!((24..=25).contains(&head.len()) && (12..=13).contains(&w1.len()));
         assert!(w1.iter().all(|l| !head.contains(l) && !w2.contains(l)));
@@ -1086,8 +1096,8 @@ mod tests {
             ],
         };
         let files = vec![("u".to_string(), idx)];
-        assert_eq!(tensors_of_layers(&files, &w1, 48), vec![1]);
-        assert_eq!(tensors_of_layers(&files, &w2, 48), vec![3], "the output goes with the last device");
+        assert_eq!(tensors_of_layers(&files, &w1, 48), vec![1, 2], "w1 holds layer 0 now");
+        assert_eq!(tensors_of_layers(&files, &head, 48), vec![3], "the output goes with the head");
         assert_eq!(layer_count(&files), Some(w1[0] + 1), "one more than the highest blk");
     }
 
