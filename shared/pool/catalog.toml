@@ -145,3 +145,59 @@ urls = [
   "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen3.8-flash-next-ud-iq3_xxs-00004-of-00004.gguf",
   "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00004-of-00004.gguf",
 ]
+
+# 2026-12-14 (POOL76): Qwen4-35B-A3B, the first open Qwen4 size, from
+# ggml-org (the llama.cpp maintainers' conversion), now in three parts. Same
+# llama.cpp graph as Qwen3.8-Flash-Next (arch `qwen4exp`): needs engine
+# b12969 or later. 35B total, 3B active. The n-gram table
+# (per_layer_token_embd, 11.52 GB in part 2) stays mapped on the head
+# (head_mapped_bytes); head_bytes = token_embd plus 2 GiB of page cache for
+# it. Layers ~36.4 GB at Q8_0. overhead_pct 15 like Qwen3.6 until measured.
+# Rank just above Qwen3.6 Q8 (provisional: it must beat it on our prompts).
+# A draft head for multi-token prediction ships beside it on the mirror
+# (models/mtp-qwen4-35b-a3b-q8_0.gguf); the node uses it when found as
+# `<model id>.mtp.gguf`.
+
+[[model]]
+id = "qwen4-35b-a3b-q8"
+name = "Qwen4 35B-A3B (Q8_0)"
+rank = 32
+license = "Apache-2.0"
+params_total_b = 35.0
+params_active_b = 3.0
+context = 32768
+parallel = 2
+overhead_pct = 15
+head_bytes = 2687827968
+head_mapped_bytes = 11520258048
+min_engine_build = 12969
+
+[[model.files]]
+name = "qwen4-35b-a3b-q8_0-00001-of-00003.gguf"
+bytes = 10948032
+sha256 = "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+urls = [
+  "https://data.meshkore.com/models/qwen4-35b-a3b-q8_0-00001-of-00003.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen4-35b-a3b-q8_0-00001-of-00003.gguf",
+  "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+]
+
+[[model.files]]
+name = "qwen4-35b-a3b-q8_0-00002-of-00003.gguf"
+bytes = 42619392576
+sha256 = "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+urls = [
+  "https://data.meshkore.com/models/qwen4-35b-a3b-q8_0-00002-of-00003.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen4-35b-a3b-q8_0-00002-of-00003.gguf",
+  "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+]
+
+[[model.files]]
+name = "qwen4-35b-a3b-q8_0-00003-of-00003.gguf"
+bytes = 6373625248
+sha256 = "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
+urls = [
+  "https://data.meshkore.com/models/qwen4-35b-a3b-q8_0-00003-of-00003.gguf",
+  "https://pub-76f0605cccd4432aa5bbe39921fede4b.r2.dev/models/qwen4-35b-a3b-q8_0-00003-of-00003.gguf",
+  "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+]

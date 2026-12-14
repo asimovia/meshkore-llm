@@ -384,7 +384,7 @@ mod tests {
         let c = Catalog::with_pending();
         let qwen4: Vec<&ModelSpec> = c.ranked().iter().filter(|m| m.id.starts_with("qwen4-")).collect();
         assert!(!qwen4.is_empty());
-        assert!(qwen4.iter().all(|m| m.min_engine_build >= 12969 && m.head_mapped_bytes == 21_760_487_424));
+        assert!(qwen4.iter().all(|m| m.min_engine_build >= 12969 && m.head_mapped_bytes == 11_520_258_048));
         let old = c.for_engine(crate::protocol::LEGACY_ENGINE_BUILD);
         assert!(old.ranked().iter().all(|m| !m.id.starts_with("qwen4-")));
         assert_eq!(old.ranked().len(), c.ranked().len() - qwen4.len());
