@@ -38,6 +38,9 @@ pub const LINK_PATH: &str = "/pool/v1/link";
 /// entirely of machines the hub trusts (pool-trust-and-balance B2). Sent
 /// in the route lookup's body; the front door is trusted-only already.
 pub const PRIVACY_TRUSTED: &str = "trusted";
+/// The most models the hub has a node keep on disk (POOL89): the one it
+/// serves and one ready for the next switch.
+pub const KEEP_MODELS: usize = 2;
 pub const ROUTE_PATH: &str = "/pool/v1/route";
 /// A connected node lets another iroh endpoint use the hub's relay for a
 /// while (bake-offs of other engines on our machines). Signed like a route.
@@ -76,6 +79,12 @@ pub enum ToNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layers: Option<WorkerLayers>,
     },
+    /// The models this node keeps on disk, in the hub's order of need
+    /// (POOL89): the ones it serves or is forming first, then the ones the
+    /// hub keeps ready for a switch. At most [`KEEP_MODELS`]. The node
+    /// removes every other model folder, except one it is using right now.
+    /// Older nodes ignore it and keep their own reserve (POOL69).
+    Keep { models: Vec<String> },
     /// Any of the orders above, signed by the hub (POOL73): `body` is a
     /// [`crate::order::SignedOrder`] as JSON, `sig` its Ed25519 signature
     /// with the hub's key, hex. A node with the hub key built in acts on

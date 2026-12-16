@@ -689,6 +689,26 @@ impl Session {
                         }
                         ToNode::UpdateLease { granted, .. } => self.rt.updates.on_lease(granted),
                         ToNode::Prefetch { generation, model, layers } => self.prefetch(generation, model, layers, ev_tx.clone()),
+                        ToNode::Keep { models } => {
+                            // What this node uses right now stays whatever the
+                            // list says: the role's model and a download running.
+                            let mut in_use: Vec<String> = running.iter().map(|r| r.assignment.model.id.clone()).collect();
+                            if let Some((id, h)) = self.prefetch.lock().unwrap().as_ref() {
+                                if !h.is_finished() {
+                                    in_use.push(id.clone());
+                                }
+                            }
+                            let me = self.clone();
+                            tokio::spawn(async move {
+                                let store = me.store.clone();
+                                let removed = tokio::task::spawn_blocking(move || store.set_keep(&models, &in_use)).await.unwrap_or_default();
+                                if !removed.is_empty() {
+                                    let gib: u64 = removed.iter().map(|m| m.bytes).sum::<u64>() / GIB;
+                                    info!(removed = removed.len(), gib, "Kept the hub's models; removed the rest (POOL89)");
+                                    me.tell_disk();
+                                }
+                            });
+                        }
                         ToNode::Reject { reason } => break Err(format!("rejected: {reason}")),
                         ToNode::Challenge { .. } | ToNode::Welcome { .. } | ToNode::Signed { .. } => {}
                     }

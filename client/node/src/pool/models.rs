@@ -107,7 +107,12 @@ pub struct ModelStore {
     /// Download only from our own domain (`own_sources_only` in pool.toml),
     /// for machines on networks that allow nothing else.
     own_sources_only: bool,
+    /// The hub's keep list (POOL89), once one arrived this run: it replaces
+    /// the node's own reserve choice.
+    hub_keep: Mutex<Option<Vec<String>>>,
 }
+
+use hyverk_pool::protocol::KEEP_MODELS;
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const WRITE_BUFFER: usize = 8 * 1024 * 1024;
@@ -198,6 +203,7 @@ impl ModelStore {
             verified: Mutex::new(verified),
             busy: tokio::sync::Mutex::new(()),
             own_sources_only: false,
+            hub_keep: Mutex::new(None),
         })
     }
 
@@ -584,12 +590,26 @@ impl ModelStore {
     /// next to it, so the pool can switch to it without a download. Call only once `keep` is verified on disk, or with a
     /// `keep` the node serves over the link. Returns the folders removed.
     pub fn prune(&self, keep: &str) -> Vec<StoredModel> {
+        if let Some(list) = self.hub_keep.lock().unwrap().clone() {
+            return self.remove_where(|id| id != keep && !list.iter().any(|m| m == id));
+        }
         let stored = stored_models(&self.dir);
         let reserve = pick_reserve(&stored, keep, models_cap(&self.dir)).map(|m| m.id.clone());
         if let Some(r) = &reserve {
             info!(keep, reserve = %r, "Keeping one smaller model as the reserve");
         }
         self.remove_where(|id| id != keep && Some(id) != reserve.as_deref())
+    }
+
+    /// The hub's keep list (POOL89): keep the models it names (at most
+    /// [`KEEP_MODELS`], in its order of need) and the ones in `in_use` (the
+    /// role's model, a download running now), remove every other folder.
+    /// From then on [`Self::prune`] keeps the hub's list instead of picking
+    /// its own reserve. Returns the folders removed.
+    pub fn set_keep(&self, models: &[String], in_use: &[String]) -> Vec<StoredModel> {
+        let list: Vec<String> = models.iter().take(KEEP_MODELS).cloned().collect();
+        *self.hub_keep.lock().unwrap() = Some(list.clone());
+        self.remove_where(|id| !list.iter().any(|m| m == id) && !in_use.iter().any(|m| m == id))
     }
 
     /// Remove every model folder except `keep`'s, the reserve included.
@@ -1264,6 +1284,35 @@ mod tests {
         // Serving the smaller one keeps the bigger as its reserve.
         let removed: Vec<String> = store.prune("old-27b").into_iter().map(|m| m.id).collect();
         assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn the_hub_keep_list_replaces_the_own_reserve_and_spares_what_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, n) in [("big-125b", 9000usize), ("main-35b", 5000), ("next", 4000), ("busy", 10), ("old", 3000)] {
+            std::fs::create_dir_all(dir.path().join(id)).unwrap();
+            std::fs::write(dir.path().join(id).join("m.gguf"), vec![0u8; n]).unwrap();
+        }
+        std::fs::write(dir.path().join("busy").join("x.gguf.part"), b"p").unwrap();
+        let store = ModelStore::new(dir.path().to_path_buf(), HashMap::new()).unwrap();
+        let ids = |v: Vec<StoredModel>| { let mut v: Vec<String> = v.into_iter().map(|m| m.id).collect(); v.sort(); v };
+
+        // A third name is past the cap and goes too; the download in use stays.
+        let removed = ids(store.set_keep(&["main-35b".into(), "next".into(), "old".into()], &["busy".into()]));
+        assert_eq!(removed, vec!["big-125b".to_string(), "old".to_string()]);
+        for id in ["main-35b", "next", "busy"] {
+            assert!(dir.path().join(id).is_dir(), "{id} kept");
+        }
+        // Negative control: without the list, the node's own reserve is the biggest other model.
+        assert_eq!(pick_reserve(&stored_models(dir.path()), "main-35b", None).map(|m| m.id.as_str()), Some("next"));
+        // From now on prune keeps the hub's list, not its own reserve: the
+        // finished download is not in it and goes; the role's model stays.
+        assert_eq!(ids(store.prune("next")), vec!["busy".to_string()]);
+        assert!(dir.path().join("main-35b").is_dir() && dir.path().join("next").is_dir());
+        // The role's own model is never removed, even outside the list.
+        std::fs::create_dir_all(dir.path().join("role")).unwrap();
+        std::fs::write(dir.path().join("role").join("m.gguf"), vec![0u8; 100]).unwrap();
+        assert!(store.prune("role").is_empty());
     }
 
     /// A model in `parts` files named like a llama.cpp split, served at

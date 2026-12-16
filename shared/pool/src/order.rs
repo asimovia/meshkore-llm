@@ -53,7 +53,7 @@ pub enum OrderError {
 pub fn must_be_signed(m: &ToNode) -> bool {
     matches!(
         m,
-        ToNode::Assign(_) | ToNode::Release { .. } | ToNode::Link(_) | ToNode::UpdateLease { .. } | ToNode::Prefetch { .. }
+        ToNode::Assign(_) | ToNode::Release { .. } | ToNode::Link(_) | ToNode::UpdateLease { .. } | ToNode::Prefetch { .. } | ToNode::Keep { .. }
     )
 }
 
