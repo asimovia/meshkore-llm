@@ -17,7 +17,9 @@
 
 use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_shell::ShellExt;
+use std::sync::atomic::Ordering;
 use tauri_plugin_updater::UpdaterExt;
 
 const FIRST_CHECK: Duration = Duration::from_secs(2 * 60);
@@ -92,12 +94,61 @@ async fn wait_for_turn(version: &str) {
     }
 }
 
-/// Install a newer signed build if there is one. `unattended`: wait for this
-/// machine's turn first. Returns `Ok(None)` when this build is current; it
-/// does not return when it installs (the app restarts).
+// A Windows installer can replace the tray while its old node still
+// owns the loopback port. An app update alone does not update that process.
+fn stale_desktop_node(status: &serde_json::Value, target: &str) -> bool {
+    fn version(v: &str) -> Option<[u64; 3]> {
+        let mut parts = v.split('.');
+        let numbers = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+        parts.next().is_none().then_some(numbers)
+    }
+    let update = &status["update"];
+    let Some(running) = status["version"].as_str() else { return false };
+    update["mode"] == "app" && update["enabled"] == false && update["running"] == running
+        && status["node_id"].as_str().is_some_and(|id| !id.is_empty())
+        && matches!((version(running), version(target)), (Some(old), Some(new)) if old < new)
+}
+
+fn same_restart(status: &serde_json::Value, before: &serde_json::Value, target: &str) -> bool {
+    stale_desktop_node(status, target)
+        && status["node_id"] == before["node_id"]
+        && status["version"] == before["version"]
+        && status["update"]["state"] == "restarting"
+        && status["update"]["latest"] == target
+}
+
+static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn recover_windows_node(app: &AppHandle, target: &str) -> Result<(), String> {
+    let Some(before) = crate::get_status().await else { return Ok(()) };
+    if !stale_desktop_node(&before, target) { return Ok(()) }
+    // Never stop an older process unless the replacement is actually present.
+    let probe = app.shell().sidecar("hyverk-node").map_err(|e| e.to_string())?
+        .args(["version"]).output().await.map_err(|e| e.to_string())?;
+    if !probe.status.success() || String::from_utf8_lossy(&probe.stdout).trim() != target {
+        return Err("bundled node version mismatch".into());
+    }
+    wait_for_turn(target).await;
+    let Some(current) = crate::get_status().await else { return Ok(()) };
+    if !same_restart(&current, &before, target) {
+        return Err("node changed while waiting for restart".into());
+    }
+    if !crate::post("/control/shutdown", json!({})).await {
+        return Err("previous node did not accept shutdown".into());
+    }
+    // The existing supervisor launches the bundled node after three missed polls.
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if crate::get_status().await.is_some_and(|s| s["version"] == target && s["node_id"] == before["node_id"]) {
+            return Ok(());
+        }
+    }
+    Err("updated node did not rejoin the local API".into())
+}
+
+/// Manual and unattended updates share the same restart lease.
 pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Option<String>, String> {
     // A manual check and the background timer must not stage two restarts.
-    static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let Ok(_check) = CHECK.try_lock() else { return Ok(None) };
     let updater = app.updater().map_err(|e| e.to_string())?;
     let update = match updater.check().await {
@@ -108,7 +159,14 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
         }
     };
     let Some(update) = update else {
-        report(Some(&app.package_info().version.to_string()), "up_to_date").await;
+        let current = app.package_info().version.to_string();
+        if cfg!(windows) {
+            if let Err(e) = recover_windows_node(app, &current).await {
+                report(Some(&current), &format!("error: {e}")).await;
+                return Err(e);
+            }
+        }
+        report(Some(&current), "up_to_date").await;
         return Ok(None);
     };
     let version = update.version.clone();
@@ -126,8 +184,18 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
     let _ = unattended;
     report(Some(&version), "waiting_for_turn").await;
     wait_for_turn(&version).await;
+    // On Windows install can exit the tray without returning. Drain the
+    // owned sidecar after the lease and before handing off to the installer.
+    let stop_first = cfg!(windows) && app.state::<crate::Node>().owned.load(Ordering::SeqCst);
+    if stop_first {
+        crate::stop_node(app).await;
+    }
     // `install` checks the signature again before it touches the app.
     if let Err(e) = update.install(&bytes) {
+        if stop_first {
+            app.state::<crate::Node>().quitting.store(false, Ordering::SeqCst);
+            // The supervisor restarts the previous node if installation failed.
+        }
         report(Some(&version), &format!("error: {e}")).await;
         return Err(e.to_string());
     }
@@ -139,6 +207,13 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
 /// Background checks for the life of the app.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        if cfg!(windows) {
+            let _guard = CHECK.lock().await;
+            let target = app.package_info().version.to_string();
+            if let Err(e) = recover_windows_node(&app, &target).await {
+                report(Some(&target), &format!("error: {e}")).await;
+            }
+        }
         tokio::time::sleep(FIRST_CHECK + jitter(MAX_JITTER_SECS)).await;
         loop {
             match check_and_install(&app, true).await {
@@ -154,6 +229,26 @@ pub fn spawn(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_needs_an_older_app_node_and_its_own_turn() {
+        let status = json!({"node_id":"test", "version":"0.1.43",
+            "update":{"mode":"app","enabled":false,"running":"0.1.43","latest":"0.1.45","state":"restarting"}});
+        assert!(same_restart(&status, &status, "0.1.45"));
+        assert!(stale_desktop_node(&status, "0.1.63"));
+        for target in ["0.1.43", "0.1.9", "invalid"] {
+            assert!(!stale_desktop_node(&status, target));
+        }
+        for (field, value) in [("mode", json!("source")), ("mode", json!("headless")),
+            ("enabled", json!(true)), ("state", json!("waiting_for_turn")), ("latest", json!("0.1.44"))] {
+            let mut other = status.clone();
+            other["update"][field] = value;
+            assert!(!same_restart(&other, &status, "0.1.45"));
+        }
+        let mut other = status.clone();
+        other["node_id"] = json!("other");
+        assert!(!same_restart(&other, &status, "0.1.45"));
+    }
 
     #[test]
     fn jitter_stays_within_its_bound() {
