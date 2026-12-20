@@ -251,6 +251,7 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
             Some("downloading") => "Downloading update",
             Some("restarting") => "Restarting to update",
             Some(state) if state.starts_with("error:") => "Update failed, click to retry",
+            Some("node_update_pending") => "Node update pending, click to retry",
             Some("up_to_date") => "Up to date, check again",
             _ => "Check for updates",
         };

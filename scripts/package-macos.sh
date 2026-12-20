@@ -128,6 +128,7 @@ echo "==> dmg"
 TRAY_TARGET="$(cargo metadata --format-version 1 --no-deps --manifest-path "$SRC_TAURI/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 APP="$TRAY_TARGET/$TRIPLE/release/bundle/macos/MeshKore LLM.app"
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC_TAURI/tauri.conf.json")"
+[ "$("$APP/Contents/MacOS/hyverk-node" version)" = "$VERSION" ] || { echo "Bundled node version mismatch" >&2; exit 1; }
 DIST="$ROOT/dist"
 DMG="$DIST/MeshKore-LLM_${VERSION}_aarch64.dmg"
 STAGE="$(mktemp -d)"

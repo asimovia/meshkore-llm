@@ -58,6 +58,11 @@ jobs:
           set -o pipefail
           scripts/package-macos.sh 2>&1 | tee package.log
       # The end of the log as an annotation, readable without signing in.
+      - name: Test native node and tray updates
+        shell: bash
+        run: |
+          cargo test --locked -p hyverk-node --lib pool::update::tests
+          cargo test --locked --manifest-path client/tray/src-tauri/Cargo.toml update::tests
       - name: Report failure
         if: failure()
         run: echo "::error title=package-macos log::$(tail -60 package.log | sed -e ':a' -e 'N' -e '$!ba' -e 's/%/%25/g' -e 's/\n/%0A/g')"
@@ -84,6 +89,11 @@ jobs:
         run: |
           & scripts/package-windows.ps1 *>&1 | Tee-Object -FilePath package.log
           if (-not $?) { exit 1 }
+      - name: Test native node and tray updates
+        shell: bash
+        run: |
+          cargo test --locked -p hyverk-node --lib pool::update::tests
+          cargo test --locked --manifest-path client/tray/src-tauri/Cargo.toml update::tests
       - name: Report failure
         if: failure()
         shell: pwsh

@@ -106,12 +106,19 @@ impl Install {
     /// carries the node and engines that match their own pins. Idempotent:
     /// a version already unpacked is left as it is.
     pub fn stage(&self, version: &str, tarball: &Path) -> Result<PathBuf, String> {
-        if release::parse_version(version).is_none() {
+        if release::parse_version(version).is_none() || version.contains(['/', '\\', ':']) {
             return Err(format!("bad version {version:?}"));
         }
         let dest = self.versions().join(version);
-        if dest.join(EXE).is_file() {
-            return Ok(dest);
+        if dest.exists() {
+            if check_tree(&dest).is_ok() {
+                return Ok(dest);
+            }
+            // Only replace an incomplete, inactive stage after the new
+            // archive passes validation. Preserve the rollback target.
+            if self.current().as_deref() == Some(version) || read_trim(&self.root.join("good")).as_deref() == Some(version) {
+                return Err("cannot replace current or fallback version".into());
+            }
         }
         let tmp = self.versions().join(format!(".stage-{version}"));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -324,7 +331,12 @@ impl Updates {
 
     /// A check the desktop app made with its own updater.
     pub fn app_checked(&self, latest: Option<String>, state: String) {
+        // The tray can share loopback with a source or headless install.
+        // Its own version says nothing about that independent updater.
         self.set(|s| {
+            if s.enabled {
+                return;
+            }
             s.mode = "app".into();
             s.latest = latest;
             s.last_check = Some(unix_now());
@@ -445,7 +457,7 @@ async fn check_and_apply(rt: &Runtime, install: &Install, shutdown: &Cancellatio
         return Ok(false);
     }
     let Some(art) = m.artifacts.get(&install.platform) else {
-        rt.updates.set(|s| s.state = "up_to_date".into());
+        rt.updates.set(|s| s.state = "error: release missing platform package".into());
         info!(version = %m.version, platform = %install.platform, "A newer release has no build for this platform");
         return Ok(false);
     };
@@ -591,6 +603,24 @@ mod tests {
         assert!(!updates.offline_grace_elapsed(end + NO_HUB_GRACE));
     }
 
+    #[test]
+    fn desktop_reports_do_not_replace_an_independent_updater() {
+        for mode in ["source", "headless"] {
+            let updates = Updates::default();
+            updates.set_mode(mode);
+            updates.enable();
+            updates.record(Some("0.1.46".into()), "downloading".into());
+            updates.app_checked(Some("0.1.45".into()), "up_to_date".into());
+            let check = updates.check_report().unwrap();
+            assert_eq!(check.mode, mode);
+            assert_eq!(check.latest.as_deref(), Some("0.1.46"));
+            assert_eq!(check.state, "downloading");
+        }
+        let desktop = Updates::default();
+        desktop.app_checked(Some("0.1.46".into()), "restarting".into());
+        assert_eq!(desktop.check_report().unwrap().mode, "app");
+    }
+
     fn layout(root: &Path, version: &str) -> PathBuf {
         let dir = root.join("versions").join(version);
         std::fs::create_dir_all(&dir).unwrap();
@@ -646,6 +676,13 @@ mod tests {
         assert!(dest.join(EXE).is_file() && dest.join("engines/llama-server").is_file());
         assert_eq!(i.stage("0.1.22", &bad).unwrap(), dest, "already staged: left alone");
         assert!(i.stage("../x", &good).is_err());
+        let engine = dest.join("engines/llama-server");
+        std::fs::write(&engine, b"broken").unwrap();
+        assert!(i.stage("0.1.22", &bad).is_err());
+        assert_eq!(i.current().as_deref(), Some("0.1.21"));
+        assert!(i.stage("0.1.22+build/../other", &good).is_err());
+        assert_eq!(i.stage("0.1.22", &good).unwrap(), dest);
+        assert_eq!(std::fs::read(&engine).unwrap(), b"engine");
 
         i.switch_to("0.1.22").unwrap();
         assert_eq!(i.current().as_deref(), Some("0.1.22"));

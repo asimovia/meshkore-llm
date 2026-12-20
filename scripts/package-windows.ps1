@@ -29,6 +29,9 @@ $TargetDir = (cargo metadata --format-version 1 --no-deps --manifest-path (Join-
 New-Item -ItemType Directory -Force (Join-Path $SrcTauri "binaries") | Out-Null
 Copy-Item (Join-Path $TargetDir "$Triple\release\hyverk-node.exe") (Join-Path $SrcTauri "binaries\hyverk-node-$Triple.exe") -Force
 
+$BundledVersion = & (Join-Path $SrcTauri "binaries\hyverk-node-$Triple.exe") version
+if ($LASTEXITCODE -ne 0 -or "$BundledVersion".Trim() -ne $env:HYVERK_VERSION) { throw "Bundled node version mismatch" }
+
 Write-Host "==> llama.cpp $LlamaBuild (Vulkan)"
 New-Item -ItemType Directory -Force $Cache | Out-Null
 $Zip = Join-Path $Cache "llama-$LlamaBuild-bin-win-vulkan-x64.zip"

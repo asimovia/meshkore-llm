@@ -44,6 +44,9 @@ fn node_http(timeout: Duration) -> Option<reqwest::Client> {
 
 /// Tell the node what this check found (best effort).
 async fn report(latest: Option<&str>, state: &str) {
+    if crate::get_status().await.is_some_and(|s| s["update"]["enabled"] == true) {
+        return;
+    }
     let Some(c) = node_http(Duration::from_secs(5)) else { return };
     let _ = c
         .post(format!("{}/control/update-report", crate::API))
@@ -94,7 +97,7 @@ async fn wait_for_turn(version: &str) {
     }
 }
 
-// A Windows installer can replace the tray while its old node still
+// An installer can replace the tray while its old node still
 // owns the loopback port. An app update alone does not update that process.
 fn stale_desktop_node(status: &serde_json::Value, target: &str) -> bool {
     fn version(v: &str) -> Option<[u64; 3]> {
@@ -117,9 +120,17 @@ fn same_restart(status: &serde_json::Value, before: &serde_json::Value, target: 
         && status["update"]["latest"] == target
 }
 
+fn desktop_state(status: &serde_json::Value, target: &str) -> &'static str {
+    if status["version"].as_str().and_then(|v| v.split('+').next()) == Some(target) {
+        "up_to_date"
+    } else {
+        "node_update_pending"
+    }
+}
+
 static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn recover_windows_node(app: &AppHandle, target: &str) -> Result<(), String> {
+async fn recover_desktop_node(app: &AppHandle, target: &str) -> Result<(), String> {
     let Some(before) = crate::get_status().await else { return Ok(()) };
     if !stale_desktop_node(&before, target) { return Ok(()) }
     // Never stop an older process unless the replacement is actually present.
@@ -150,6 +161,12 @@ async fn recover_windows_node(app: &AppHandle, target: &str) -> Result<(), Strin
 pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Option<String>, String> {
     // A manual check and the background timer must not stage two restarts.
     let Ok(_check) = CHECK.try_lock() else { return Ok(None) };
+    // Older nodes may accept desktop reports even while running their
+    // own updater. Never replace their status with the tray's version.
+    let independent = crate::get_status().await.is_some_and(|s| s["update"]["enabled"] == true);
+    if independent && !unattended && !crate::post("/control/update", json!({})).await {
+        eprintln!("The node did not accept a manual update check");
+    }
     let updater = app.updater().map_err(|e| e.to_string())?;
     let update = match updater.check().await {
         Ok(u) => u,
@@ -160,13 +177,17 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
     };
     let Some(update) = update else {
         let current = app.package_info().version.to_string();
-        if cfg!(windows) {
-            if let Err(e) = recover_windows_node(app, &current).await {
-                report(Some(&current), &format!("error: {e}")).await;
-                return Err(e);
+        if independent { return Ok(None); }
+        if let Err(e) = recover_desktop_node(app, &current).await {
+            report(Some(&current), &format!("error: {e}")).await;
+            return Err(e);
+        }
+        if let Some(s) = crate::get_status().await {
+            if s["update"]["enabled"] != true {
+                let state = desktop_state(&s, &current);
+                report(Some(&current), state).await;
             }
         }
-        report(Some(&current), "up_to_date").await;
         return Ok(None);
     };
     let version = update.version.clone();
@@ -181,7 +202,6 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
     };
     // Unattended or pressed by the owner, the restart waits for this
     // machine's turn (POOL75, I3).
-    let _ = unattended;
     report(Some(&version), "waiting_for_turn").await;
     wait_for_turn(&version).await;
     // On Windows install can exit the tray without returning. Drain the
@@ -207,10 +227,10 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
 /// Background checks for the life of the app.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        if cfg!(windows) {
+        {
             let _guard = CHECK.lock().await;
             let target = app.package_info().version.to_string();
-            if let Err(e) = recover_windows_node(&app, &target).await {
+            if let Err(e) = recover_desktop_node(&app, &target).await {
                 report(Some(&target), &format!("error: {e}")).await;
             }
         }
@@ -248,6 +268,14 @@ mod tests {
         let mut other = status.clone();
         other["node_id"] = json!("other");
         assert!(!same_restart(&other, &status, "0.1.45"));
+    }
+
+    #[test]
+    fn the_running_node_must_match_before_reporting_success() {
+        for running in ["0.1.25", "0.1.45", "unknown", ""] {
+            assert_eq!(desktop_state(&json!({"version":running}), "0.1.46"), "node_update_pending");
+        }
+        assert_eq!(desktop_state(&json!({"version":"0.1.46+build"}), "0.1.46"), "up_to_date");
     }
 
     #[test]
