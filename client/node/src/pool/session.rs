@@ -505,6 +505,7 @@ impl Session {
         }
         info!(hub = %self.rt.coordinator, direct = self.direct, lending, paused = self.rt.paused().unwrap_or("no"), "Joined pool");
         self.rt.view.write().unwrap().connected = true;
+        self.rt.updates.hub_reached();
 
         // One event channel for the node's life, so an engine kept through a
         // dropped session still reports on the next one.

@@ -65,6 +65,7 @@ struct Items {
     pool: MenuItem<Wry>,
     /// The main switch: "Turn Off" while on, "Turn On" while off.
     power: MenuItem<Wry>,
+    updates: MenuItem<Wry>,
     /// Lending as the node last said, for the switch.
     lending: AtomicBool,
     /// The icon now shown (gray, blue, red), so it is set only on a change.
@@ -235,6 +236,7 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
         (false, _, _) => "MeshKore LLM: starting",
         (true, false, _) => "MeshKore LLM: Off",
         (true, true, true) => "MeshKore LLM: Paused",
+        (true, true, false) if s.is_some_and(status::disconnected) => "MeshKore LLM: Disconnected",
         (true, true, false) => "MeshKore LLM: On",
     });
     let _ = items.this_machine.set_text(view.this_machine);
@@ -242,6 +244,18 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
     items.lending.store(view.lending, Ordering::SeqCst);
     let _ = items.power.set_enabled(s.is_some());
     let _ = items.power.set_text(if view.lending { "Turn Off" } else { "Turn On" });
+    if !STORE {
+        let version = &app.package_info().version;
+        let label = match s.and_then(|s| s["update"]["state"].as_str()) {
+            Some("waiting_for_turn") => "Update downloaded, waiting for restart permission",
+            Some("downloading") => "Downloading update",
+            Some("restarting") => "Restarting to update",
+            Some(state) if state.starts_with("error:") => "Update failed, click to retry",
+            Some("up_to_date") => "Up to date, check again",
+            _ => "Check for updates",
+        };
+        let _ = items.updates.set_text(format!("{label} (v{version})"));
+    }
     let problem = items.alert_state.lock().unwrap().0.as_ref().is_some_and(|a| a.level == status::Level::Problem);
     let state = if problem {
         IconState::Problem
@@ -512,6 +526,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         this_machine,
         pool,
         power,
+        updates,
         lending: AtomicBool::new(false),
         icon: Mutex::new(Some(IconState::Off)),
         pause_on_battery,

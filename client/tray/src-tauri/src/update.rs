@@ -11,13 +11,9 @@
 //! downloaded and verified, then the app asks its node for its turn
 //! (`POST /control/update-turn`): the hub lets one machine of a copy go at
 //! a time and never while the copy has requests in flight, and the node's
-//! own head drains first; both give up waiting after about 30 minutes.
-//! Only then does the app stop the node and restart into the new build.
-//! Each check is reported to the node (`POST /control/update-report`) for
-//! `/status` and the hub's monitor.
-//!
-//! "Check for updates" in the menu installs at once: the owner chose the
-//! moment.
+//! own head drains first. Manual checks follow the same rule. The node
+//! retains the outage clock across HTTP retries and reports progress to
+//! the local status page.
 
 use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,8 +23,7 @@ use tauri_plugin_updater::UpdaterExt;
 const FIRST_CHECK: Duration = Duration::from_secs(2 * 60);
 const EVERY: Duration = Duration::from_secs(10 * 60);
 const MAX_JITTER_SECS: u64 = 4 * 60;
-/// The node answers the turn request within ~30 min (lease and drain);
-/// past this the app goes on its own stagger.
+/// Retry a long wait without losing the outage clock held by the node.
 const TURN_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// Without a node to ask (it is not running, or too old to know the
 /// endpoint), wait up to this long, different on each machine.
@@ -101,6 +96,9 @@ async fn wait_for_turn(version: &str) {
 /// machine's turn first. Returns `Ok(None)` when this build is current; it
 /// does not return when it installs (the app restarts).
 pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Option<String>, String> {
+    // A manual check and the background timer must not stage two restarts.
+    static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_check) = CHECK.try_lock() else { return Ok(None) };
     let updater = app.updater().map_err(|e| e.to_string())?;
     let update = match updater.check().await {
         Ok(u) => u,

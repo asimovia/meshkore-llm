@@ -230,6 +230,7 @@ pub struct Updates {
     pub status: Mutex<UpdateStatus>,
     /// Ask for a check now (`POST /control/update`).
     pub kick: Notify,
+    offline_since: Mutex<Option<tokio::time::Instant>>,
     /// The session's way to the hub while one is up.
     pub to_hub: Mutex<Option<UnboundedSender<ToCoordinator>>>,
     /// Bumped with each lease answer from the hub: `(count, granted)`.
@@ -249,6 +250,7 @@ impl Default for Updates {
                 ..Default::default()
             }),
             kick: Notify::new(),
+            offline_since: Mutex::new(None),
             to_hub: Mutex::new(None),
             lease: watch::channel((0, false)).0,
             relaunch: Mutex::new(None),
@@ -257,7 +259,19 @@ impl Default for Updates {
 }
 
 impl Updates {
+    // The app retries its HTTP request every 40 minutes. Keep the outage
+    // clock on the node and reset it even for a short-lived reconnection.
+    pub fn hub_reached(&self) {
+        *self.offline_since.lock().unwrap() = None;
+    }
+
+    fn offline_grace_elapsed(&self, now: tokio::time::Instant) -> bool {
+        let mut since = self.offline_since.lock().unwrap();
+        now.duration_since(*since.get_or_insert(now)) >= NO_HUB_GRACE
+    }
+
     pub fn on_lease(&self, granted: bool) {
+        self.hub_reached();
         self.lease.send_modify(|(n, g)| {
             *n += 1;
             *g = granted;
@@ -485,13 +499,7 @@ async fn download(http: &reqwest::Client, url: &str, to: &Path, sha256: &str, by
     Ok(())
 }
 
-/// Wait until this node may restart: its head holds no request (up to
-/// [`DRAIN_WAIT`]) and the hub gave it the turn. Without an answer from the
-/// hub (an older hub, or no session), the node goes on a stagger of its own
-/// derived from its id, so a cluster's members still spread out.
-/// No restart for an update without the hub's turn (POOL75, I3), except
-/// when the hub has not answered for this long: then nothing serves and
-/// there is nothing to protect.
+/// POOL75 I3: only a continuous outage permits restarting without a lease.
 const NO_HUB_GRACE: Duration = Duration::from_secs(24 * 3600);
 const LEASE_FILE: &str = "update-lease.json";
 
@@ -518,16 +526,15 @@ fn record_lease(root: &Path, version: &str) {
 }
 
 pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationToken) -> Result<(), String> {
-    let mut heard_hub = tokio::time::Instant::now();
     let mut answers = rt.updates.lease.subscribe();
     loop {
         if shutdown.is_cancelled() {
             return Err("shutting down".into());
         }
         let to_hub = rt.updates.to_hub.lock().unwrap().clone();
+        answers.borrow_and_update();
         let asked = to_hub.is_some_and(|tx| tx.send(ToCoordinator::UpdateLease { version: version.into() }).is_ok());
         let granted = if asked {
-            answers.borrow_and_update();
             match tokio::time::timeout(LEASE_ANSWER, answers.changed()).await {
                 Ok(Ok(())) => Some(answers.borrow().1),
                 _ => None,
@@ -540,9 +547,15 @@ pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationT
                 record_lease(rt.state_dir.root(), version);
                 break;
             }
-            Some(false) => heard_hub = tokio::time::Instant::now(),
-            None if heard_hub.elapsed() >= NO_HUB_GRACE => break,
-            None => {}
+            Some(false) => rt.updates.hub_reached(),
+            None => {
+                let view = rt.view.read().unwrap();
+                if view.connected {
+                    rt.updates.hub_reached();
+                } else if rt.updates.offline_grace_elapsed(tokio::time::Instant::now()) {
+                    break;
+                }
+            }
         }
         tokio::select! {
             _ = shutdown.cancelled() => return Err("shutting down".into()),
@@ -562,6 +575,21 @@ pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_grace_survives_http_retries_but_not_reconnection() {
+        let updates = Updates::default();
+        let start = tokio::time::Instant::now();
+        for i in 0..36 {
+            assert!(!updates.offline_grace_elapsed(start + Duration::from_secs(i * 2400)));
+        }
+        let end = start + NO_HUB_GRACE;
+        assert!(updates.offline_grace_elapsed(end));
+        updates.hub_reached();
+        assert!(!updates.offline_grace_elapsed(end));
+        updates.on_lease(false);
+        assert!(!updates.offline_grace_elapsed(end + NO_HUB_GRACE));
+    }
 
     fn layout(root: &Path, version: &str) -> PathBuf {
         let dir = root.join("versions").join(version);

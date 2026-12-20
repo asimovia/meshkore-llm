@@ -63,7 +63,9 @@ pub fn summarize(s: Option<&Value>) -> View {
     let pause_on_battery = s["pause_on_battery"].as_bool().unwrap_or(false);
     // Nodes before 0.1.5 paused in Low Power Mode with the battery flag.
     let pause_on_low_power = s["pause_on_low_power"].as_bool().unwrap_or(pause_on_battery);
-    let this_machine = if !lending {
+    let this_machine = if disconnected(s) {
+        "Disconnected from the pool, retrying".into()
+    } else if !lending {
         if STORE { "Off" } else { "Not lending" }.to_string()
     } else if s["paused"].as_str() == Some("on_battery") {
         "Paused: on battery".to_string()
@@ -132,6 +134,9 @@ fn alert_of(s: &Value, lending: bool) -> Option<Alert> {
     if let Some(text) = cap_too_small(s) {
         return problem(AlertKind::Disk, text);
     }
+    if disconnected(s) {
+        return problem(AlertKind::Log, "⚠ No active pool connection. Click to open the node log".into());
+    }
     if lending && s["pool"].is_null() {
         return problem(AlertKind::Network, "⚠ Cannot reach the pool. Check the internet connection".into());
     }
@@ -141,10 +146,24 @@ fn alert_of(s: &Value, lending: bool) -> Option<Alert> {
     None
 }
 
+pub fn disconnected(s: &Value) -> bool {
+    s["lending"] == true && !s["paused"].is_string() && s["engine"]["connected"] == false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reachable_public_status_does_not_imply_a_session() {
+        let mut s = json!({"lending":true,"pool":{"state":"serving"},"engine":{"connected":false}});
+        let v = summarize(Some(&s));
+        assert!(v.this_machine.contains("Disconnected"));
+        assert_eq!(v.alert.unwrap().level, Level::Problem);
+        s["engine"]["connected"] = json!(true);
+        assert!(summarize(Some(&s)).alert.is_none());
+    }
 
     #[test]
     fn no_node_yet() {
