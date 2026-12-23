@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(feature = "store"))]
+mod foreign;
 mod status;
 #[cfg(not(feature = "store"))]
 mod takeover;
@@ -146,12 +148,59 @@ fn open_log(app: &AppHandle) -> Option<std::fs::File> {
     std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
+/// A line in the node log from the app itself: on Windows its own output
+/// goes nowhere, so an update or takeover left no trace.
+#[cfg(not(feature = "store"))]
+fn note(app: &AppHandle, msg: &str) {
+    eprintln!("{msg}");
+    if let Some(mut f) = open_log(app) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{} app: {msg}", utc(now));
+    }
+}
+
+/// Unix seconds as `2026-12-23T15:04:05Z`, like the node's own lines.
+#[cfg(not(feature = "store"))]
+fn utc(secs: u64) -> String {
+    let (days, s) = (secs / 86400, secs % 86400);
+    // Days to a civil date, counting years from March (Hinnant).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, mo) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + u64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
+}
+
 fn spawn_node(app: &AppHandle) {
+    spawn_node_with(app, false);
+}
+
+/// Start the node while another one still holds this machine's identity:
+/// it waits up to a minute for it (`HYVERK_RESTARTED`).
+#[cfg(not(feature = "store"))]
+fn spawn_node_waiting(app: &AppHandle) {
+    spawn_node_with(app, true);
+}
+
+fn spawn_node_with(app: &AppHandle, wait: bool) {
     let node = app.state::<Node>();
     if node.quitting.load(Ordering::SeqCst) {
         return;
     }
-    let spawned = app.shell().sidecar("hyverk-node").and_then(|c| c.args(["pool"]).spawn());
+    let spawned = app.shell().sidecar("hyverk-node").and_then(|mut c| {
+        c = c.args(["pool"]);
+        if let Some(log) = log_path(app) {
+            c = c.env("HYVERK_NODE_LOG", log);
+        }
+        if wait {
+            c = c.env("HYVERK_RESTARTED", "1");
+        }
+        c.spawn()
+    });
     let (mut rx, child) = match spawned {
         Ok(v) => v,
         Err(e) => {
@@ -222,7 +271,11 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
             text: "⚠ The node did not start. Click to open the log".into(),
         })
     } else {
-        view.alert.clone()
+        #[cfg(not(feature = "store"))]
+        let foreign = s.and_then(|s| foreign::alert(foreign::of(app, s)?, s));
+        #[cfg(feature = "store")]
+        let foreign = None;
+        view.alert.clone().or(foreign)
     };
     if let Some(url) = s.and_then(|s| s["dashboard"].as_str()).filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
         *items.my_dashboard.lock().unwrap() = Some(url.to_string());
@@ -255,7 +308,16 @@ fn refresh(app: &AppHandle, s: Option<&Value>) {
             Some("up_to_date") => "Up to date, check again",
             _ => "Check for updates",
         };
-        let _ = items.updates.set_text(format!("{label} (v{version})"));
+        let text = format!("{label} (v{version})");
+        // A headless node beside the app has a version and updates of its own.
+        #[cfg(not(feature = "store"))]
+        let text = match s {
+            Some(s) if foreign::of(app, s) == Some(foreign::Foreign::Headless) => {
+                format!("App v{version}; the node (v{}) updates itself", s["version"].as_str().unwrap_or("?"))
+            }
+            _ => text,
+        };
+        let _ = items.updates.set_text(text);
     }
     let problem = items.alert_state.lock().unwrap().0.as_ref().is_some_and(|a| a.level == status::Level::Problem);
     let state = if problem {
@@ -388,7 +450,9 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                     Some(status::AlertKind::Network) => {
                         let _ = app.opener().open_url(hub_url(), None::<&str>);
                     }
-                    Some(status::AlertKind::Log) | None => {
+                    #[cfg(not(feature = "store"))]
+                    Some(status::AlertKind::Foreign) => update::take_over(&app, true).await,
+                    Some(_) | None => {
                         if let Some(p) = log_path(&app) {
                             let _ = app.opener().reveal_item_in_dir(p);
                         }
@@ -688,6 +752,14 @@ mod tests {
 
     /// POOL36: the first run turns login start on once. Negative control:
     /// every later run leaves the owner's choice alone.
+    #[cfg(not(feature = "store"))]
+    #[test]
+    fn log_times_are_utc() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(1_709_210_096), "2024-02-29T12:34:56Z");
+        assert_eq!(utc(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
+
     #[test]
     fn login_start_is_set_once() {
         let dir = std::env::temp_dir().join(format!("hyverk-tray-{}", std::process::id()));

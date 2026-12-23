@@ -213,6 +213,23 @@ fn write_atomic(p: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, p)
 }
 
+/// Who installed the running node, from the executable itself and never
+/// from what else is on the disk: `headless` (our install scripts), `app`
+/// (packaged by us, started by the desktop app) or `source`. Shown in
+/// `/status` as `install`; the desktop app takes over from a node that is
+/// not its own by it.
+pub fn install_kind() -> &'static str {
+    kind_of(Install::detect().is_some(), option_env!("HYVERK_PACKAGED").is_some_and(|v| !v.is_empty()))
+}
+
+fn kind_of(laid_out_by_scripts: bool, packaged: bool) -> &'static str {
+    match (laid_out_by_scripts, packaged) {
+        (true, _) => "headless",
+        (false, true) => "app",
+        (false, false) => "source",
+    }
+}
+
 /// What `/status` shows under `update`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateStatus {
@@ -253,7 +270,9 @@ impl Default for Updates {
             status: Mutex::new(UpdateStatus {
                 running: crate::VERSION.into(),
                 state: "idle".into(),
-                mode: "source".into(),
+                // Right from the start: the app's node read as `source`
+                // until the app's first check.
+                mode: install_kind().into(),
                 ..Default::default()
             }),
             kick: Notify::new(),
@@ -587,6 +606,16 @@ pub async fn wait_for_turn(rt: &Runtime, version: &str, shutdown: &CancellationT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_installed_the_node_comes_from_the_executable() {
+        assert_eq!(kind_of(true, true), "headless");
+        assert_eq!(kind_of(false, true), "app");
+        assert_eq!(kind_of(false, false), "source");
+        // Not packaged here: a test build is a source build from its first
+        // status, and the app's node reads `app` the same way.
+        assert_eq!(Updates::default().status.lock().unwrap().mode, install_kind());
+    }
 
     #[test]
     fn offline_grace_survives_http_retries_but_not_reconnection() {

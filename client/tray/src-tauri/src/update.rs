@@ -61,7 +61,7 @@ async fn report(latest: Option<&str>, state: &str) {
 /// it waiting, asking again. Only a node that cannot be reached at all
 /// lets the app go, after its own stagger: then this machine serves
 /// nothing and there is nothing to protect.
-async fn wait_for_turn(version: &str) {
+async fn wait_for_turn(app: &AppHandle, version: &str) {
     loop {
         let asked = match node_http(TURN_TIMEOUT) {
             Some(c) => c
@@ -74,37 +74,49 @@ async fn wait_for_turn(version: &str) {
         };
         match asked {
             Ok(true) => {
-                eprintln!("Update {version}: the node gave this machine its turn");
+                crate::note(app, &format!("Update {version}: the node gave this machine its turn"));
                 return;
             }
             Ok(false) => {
                 // The node answered but holds the turn (or timed out waiting
                 // for the hub): ask again.
-                eprintln!("Update {version}: waiting for its turn");
+                crate::note(app, &format!("Update {version}: waiting for its turn"));
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
             Err(e) if e.is_connect() => {
                 let wait = jitter(OWN_STAGGER_SECS);
-                eprintln!("Update {version}: the node is not running; restarting in {}s", wait.as_secs());
+                crate::note(app, &format!("Update {version}: the node is not running; restarting in {}s", wait.as_secs()));
                 tokio::time::sleep(wait).await;
                 return;
             }
             Err(e) => {
-                eprintln!("Update {version}: no answer from the node ({e}); asking again");
+                crate::note(app, &format!("Update {version}: no answer from the node ({e}); asking again"));
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         }
     }
 }
 
+pub(crate) fn version(v: &str) -> Option<[u64; 3]> {
+    let mut parts = v.split('.');
+    let numbers = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+    parts.next().is_none().then_some(numbers)
+}
+
+/// The node bundled in this app is `target`: never stop a running node
+/// unless its replacement is actually here.
+async fn bundled_node_is(app: &AppHandle, target: &str) -> Result<(), String> {
+    let probe = app.shell().sidecar("hyverk-node").map_err(|e| e.to_string())?
+        .args(["version"]).output().await.map_err(|e| e.to_string())?;
+    if !probe.status.success() || String::from_utf8_lossy(&probe.stdout).trim() != target {
+        return Err("bundled node version mismatch".into());
+    }
+    Ok(())
+}
+
 // An installer can replace the tray while its old node still
 // owns the loopback port. An app update alone does not update that process.
 fn stale_desktop_node(status: &serde_json::Value, target: &str) -> bool {
-    fn version(v: &str) -> Option<[u64; 3]> {
-        let mut parts = v.split('.');
-        let numbers = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
-        parts.next().is_none().then_some(numbers)
-    }
     let update = &status["update"];
     let Some(running) = status["version"].as_str() else { return false };
     update["mode"] == "app" && update["enabled"] == false && update["running"] == running
@@ -133,13 +145,8 @@ static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn recover_desktop_node(app: &AppHandle, target: &str) -> Result<(), String> {
     let Some(before) = crate::get_status().await else { return Ok(()) };
     if !stale_desktop_node(&before, target) { return Ok(()) }
-    // Never stop an older process unless the replacement is actually present.
-    let probe = app.shell().sidecar("hyverk-node").map_err(|e| e.to_string())?
-        .args(["version"]).output().await.map_err(|e| e.to_string())?;
-    if !probe.status.success() || String::from_utf8_lossy(&probe.stdout).trim() != target {
-        return Err("bundled node version mismatch".into());
-    }
-    wait_for_turn(target).await;
+    bundled_node_is(app, target).await?;
+    wait_for_turn(app, target).await;
     let Some(current) = crate::get_status().await else { return Ok(()) };
     if !same_restart(&current, &before, target) {
         return Err("node changed while waiting for restart".into());
@@ -157,6 +164,73 @@ async fn recover_desktop_node(app: &AppHandle, target: &str) -> Result<(), Strin
     Err("updated node did not rejoin the local API".into())
 }
 
+/// Automatic takeovers this run of the app may try. A supervisor that keeps
+/// winning the node's place must not cost the pool a reload every check;
+/// the menu's alert stays, and a click on it tries again.
+const TAKEOVERS: u32 = 2;
+static TRIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Put this app's node in place of a source build that holds this
+/// machine's identity (`foreign::Foreign::Replaceable`): with the pool's
+/// permission, same identity, same settings. Without it the app reported
+/// its own version for a node it did not run, and neither got updated.
+/// `asked`: the owner clicked the alert.
+pub async fn take_over(app: &AppHandle, asked: bool) {
+    // The background check may be waiting for a turn for this very reason.
+    let Ok(_check) = CHECK.try_lock() else { return };
+    take_over_locked(app, asked).await;
+}
+
+async fn take_over_locked(app: &AppHandle, asked: bool) {
+    let Some(before) = crate::get_status().await else { return };
+    match crate::foreign::of(app, &before) {
+        Some(crate::foreign::Foreign::Replaceable { newer }) if asked || !newer => {}
+        _ => return,
+    }
+    if !asked && TRIED.fetch_add(1, Ordering::SeqCst) >= TAKEOVERS {
+        return;
+    }
+    let other = format!("{} (v{})", before["exe"].as_str().unwrap_or("a source build"), before["version"].as_str().unwrap_or("?"));
+    let target = app.package_info().version.to_string();
+    crate::note(app, &format!("Another node holds this machine: {other}. Taking over with the app's node {target}"));
+    match replace_node(app, &before, &target).await {
+        Ok(()) => crate::note(app, &format!("The app's node {target} runs in place of {other}. What started that node may try again: it will refuse to start while this one runs")),
+        Err(e) => crate::note(app, &format!("Could not take over from {other}: {e}")),
+    }
+}
+
+async fn replace_node(app: &AppHandle, before: &serde_json::Value, target: &str) -> Result<(), String> {
+    bundled_node_is(app, target).await?;
+    wait_for_turn(app, target).await;
+    let Some(now) = crate::get_status().await else { return Ok(()) };
+    if now["node_id"] != before["node_id"] || now["version"] != before["version"] || crate::foreign::of(app, &now).is_none() {
+        return Err("the node changed while waiting for its turn".into());
+    }
+    // Ours first, waiting for the lock on the identity: it takes it the
+    // moment the other lets go, before a supervisor starts that one again.
+    crate::spawn_node_waiting(app);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if !crate::post("/control/shutdown", json!({})).await {
+        return Err("it did not accept the shutdown".into());
+    }
+    for _ in 0..90 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(s) = crate::get_status().await else { continue };
+        if s["version"] == target && crate::foreign::of(app, &s).is_none() {
+            if s["node_id"] != before["node_id"] {
+                return Err("the app's node has another identity".into());
+            }
+            // A wallet given on the other node's command line is not in the
+            // shared settings.
+            if let Some(w) = before["wallet"].as_str().filter(|w| s["wallet"].as_str() != Some(*w)) {
+                crate::post("/control/wallet", json!({ "wallet": w })).await;
+            }
+            return Ok(());
+        }
+    }
+    Err("the app's node did not come up in its place".into())
+}
+
 /// Manual and unattended updates share the same restart lease.
 pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Option<String>, String> {
     // A manual check and the background timer must not stage two restarts.
@@ -165,7 +239,7 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
     // own updater. Never replace their status with the tray's version.
     let independent = crate::get_status().await.is_some_and(|s| s["update"]["enabled"] == true);
     if independent && !unattended && !crate::post("/control/update", json!({})).await {
-        eprintln!("The node did not accept a manual update check");
+        crate::note(app, "The node did not accept a manual update check");
     }
     let updater = app.updater().map_err(|e| e.to_string())?;
     let update = match updater.check().await {
@@ -191,7 +265,7 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
         return Ok(None);
     };
     let version = update.version.clone();
-    eprintln!("Update {version} found; downloading and checking its signature");
+    crate::note(app, &format!("Update {version} found; downloading and checking its signature"));
     report(Some(&version), "downloading").await;
     let bytes = match update.download(|_, _| {}, || {}).await {
         Ok(b) => b,
@@ -203,7 +277,7 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
     // Unattended or pressed by the owner, the restart waits for this
     // machine's turn (POOL75, I3).
     report(Some(&version), "waiting_for_turn").await;
-    wait_for_turn(&version).await;
+    wait_for_turn(app, &version).await;
     // On Windows install can exit the tray without returning. Drain the
     // owned sidecar after the lease and before handing off to the installer.
     let stop_first = cfg!(windows) && app.state::<crate::Node>().owned.load(Ordering::SeqCst);
@@ -219,7 +293,7 @@ pub async fn check_and_install(app: &AppHandle, unattended: bool) -> Result<Opti
         report(Some(&version), &format!("error: {e}")).await;
         return Err(e.to_string());
     }
-    eprintln!("Update {version} installed; stopping the node and restarting");
+    crate::note(app, &format!("Update {version} installed; stopping the node and restarting"));
     crate::stop_node(app).await;
     app.restart();
 }
@@ -229,6 +303,9 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         {
             let _guard = CHECK.lock().await;
+            // A node already up when the app starts answers at once; one a
+            // supervisor starts later is caught by the loop below.
+            take_over_locked(&app, false).await;
             let target = app.package_info().version.to_string();
             if let Err(e) = recover_desktop_node(&app, &target).await {
                 report(Some(&target), &format!("error: {e}")).await;
@@ -236,10 +313,11 @@ pub fn spawn(app: AppHandle) {
         }
         tokio::time::sleep(FIRST_CHECK + jitter(MAX_JITTER_SECS)).await;
         loop {
+            take_over(&app, false).await;
             match check_and_install(&app, true).await {
                 Ok(None) => {}
-                Ok(Some(v)) => eprintln!("Update {v} not installed"),
-                Err(e) => eprintln!("Update check failed: {e}"),
+                Ok(Some(v)) => crate::note(&app, &format!("Update {v} not installed")),
+                Err(e) => crate::note(&app, &format!("Update check failed: {e}")),
             }
             tokio::time::sleep(EVERY + jitter(MAX_JITTER_SECS)).await;
         }

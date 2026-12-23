@@ -34,6 +34,9 @@ pub enum AlertKind {
     Disk,
     Log,
     Network,
+    /// Put the app's node in place of another one.
+    #[cfg(not(feature = "store"))]
+    Foreign,
 }
 
 /// The store builds (POOL50) describe the feature as collaborating on large

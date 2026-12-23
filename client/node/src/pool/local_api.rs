@@ -279,6 +279,11 @@ async fn status(State(rt): State<Arc<Runtime>>) -> impl IntoResponse {
         "wallet": *rt.wallet.read().unwrap(),
         "name": rt.name,
         "version": crate::VERSION,
+        // Which program answers here and who installed it: the desktop app
+        // tells its own node from another one by these.
+        "exe": std::env::current_exe().ok(),
+        "install": super::update::install_kind(),
+        "connected": view.connected,
         "host": rt.host,
         "lending": settings.lending,
         "memory_fraction": settings.memory_fraction,
@@ -324,10 +329,14 @@ fn links_view(ctx: Option<&super::head::HeadCtx>) -> Vec<serde_json::Value> {
 }
 
 /// Where to read what the node did: engine logs always; the node's own log
-/// where the install scripts send it (journald on Linux).
+/// where the install scripts or the desktop app (`HYVERK_NODE_LOG`) send it
+/// (journald on Linux).
 fn logs_view(rt: &Runtime) -> serde_json::Value {
     let root = rt.updates.status.lock().unwrap().install_root.clone();
-    let node = root.map(|r| r.join("logs").join("node.log")).filter(|p| p.is_file());
+    let node = root
+        .map(|r| r.join("logs").join("node.log"))
+        .or_else(|| std::env::var_os("HYVERK_NODE_LOG").map(Into::into))
+        .filter(|p| p.is_file());
     serde_json::json!({
         "engines_dir": rt.state_dir.logs(),
         "node": node,
